@@ -107,6 +107,12 @@ export function getUpdatePlatform(): UpdatePlatform {
   return 'web';
 }
 
+export function getEmbeddedAppVersion(): string {
+  return typeof __APP_VERSION__ !== 'undefined'
+    ? normalizeVersion(__APP_VERSION__)
+    : '3.1.0';
+}
+
 export async function getAppVersion(): Promise<string> {
   if (typeof window !== 'undefined' && window.electronAPI?.getAppVersion) {
     try {
@@ -130,9 +136,7 @@ export async function getAppVersion(): Promise<string> {
     }
   }
 
-  return typeof __APP_VERSION__ !== 'undefined'
-    ? normalizeVersion(__APP_VERSION__)
-    : '3.0.0';
+  return getEmbeddedAppVersion();
 }
 
 let currentSnapshot: UpdateSnapshot = {

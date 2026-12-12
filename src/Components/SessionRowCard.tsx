@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { useStudyStore } from '../store/useStudyStore';
 import type { StudySession } from '../types/study';
 import {
   formatMinutesRounded,
@@ -42,8 +43,9 @@ const SessionRowCard: React.FC<SessionRowCardProps> = ({
     String(Math.floor((session.totalMs % 3_600_000) / 60_000)),
   );
 
+  const customTagsJson = useStudyStore((s) => s.settings.custom_tags_json);
   const subPopoverRef = useRef<HTMLDivElement>(null);
-  const subjectMeta = getSubjectMeta(session.subject);
+  const subjectMeta = getSubjectMeta(session.subject, customTagsJson);
 
   useEffect(() => {
     if (!subMenuOpen) return;
@@ -91,7 +93,7 @@ const SessionRowCard: React.FC<SessionRowCardProps> = ({
     const nextTotalMs = (h * 60 + m) * 60_000;
 
     await onEdit(session.id, {
-      name: editName.trim() || 'Untitled Lecture',
+      name: editName.trim() || 'Untitled Session',
       subject: editSubject,
       note: editNote.trim(),
       totalMs: nextTotalMs,
@@ -106,20 +108,29 @@ const SessionRowCard: React.FC<SessionRowCardProps> = ({
   };
 
   return (
-    <article className={`session-row-card ${isEditing ? 'editing' : ''}`}>
+    <article
+      className={`session-row-card ${isEditing ? 'editing' : ''} ${
+        subMenuOpen || confirmDelete ? 'actions-pinned' : ''
+      }`}
+    >
       {!isEditing ? (
         <>
+          <span
+            className="session-tag-stripe subject-color"
+            data-subject={subjectMeta.colorToken}
+            aria-hidden="true"
+          />
           <div className="session-row-main">
             <div className="session-row-top">
               <span
                 className="subject-pill"
-                data-subject={subjectMeta.accentToken}
+                data-subject={subjectMeta.colorToken}
               >
                 <span className="subject-dot" />
                 {subjectMeta.code}
               </span>
               <span className="session-row-name" title={session.name}>
-                {session.name || 'Untitled Lecture'}
+                {session.name || 'Untitled Session'}
               </span>
             </div>
 
@@ -238,7 +249,7 @@ const SessionRowCard: React.FC<SessionRowCardProps> = ({
               className="input-field"
               value={editName}
               onChange={(e) => setEditName(e.target.value)}
-              placeholder="Lecture name"
+              placeholder="Session name"
               autoFocus
             />
           </div>

@@ -371,7 +371,7 @@ function App() {
     <div className="app-shell">
       {/* Desktop Left Rail / Mobile Bottom Bar */}
       <aside className="app-rail" aria-label="Primary navigation">
-        <div className="rail-brand" title="lapwork — GATE Study Clock">
+        <div className="rail-brand" title="lapwork — Studio Focus Clock">
           <img src={logo} alt="lapwork" className="rail-logo" />
         </div>
 
@@ -498,9 +498,9 @@ function App() {
                   <IconAlert size={16} />
                 </span>
                 <div>
-                  <h2 className="modal-title">Active Study Session</h2>
+                  <h2 className="modal-title">Active Focus Session</h2>
                   <p className="modal-subtitle">
-                    {activeTimer.lectureName || 'Untitled Lecture'} ·{' '}
+                    {activeTimer.lectureName || 'Untitled Session'} ·{' '}
                     <span className="mono">{formatClock(computeNetElapsedMs(activeTimer))}</span>
                   </p>
                 </div>

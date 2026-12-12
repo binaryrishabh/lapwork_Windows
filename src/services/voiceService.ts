@@ -96,7 +96,7 @@ export async function executeVoiceCommand(
         await store.start(finalName, targetSubject);
         const msg = finalName
           ? `Started ${finalName}`
-          : 'Study timer started';
+          : 'Focus timer started';
         result = {
           executed: true,
           feedbackText: msg,
@@ -117,8 +117,8 @@ export async function executeVoiceCommand(
             targetSubject,
           );
           const msg = savedPrev
-            ? `Saved ${savedPrev.name} and started ${nextName || 'next lecture'}`
-            : `Started ${nextName || 'next lecture'}`;
+            ? `Saved ${savedPrev.name} and started ${nextName || 'next session'}`
+            : `Started ${nextName || 'next session'}`;
           result = {
             executed: true,
             feedbackText: msg,
@@ -129,8 +129,8 @@ export async function executeVoiceCommand(
           await store.resume();
           result = {
             executed: true,
-            feedbackText: 'Resumed study timer',
-            toastMessage: 'Resumed study timer',
+            feedbackText: 'Resumed focus timer',
+            toastMessage: 'Resumed focus timer',
             tone: 'success',
           };
         } else {
@@ -181,8 +181,8 @@ export async function executeVoiceCommand(
         );
         result = {
           executed: true,
-          feedbackText: 'Study timer started',
-          toastMessage: 'Study timer started',
+          feedbackText: 'Focus timer started',
+          toastMessage: 'Focus timer started',
           tone: 'success',
         };
       } else {
@@ -278,7 +278,7 @@ export async function executeVoiceCommand(
         nextName,
         command.subject,
       );
-      const label = nextName || 'next lecture';
+      const label = nextName || 'next session';
       const msg = savedPrev
         ? `Saved ${savedPrev.name} and started ${label}`
         : `Started ${label}`;

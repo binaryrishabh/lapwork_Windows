@@ -5,6 +5,7 @@ import { generateSyncRoomId, parseFirebaseConfig } from './services/syncConflict
 import {
   checkForUpdates,
   getAppVersion,
+  getEmbeddedAppVersion,
   getUpdatePlatform,
   installReadyUpdate,
   subscribeUpdateEvents,
@@ -81,7 +82,9 @@ function Settings() {
   const [importingBundle, setImportingBundle] = useState(false);
 
   // App Updates state
-  const [installedVersion, setInstalledVersion] = useState('3.0.0');
+  const [installedVersion, setInstalledVersion] = useState(() =>
+    getEmbeddedAppVersion(),
+  );
   const [updateState, setUpdateState] = useState<UpdateSnapshot>({
     status: 'idle',
     platform: getUpdatePlatform(),
@@ -439,7 +442,7 @@ function Settings() {
         <div>
           <h1 className="page-title">Settings</h1>
           <p className="page-subtitle">
-            Preferences, GATE daily targets, Google Sheets backup, and live cross-device sync
+            Preferences, daily goals, cloud backup, and cross-device sync
           </p>
         </div>
       </header>
@@ -501,7 +504,7 @@ function Settings() {
                 Study Targets
               </h2>
               <p className="card-subheading">
-                Powers Focus Clock progress and Analytics goal hit rate
+                Powers Focus dial goal ring and Analytics target hit rate
               </p>
             </div>
           </div>

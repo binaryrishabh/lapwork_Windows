@@ -32,8 +32,14 @@ import {
   type ActiveTimerState,
   type SessionUpdatePatch,
   type StudySession,
+  type StudyTag,
+  type TagPresetPack,
 } from '../types/study';
 import { extractDateKey, shiftLocalDateKey } from '../utils/studyMetrics';
+import {
+  getActiveTagsFromSettings,
+  getPresetPackTags,
+} from '../utils/subjects';
 
 export type SheetsSyncStatus =
   | 'unconfigured'
@@ -257,6 +263,10 @@ export interface StudyStoreState {
   applyRemoteTimerState: (remote: ActiveTimerState) => Promise<boolean>;
   applyRemoteSessions: (remoteSessions: StudySession[]) => Promise<number>;
   setSetting: (key: string, value: string) => Promise<void>;
+  saveTags: (tags: StudyTag[]) => Promise<void>;
+  addCustomTag: (tag: StudyTag) => Promise<void>;
+  removeCustomTag: (code: string) => Promise<void>;
+  applyTagPreset: (pack: TagPresetPack) => Promise<void>;
 
   queueSheetSyncForDate: (date: string) => Promise<void>;
   flushPendingSheetSyncs: (fetchImpl?: FetchLike) => Promise<SheetsSyncResult>;
@@ -291,7 +301,7 @@ function buildSavedSession(
 
   return {
     id: timer.sessionId || uuidv4(),
-    name: timer.lectureName.trim() || 'Untitled Lecture',
+    name: timer.lectureName.trim() || 'Untitled Session',
     subject: timer.subject || 'General',
     date: dateKey,
     startedAt: timer.sessionStartedAtIso || nowIso,
@@ -858,6 +868,41 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
         sheetsSyncStatus: nextStatus,
       };
     });
+  },
+
+  async saveTags(tags: StudyTag[]) {
+    await get().setSetting('custom_tags_json', JSON.stringify(tags));
+  },
+
+  async addCustomTag(tag: StudyTag) {
+    const current = getActiveTagsFromSettings(get().settings.custom_tags_json);
+    const code = tag.code.trim();
+    if (!code) return;
+    const label = (tag.label || code).trim();
+    const cleaned: StudyTag = {
+      code,
+      label,
+      colorToken: tag.colorToken || 'subject-os',
+      custom: true,
+    };
+    const withoutDup = current.filter(
+      (t) => t.code.toLowerCase() !== code.toLowerCase(),
+    );
+    await get().saveTags([cleaned, ...withoutDup]);
+  },
+
+  async removeCustomTag(code: string) {
+    const target = code.trim().toLowerCase();
+    if (!target || target === 'general') return;
+    const current = getActiveTagsFromSettings(get().settings.custom_tags_json);
+    const next = current.filter((t) => t.code.toLowerCase() !== target);
+    await get().saveTags(next);
+  },
+
+  async applyTagPreset(pack: TagPresetPack) {
+    const current = getActiveTagsFromSettings(get().settings.custom_tags_json);
+    const next = getPresetPackTags(pack, current);
+    await get().saveTags(next);
   },
 
   async queueSheetSyncForDate(date: string) {

@@ -245,3 +245,19 @@ export const IconDownload: React.FC<IconProps> = ({ size = 15, className, style 
     <line x1="12" y1="15" x2="12" y2="3" />
   </svg>
 );
+
+export const IconMinimize: React.FC<IconProps> = ({ size = 14, className, style }) => (
+  <svg width={size} height={size} {...baseProps} className={className} style={style}>
+    <polyline points="4 14 10 14 10 20" />
+    <polyline points="20 10 14 10 14 4" />
+    <line x1="14" y1="10" x2="21" y2="3" />
+    <line x1="3" y1="21" x2="10" y2="14" />
+  </svg>
+);
+
+export const IconTag: React.FC<IconProps> = ({ size = 14, className, style }) => (
+  <svg width={size} height={size} {...baseProps} className={className} style={style}>
+    <path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z" />
+    <circle cx="7.5" cy="7.5" r=".5" fill="currentColor" />
+  </svg>
+);

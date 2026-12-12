@@ -133,9 +133,9 @@ export interface ElectronAPI {
   removeVoiceToggleRequestListener: () => void;
 }
 
-declare const __APP_VERSION__: string | undefined;
-
 declare global {
+  const __APP_VERSION__: string | undefined;
+
   interface Window {
     electronAPI: ElectronAPI;
   }

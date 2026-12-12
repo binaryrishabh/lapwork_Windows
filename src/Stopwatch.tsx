@@ -22,6 +22,7 @@ import {
 } from './utils/formatTime';
 import { getSubjectMeta } from './utils/subjects';
 import { triggerAndroidHaptic } from './services/androidBridge';
+import FocusRing from './Components/FocusRing';
 import SubjectPicker from './Components/SubjectPicker';
 import SessionRowCard from './Components/SessionRowCard';
 import { showToast } from './Components/Toast';
@@ -29,7 +30,9 @@ import {
   IconBookOpen,
   IconCheck,
   IconFileText,
+  IconMaximize,
   IconMic,
+  IconMinimize,
   IconPause,
   IconPlay,
   IconSave,
@@ -204,6 +207,7 @@ function Stopwatch() {
   const [nextLectureName, setNextLectureName] = useState('');
   const [nextSubject, setNextSubject] = useState(selectedSubject);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [zenMode, setZenMode] = useState(false);
 
   const nextInputRef = useRef<HTMLInputElement>(null);
   const customInputRef = useRef<HTMLInputElement>(null);
@@ -302,11 +306,11 @@ function Stopwatch() {
     setShowNoteField(false);
     if (prevSaved) {
       showToast(
-        `Saved "${prevSaved.name}" · Started next lecture`,
+        `Saved "${prevSaved.name}" · Started next session`,
         'success',
       );
     } else {
-      showToast('Started next lecture', 'info');
+      showToast('Started next session', 'info');
     }
   };
 
@@ -364,6 +368,23 @@ function Stopwatch() {
         return;
       }
 
+      if (
+        e.code === 'KeyZ' &&
+        !isTyping &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey
+      ) {
+        e.preventDefault();
+        setZenMode((v) => !v);
+        return;
+      }
+
+      if (e.key === 'Escape' && !isTyping && zenMode && !showNextPrompt && !showCustomSub) {
+        setZenMode(false);
+        return;
+      }
+
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         if (canSaveOrDiscard) {
           e.preventDefault();
@@ -382,12 +403,19 @@ function Stopwatch() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handlePrimaryToggle, handleSaveAndReset, canSaveOrDiscard]);
+  }, [
+    handlePrimaryToggle,
+    handleSaveAndReset,
+    canSaveOrDiscard,
+    zenMode,
+    showNextPrompt,
+    showCustomSub,
+  ]);
 
-  const subjectMeta = getSubjectMeta(selectedSubject);
+  const subjectMeta = getSubjectMeta(selectedSubject, settings.custom_tags_json);
   const stateLabel =
     activeTimer.status === 'running'
-      ? 'STUDYING'
+      ? 'FOCUSING'
       : activeTimer.status === 'paused'
         ? 'PAUSED'
         : 'READY';
@@ -500,10 +528,13 @@ function Stopwatch() {
         : 'Start offline hands-free voice control (Ctrl+Shift+V)';
 
   return (
-    <div className="focus-layout">
-      {/* Left 62% — Focus Canvas */}
+    <div className={`focus-layout ${zenMode ? 'zen-active' : ''}`}>
+      {/* Left 62% — Living Atmospheric Chronograph Stage */}
       <section className={`focus-canvas state-${activeTimer.status}`}>
-        <div className="focus-ambient-glow" aria-hidden="true" />
+        <div className="focus-aurora-stage" aria-hidden="true">
+          <span className="aurora-orb primary" />
+          <span className="aurora-orb secondary" />
+        </div>
 
         {/* Top Status Strip */}
         <header className="focus-topbar">
@@ -547,9 +578,24 @@ function Stopwatch() {
             </button>
           </div>
 
-          <div className="today-live-pill mono" title="Saved today + active session">
-            <span className="today-live-label">Today</span>
-            <strong>{formatMs(liveTodayTotalMs, true)}</strong>
+          <div className="focus-topbar-right">
+            <div className="today-live-pill mono" title="Saved today + active session">
+              <span className="today-live-label">Today</span>
+              <strong>{formatMs(liveTodayTotalMs, true)}</strong>
+            </div>
+
+            <button
+              type="button"
+              className={`meta-pill meta-pill-btn zen-toggle-btn ${
+                zenMode ? 'active' : ''
+              }`}
+              onClick={() => setZenMode((v) => !v)}
+              title={zenMode ? 'Exit Zen Mode (Z)' : 'Zen Focus Mode (Z)'}
+              aria-pressed={zenMode}
+            >
+              {zenMode ? <IconMinimize size={13} /> : <IconMaximize size={13} />}
+              <span>Zen</span>
+            </button>
           </div>
         </header>
 
@@ -583,7 +629,7 @@ function Stopwatch() {
             <input
               type="text"
               className="lecture-title-input"
-              placeholder="What are you studying? e.g. Lec 7B — Eigenvalues"
+              placeholder="What are you focusing on? (e.g. Deep Work, Lec 7B, System Design)"
               value={lectureInput}
               onChange={(e) => {
                 const v = e.target.value;
@@ -609,7 +655,7 @@ function Stopwatch() {
               <input
                 type="text"
                 className="lecture-note-input"
-                placeholder="Quick lecture note (concepts, timestamps, formulas to review)..."
+                placeholder="Quick session note (key ideas, links, timestamps to review)..."
                 value={noteInput}
                 onChange={(e) => {
                   const v = e.target.value;
@@ -621,32 +667,16 @@ function Stopwatch() {
             </div>
           )}
 
-          {/* Hero Clock */}
-          <div className="hero-clock-wrap">
-            <div
-              className={`hero-clock mono state-${activeTimer.status}`}
-              aria-live="off"
-            >
-              {formatClock(netElapsedMs)}
-            </div>
-
-            {activeTimer.subtractedMs > 0 ? (
-              <div className="adjusted-pill mono">
-                Adjusted −{formatMinutesRounded(activeTimer.subtractedMs)} (Raw{' '}
-                {formatClock(rawElapsedMs)})
-              </div>
-            ) : (
-              <div className="clock-subject-caption">
-                <span
-                  className="subject-pill"
-                  data-subject={subjectMeta.accentToken}
-                >
-                  <span className="subject-dot" />
-                  {subjectMeta.label}
-                </span>
-              </div>
-            )}
-          </div>
+          {/* Precision Chronograph Dial */}
+          <FocusRing
+            status={activeTimer.status}
+            elapsedMs={netElapsedMs}
+            rawElapsedMs={rawElapsedMs}
+            subtractedMs={activeTimer.subtractedMs}
+            liveTodayTotalMs={liveTodayTotalMs}
+            dailyGoalMs={dailyGoalMs}
+            tagMeta={subjectMeta}
+          />
 
           {/* Primary Action Bar */}
           <div className="primary-actions">
@@ -691,7 +721,7 @@ function Stopwatch() {
                   className={`btn btn-surface ${showNextPrompt ? 'active' : ''}`}
                   onClick={() => setShowNextPrompt((v) => !v)}
                   disabled={rawElapsedMs < 1000}
-                  title="Save current & start next lecture (Ctrl+Enter)"
+                  title="Save current & start next session (Ctrl+Enter)"
                 >
                   <IconSkipForward size={15} /> Save & Start Next
                 </button>
@@ -739,7 +769,7 @@ function Stopwatch() {
                 ref={nextInputRef}
                 type="text"
                 className="input-field"
-                placeholder="Next lecture name (e.g. Lec 7C — Diagonalization)"
+                placeholder="Next session name (e.g. API Sync, Lec 7C)"
                 value={nextLectureName}
                 onChange={(e) => setNextLectureName(e.target.value)}
                 onKeyDown={(e) => {
@@ -828,6 +858,9 @@ function Stopwatch() {
           <span>
             <kbd>Ctrl+Enter</kbd> Save & Next
           </span>
+          <span>
+            <kbd>Z</kbd> Zen Mode
+          </span>
         </footer>
       </section>
 
@@ -836,13 +869,13 @@ function Stopwatch() {
         <div className="today-panel-header">
           <div>
             <div className="today-title-row">
-              <h2 className="panel-title">Today</h2>
+              <h2 className="panel-title">Today&apos;s Sessions</h2>
               <span className="today-date-badge">{formatShortDate(todayKey)}</span>
             </div>
             <p className="today-subtitle">
               {todaySessions.length === 0
-                ? 'No saved lectures yet'
-                : `${todaySessions.length} lecture${todaySessions.length === 1 ? '' : 's'} logged`}
+                ? 'No saved sessions yet'
+                : `${todaySessions.length} session${todaySessions.length === 1 ? '' : 's'} logged`}
             </p>
           </div>
 
@@ -856,7 +889,7 @@ function Stopwatch() {
           </div>
         </div>
 
-        <div className="goal-progress-track" aria-label="Daily study goal progress">
+        <div className="goal-progress-track" aria-label="Daily focus goal progress">
           <div
             className="goal-progress-fill"
             style={{ width: `${goalProgressPct}%` }}
@@ -871,7 +904,7 @@ function Stopwatch() {
               </div>
               <p className="empty-state-title">Ready when you are</p>
               <p className="empty-state-desc">
-                Pick a GATE subject, enter your lecture topic, and hit{' '}
+                Pick a tag, name what you&apos;re working on, and hit{' '}
                 <strong>Start Session</strong>. Saved sessions appear here with
                 instant time edits.
               </p>

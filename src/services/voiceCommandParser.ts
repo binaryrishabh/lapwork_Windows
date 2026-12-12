@@ -63,49 +63,71 @@ const LETTER_HOMOPHONES: Record<string, string> = {
   aitch: 'H',
 };
 
-const SUBJECT_ALIASES: Array<[string, string]> = [
-  ['engineering mathematics', 'EM'],
-  ['engineering math', 'EM'],
-  ['engg mathematics', 'EM'],
-  ['engg math', 'EM'],
-  ['linear algebra', 'EM'],
-  ['discrete mathematics', 'DM'],
-  ['discrete math', 'DM'],
-  ['general aptitude', 'GA'],
-  ['operating systems', 'OS'],
-  ['operating system', 'OS'],
-  ['computer networks', 'CN'],
-  ['computer network', 'CN'],
-  ['computer organization', 'COA'],
-  ['comp org', 'COA'],
-  ['theory of computation', 'TOC'],
-  ['compiler design', 'CD'],
-  ['digital logic', 'DL'],
-  ['data structures', 'DS'],
-  ['c programming', 'C'],
-  ['c prog', 'C'],
-  ['aptitude', 'GA'],
-  ['networks', 'CN'],
-  ['database', 'DBMS'],
-  ['databases', 'DBMS'],
-  ['compiler', 'CD'],
-  ['algorithms', 'Algo'],
-  ['algorithm', 'Algo'],
-  ['revision', 'Rev'],
-  ['general', 'General'],
-  ['dbms', 'DBMS'],
-  ['algo', 'Algo'],
-  ['coa', 'COA'],
-  ['toc', 'TOC'],
-  ['em', 'EM'],
-  ['dm', 'DM'],
-  ['ga', 'GA'],
-  ['os', 'OS'],
-  ['cn', 'CN'],
-  ['cd', 'CD'],
-  ['dl', 'DL'],
-  ['ds', 'DS'],
-  ['rev', 'Rev'],
+const SUBJECT_ALIASES: Array<{
+  alias: string;
+  code: string;
+  defaultTitle?: string;
+}> = [
+  // Universal Focus preset phrases (standalone voice phrase sets both tag + clean title)
+  { alias: 'deep work', code: 'Work', defaultTitle: 'Deep Work' },
+  { alias: 'coding', code: 'Code', defaultTitle: 'Coding' },
+  { alias: 'programming', code: 'Code', defaultTitle: 'Coding' },
+  { alias: 'reading', code: 'Read', defaultTitle: 'Reading' },
+  { alias: 'writing', code: 'Write', defaultTitle: 'Writing' },
+  { alias: 'planning', code: 'Plan', defaultTitle: 'Planning' },
+  { alias: 'studying', code: 'Study', defaultTitle: 'Study' },
+
+  // Multi-word GATE & CS subjects
+  { alias: 'engineering mathematics', code: 'EM' },
+  { alias: 'engineering math', code: 'EM' },
+  { alias: 'engg mathematics', code: 'EM' },
+  { alias: 'engg math', code: 'EM' },
+  { alias: 'linear algebra', code: 'EM' },
+  { alias: 'discrete mathematics', code: 'DM' },
+  { alias: 'discrete math', code: 'DM' },
+  { alias: 'general aptitude', code: 'GA' },
+  { alias: 'operating systems', code: 'OS' },
+  { alias: 'operating system', code: 'OS' },
+  { alias: 'computer networks', code: 'CN' },
+  { alias: 'computer network', code: 'CN' },
+  { alias: 'computer organization', code: 'COA' },
+  { alias: 'comp org', code: 'COA' },
+  { alias: 'theory of computation', code: 'TOC' },
+  { alias: 'compiler design', code: 'CD' },
+  { alias: 'digital logic', code: 'DL' },
+  { alias: 'data structures', code: 'DS' },
+  { alias: 'c programming', code: 'C' },
+  { alias: 'c prog', code: 'C' },
+
+  // Single-word subject / focus aliases
+  { alias: 'aptitude', code: 'GA' },
+  { alias: 'networks', code: 'CN' },
+  { alias: 'database', code: 'DBMS' },
+  { alias: 'databases', code: 'DBMS' },
+  { alias: 'compiler', code: 'CD' },
+  { alias: 'algorithms', code: 'Algo' },
+  { alias: 'algorithm', code: 'Algo' },
+  { alias: 'revision', code: 'Rev' },
+  { alias: 'general', code: 'General' },
+  { alias: 'work', code: 'Work', defaultTitle: 'Deep Work' },
+  { alias: 'code', code: 'Code', defaultTitle: 'Coding' },
+  { alias: 'study', code: 'Study', defaultTitle: 'Study' },
+  { alias: 'read', code: 'Read', defaultTitle: 'Reading' },
+  { alias: 'write', code: 'Write', defaultTitle: 'Writing' },
+  { alias: 'plan', code: 'Plan', defaultTitle: 'Planning' },
+  { alias: 'dbms', code: 'DBMS' },
+  { alias: 'algo', code: 'Algo' },
+  { alias: 'coa', code: 'COA' },
+  { alias: 'toc', code: 'TOC' },
+  { alias: 'em', code: 'EM' },
+  { alias: 'dm', code: 'DM' },
+  { alias: 'ga', code: 'GA' },
+  { alias: 'os', code: 'OS' },
+  { alias: 'cn', code: 'CN' },
+  { alias: 'cd', code: 'CD' },
+  { alias: 'dl', code: 'DL' },
+  { alias: 'ds', code: 'DS' },
+  { alias: 'rev', code: 'Rev' },
 ];
 
 function normalizeText(input: string): string {
@@ -229,22 +251,27 @@ function extractSubjectAndLecture(argText: string): {
   if (!rest) return { lectureName: '' };
 
   let detectedSubject: string | undefined;
+  let defaultTitle: string | undefined;
 
-  for (const [alias, code] of SUBJECT_ALIASES) {
-    if (rest === alias) {
-      detectedSubject = code;
+  for (const entry of SUBJECT_ALIASES) {
+    if (rest === entry.alias) {
+      detectedSubject = entry.code;
+      defaultTitle = entry.defaultTitle;
       rest = '';
       break;
     }
-    if (rest.startsWith(`${alias} `)) {
-      detectedSubject = code;
-      rest = rest.slice(alias.length).trim();
+    if (rest.startsWith(`${entry.alias} `)) {
+      detectedSubject = entry.code;
+      rest = rest.slice(entry.alias.length).trim();
       break;
     }
   }
 
   if (!rest) {
-    return { lectureName: '', subject: detectedSubject };
+    return {
+      lectureName: defaultTitle ?? '',
+      ...(detectedSubject ? { subject: detectedSubject } : {}),
+    };
   }
 
   const normalizedLec = normalizeLectureCode(rest);

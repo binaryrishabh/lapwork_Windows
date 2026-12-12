@@ -35,10 +35,10 @@ public class LapworkTimerService extends Service {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationChannel channel = new NotificationChannel(
                 CHANNEL_ID,
-                "Study Timer",
+                "Focus Timer",
                 NotificationManager.IMPORTANCE_LOW
             );
-            channel.setDescription("Ongoing GATE study session timer");
+            channel.setDescription("Ongoing focus session timer");
             channel.setSound(null, null);
             channel.enableVibration(false);
             channel.setShowBadge(false);
@@ -69,11 +69,11 @@ public class LapworkTimerService extends Service {
         long accumulatedMs = intent.getLongExtra(EXTRA_ACCUMULATED_MS, 0L);
 
         String safeSubject = (subject != null && !subject.trim().isEmpty()) ? subject.trim() : "General";
-        String safeLecture = (lectureName != null && !lectureName.trim().isEmpty()) ? lectureName.trim() : "Study Session";
+        String safeLecture = (lectureName != null && !lectureName.trim().isEmpty()) ? lectureName.trim() : "Focus Session";
         String title = "[" + safeSubject + "] " + safeLecture;
 
         boolean isRunning = "running".equals(status);
-        String body = isRunning ? "Studying · Tap to open Lapwork" : "Paused · Tap to open Lapwork";
+        String body = isRunning ? "Focusing · Tap to open Lapwork" : "Paused · Tap to open Lapwork";
 
         Intent openIntent = new Intent(this, MainActivity.class);
         openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);

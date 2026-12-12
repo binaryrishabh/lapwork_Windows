@@ -121,16 +121,16 @@ function MiniStopwatch() {
         <div className="mini-context">
           <span
             className="mini-subject-pill subject-pill"
-            data-subject={subjectMeta.accentToken}
+            data-subject={subjectMeta.colorToken}
           >
             <span className="subject-dot" />
             {subjectMeta.code}
           </span>
           <span
             className="mini-lecture-title"
-            title={snapshot.lectureName || 'Ready to study'}
+            title={snapshot.lectureName || 'Ready to focus'}
           >
-            {snapshot.lectureName || 'Ready to study'}
+            {snapshot.lectureName || 'Ready to focus'}
           </span>
         </div>
 

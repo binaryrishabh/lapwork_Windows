@@ -13,9 +13,20 @@
   --bg-active: rgba(255, 255, 255, 0.085);
   --bg-overlay: rgba(5, 7, 10, 0.72);
 
-  /* Hairlines */
-  --border-hairline: rgba(255, 255, 255, 0.07);
-  --border-strong: rgba(255, 255, 255, 0.14);
+  /* Hairlines & Glass Surfaces */
+  --border-hairline: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --border-specular: rgba(255, 255, 255, 0.085);
+  --glass-bg: rgba(18, 21, 27, 0.72);
+  --glass-bg-elevated: rgba(24, 28, 36, 0.82);
+  --glass-blur: blur(18px) saturate(135%);
+
+  /* Chronograph Dial */
+  --dial-face-top: rgba(255, 255, 255, 0.025);
+  --dial-face-edge: rgba(0, 0, 0, 0.22);
+  --dial-track: rgba(255, 255, 255, 0.065);
+  --dial-tick: rgba(255, 255, 255, 0.14);
+  --dial-tick-major: rgba(255, 255, 255, 0.34);
 
   /* Text */
   --text-primary: #F3F5F8;
@@ -55,8 +66,8 @@
   --radius-pill: 999px;
 
   /* Shadows */
-  --shadow-card: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 8px 28px rgba(0, 0, 0, 0.28);
-  --shadow-popover: 0 18px 42px rgba(0, 0, 0, 0.55), 0 0 0 1px var(--border-strong);
+  --shadow-card: 0 1px 0 var(--border-specular) inset, 0 12px 32px rgba(0, 0, 0, 0.34);
+  --shadow-popover: 0 1px 0 var(--border-specular) inset, 0 22px 48px rgba(0, 0, 0, 0.58), 0 0 0 1px var(--border-strong);
 
   /* Motion */
   --ease-ui: cubic-bezier(0.2, 0.8, 0.2, 1);
@@ -93,6 +104,16 @@
 
   --border-hairline: #E5E7EB;
   --border-strong: #D1D5DB;
+  --border-specular: rgba(255, 255, 255, 0.92);
+  --glass-bg: rgba(255, 255, 255, 0.78);
+  --glass-bg-elevated: rgba(255, 255, 255, 0.92);
+  --glass-blur: blur(18px) saturate(130%);
+
+  --dial-face-top: rgba(255, 255, 255, 0.9);
+  --dial-face-edge: rgba(241, 243, 246, 0.72);
+  --dial-track: rgba(17, 24, 39, 0.07);
+  --dial-tick: rgba(17, 24, 39, 0.13);
+  --dial-tick-major: rgba(17, 24, 39, 0.32);
 
   --text-primary: #111827;
   --text-secondary: #4B5563;
@@ -117,8 +138,8 @@
   --graph-3: rgba(5, 150, 105, 0.72);
   --graph-4: #059669;
 
-  --shadow-card: 0 1px 2px rgba(17, 24, 39, 0.04), 0 4px 16px rgba(17, 24, 39, 0.03);
-  --shadow-popover: 0 12px 32px rgba(17, 24, 39, 0.12), 0 0 0 1px var(--border-hairline);
+  --shadow-card: 0 1px 0 var(--border-specular) inset, 0 2px 6px rgba(17, 24, 39, 0.04), 0 10px 26px rgba(17, 24, 39, 0.05);
+  --shadow-popover: 0 1px 0 var(--border-specular) inset, 0 16px 38px rgba(17, 24, 39, 0.14), 0 0 0 1px var(--border-hairline);
 
   /* Subject Tokens (Light Restrained) */
   --subj-em-fg: #1D4ED8; --subj-em-bg: rgba(59, 130, 246, 0.10);

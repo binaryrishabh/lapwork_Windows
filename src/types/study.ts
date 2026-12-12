@@ -1,25 +1,41 @@
-export interface GateSubject {
+export interface StudyTag {
   code: string;
   label: string;
-  accentToken: string;
+  colorToken: string;
+  custom?: boolean;
 }
 
-export const GATE_SUBJECTS: readonly GateSubject[] = [
-  { code: 'EM', label: 'Engg. Math', accentToken: 'subject-em' },
-  { code: 'DM', label: 'Discrete Math', accentToken: 'subject-dm' },
-  { code: 'GA', label: 'General Aptitude', accentToken: 'subject-ga' },
-  { code: 'C', label: 'C Prog', accentToken: 'subject-c' },
-  { code: 'DS', label: 'Data Structures', accentToken: 'subject-ds' },
-  { code: 'Algo', label: 'Algorithms', accentToken: 'subject-algo' },
-  { code: 'DL', label: 'Digital Logic', accentToken: 'subject-dl' },
-  { code: 'COA', label: 'Comp. Org.', accentToken: 'subject-coa' },
-  { code: 'OS', label: 'Operating Systems', accentToken: 'subject-os' },
-  { code: 'DBMS', label: 'Databases', accentToken: 'subject-dbms' },
-  { code: 'CN', label: 'Comp. Networks', accentToken: 'subject-cn' },
-  { code: 'TOC', label: 'Theory of Comp.', accentToken: 'subject-toc' },
-  { code: 'CD', label: 'Compiler Design', accentToken: 'subject-cd' },
-  { code: 'Rev', label: 'Revision', accentToken: 'subject-rev' },
-  { code: 'General', label: 'General', accentToken: 'subject-general' },
+export type GateSubject = StudyTag;
+
+export type TagPresetPack = 'focus' | 'gate' | 'all';
+
+export const FOCUS_PRESET_TAGS: readonly StudyTag[] = [
+  { code: 'Work', label: 'Deep Work', colorToken: 'subject-os' },
+  { code: 'Code', label: 'Coding', colorToken: 'subject-algo' },
+  { code: 'Study', label: 'Study', colorToken: 'subject-em' },
+  { code: 'Read', label: 'Reading', colorToken: 'subject-dm' },
+  { code: 'Write', label: 'Writing', colorToken: 'subject-dbms' },
+  { code: 'Rev', label: 'Revision', colorToken: 'subject-rev' },
+  { code: 'Plan', label: 'Planning', colorToken: 'subject-ga' },
+  { code: 'General', label: 'General', colorToken: 'subject-general' },
+] as const;
+
+export const GATE_SUBJECTS: readonly StudyTag[] = [
+  { code: 'EM', label: 'Engg. Math', colorToken: 'subject-em' },
+  { code: 'DM', label: 'Discrete Math', colorToken: 'subject-dm' },
+  { code: 'GA', label: 'General Aptitude', colorToken: 'subject-ga' },
+  { code: 'C', label: 'C Prog', colorToken: 'subject-c' },
+  { code: 'DS', label: 'Data Structures', colorToken: 'subject-ds' },
+  { code: 'Algo', label: 'Algorithms', colorToken: 'subject-algo' },
+  { code: 'DL', label: 'Digital Logic', colorToken: 'subject-dl' },
+  { code: 'COA', label: 'Comp. Org.', colorToken: 'subject-coa' },
+  { code: 'OS', label: 'Operating Systems', colorToken: 'subject-os' },
+  { code: 'DBMS', label: 'Databases', colorToken: 'subject-dbms' },
+  { code: 'CN', label: 'Comp. Networks', colorToken: 'subject-cn' },
+  { code: 'TOC', label: 'Theory of Comp.', colorToken: 'subject-toc' },
+  { code: 'CD', label: 'Compiler Design', colorToken: 'subject-cd' },
+  { code: 'Rev', label: 'Revision', colorToken: 'subject-rev' },
+  { code: 'General', label: 'General', colorToken: 'subject-general' },
 ] as const;
 
 export type SyncStatus = 'pending' | 'synced';
@@ -91,7 +107,7 @@ export interface SessionUpdatePatch {
 
 /**
  * Returns local calendar date as YYYY-MM-DD without UTC conversion,
- * keeping late-night IST study sessions on the correct local day.
+ * keeping late-night study sessions on the correct local calendar day.
  */
 export function getLocalDateKey(date: Date = new Date()): string {
   const year = date.getFullYear();

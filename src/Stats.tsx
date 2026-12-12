@@ -7,7 +7,7 @@ import {
 import { getLocalDateKey, type StudySession } from './types/study';
 import { formatFullDate, formatMs } from './utils/formatTime';
 import { computeStudyStreaks, extractDateKey } from './utils/studyMetrics';
-import { getSubjectMeta } from './utils/subjects';
+import { getActiveTagsFromSettings, getSubjectMeta } from './utils/subjects';
 import StatsCards, { type AnalyticsSummary } from './Components/StatsCards';
 import TimeChart, { type ChartBarPoint } from './Components/TimeChart';
 
@@ -153,10 +153,11 @@ function Stats() {
       (goalDaysMet / Math.max(1, totalPeriodDays)) * 100,
     );
 
-    // Subject distribution
+    // Category distribution
+    const activeTags = getActiveTagsFromSettings(settings.custom_tags_json);
     const bySubjectMap = new Map<string, { ms: number; count: number }>();
     for (const s of periodSessions) {
-      const code = getSubjectMeta(s.subject).code;
+      const code = getSubjectMeta(s.subject, activeTags).code;
       const existing = bySubjectMap.get(code);
       if (existing) {
         existing.ms += Math.max(0, s.totalMs);
@@ -168,7 +169,7 @@ function Stats() {
 
     const breakdown = Array.from(bySubjectMap.entries())
       .map(([code, data]) => ({
-        meta: getSubjectMeta(code),
+        meta: getSubjectMeta(code, activeTags),
         totalMs: data.ms,
         count: data.count,
         pct: totalMs > 0 ? Math.round((data.ms / totalMs) * 100) : 0,
@@ -208,7 +209,7 @@ function Stats() {
         <div>
           <h1 className="page-title">Analytics</h1>
           <p className="page-subtitle">
-            Focus output, target adherence, and GATE CSE subject distribution
+            Focus output, target adherence, and category breakdown
           </p>
         </div>
 
@@ -248,9 +249,9 @@ function Stats() {
         <section className="surface-card subject-breakdown-card">
           <div className="time-chart-header">
             <div>
-              <h3 className="card-heading">Subject Distribution</h3>
+              <h3 className="card-heading">Category Breakdown</h3>
               <p className="card-subheading">
-                {subjectBreakdown.length} active subject
+                {subjectBreakdown.length} active tag
                 {subjectBreakdown.length === 1 ? '' : 's'}
               </p>
             </div>
@@ -268,7 +269,7 @@ function Stats() {
                     <div className="subject-bar-name">
                       <span
                         className="subject-pill"
-                        data-subject={item.meta.accentToken}
+                        data-subject={item.meta.colorToken}
                       >
                         <span className="subject-dot" />
                         {item.meta.code}
@@ -285,7 +286,7 @@ function Stats() {
                   <div className="subject-progress-track">
                     <div
                       className="subject-progress-fill subject-color"
-                      data-subject={item.meta.accentToken}
+                      data-subject={item.meta.colorToken}
                       style={{ width: `${Math.max(item.pct, 3)}%` }}
                     />
                   </div>

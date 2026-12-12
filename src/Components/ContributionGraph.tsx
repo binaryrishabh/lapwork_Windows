@@ -195,7 +195,7 @@ const ContributionGraph: React.FC<ContributionGraphProps> = ({
         <span className="heatmap-hint">
           {selectedDate
             ? `Filtering: ${formatFullDate(selectedDate)}`
-            : 'Click any day to filter lectures'}
+            : 'Click any day to filter sessions'}
         </span>
         <div className="heatmap-legend">
           <span>Less</span>
@@ -219,7 +219,7 @@ const ContributionGraph: React.FC<ContributionGraphProps> = ({
           </span>
           <span className="heatmap-tooltip-meta mono">
             {hovered.cell.totalMs > 0
-              ? `${formatMs(hovered.cell.totalMs, true)} · ${hovered.cell.count} lecture${hovered.cell.count === 1 ? '' : 's'}`
+              ? `${formatMs(hovered.cell.totalMs, true)} · ${hovered.cell.count} session${hovered.cell.count === 1 ? '' : 's'}`
               : 'No study logged'}
           </span>
         </div>

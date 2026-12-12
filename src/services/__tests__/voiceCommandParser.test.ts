@@ -192,6 +192,30 @@ describe('Voice Command Parser & Executor', () => {
       lectureName: 'Lec 7B',
       subject: 'OS',
     });
+
+    // Universal natural focus phrases & freeform topics
+    expect(parseVoiceTranscript('Timer start deep work')).toEqual({
+      type: 'start',
+      lectureName: 'Deep Work',
+      subject: 'Work',
+    });
+
+    expect(parseVoiceTranscript('Timer start coding')).toEqual({
+      type: 'start',
+      lectureName: 'Coding',
+      subject: 'Code',
+    });
+
+    expect(parseVoiceTranscript('Timer next coding API sync')).toEqual({
+      type: 'next',
+      lectureName: 'Api sync',
+      subject: 'Code',
+    });
+
+    expect(parseVoiceTranscript('Timer start system design')).toEqual({
+      type: 'start',
+      lectureName: 'System design',
+    });
   });
 
   test('3. Subtract commands parse spoken numbers, hours, half hours, and clamp 1..720', () => {

@@ -1,8 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import { getDailyGoalMs, useStudyStore } from './store/useStudyStore';
-import { GATE_SUBJECTS, type StudySession } from './types/study';
+import type { StudySession } from './types/study';
 import { formatFullDate, formatMs } from './utils/formatTime';
 import { computeStudyStreaks, extractDateKey } from './utils/studyMetrics';
+import { getActiveTagsFromSettings, getSubjectMeta } from './utils/subjects';
 import ContributionGraph from './Components/ContributionGraph';
 import SessionRowCard from './Components/SessionRowCard';
 import {
@@ -30,9 +31,18 @@ function History() {
   const currentYear = new Date().getFullYear();
 
   const availableSubjects = useMemo(() => {
-    const used = new Set(sessions.map((s) => s.subject || 'General'));
-    return GATE_SUBJECTS.filter((s) => used.has(s.code));
-  }, [sessions]);
+    const activeTags = getActiveTagsFromSettings(settings.custom_tags_json);
+    const seen = new Map<string, ReturnType<typeof getSubjectMeta>>();
+    for (const s of sessions) {
+      if (s.deletedAt) continue;
+      const code = (s.subject || 'General').trim() || 'General';
+      const key = code.toLowerCase();
+      if (!seen.has(key)) {
+        seen.set(key, getSubjectMeta(code, activeTags));
+      }
+    }
+    return Array.from(seen.values());
+  }, [sessions, settings.custom_tags_json]);
 
   const filteredSessions = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -84,7 +94,7 @@ function History() {
         <div>
           <h1 className="page-title">History & Streaks</h1>
           <p className="page-subtitle">
-            Your GATE preparation consistency log and editable lecture archive
+            Your daily focus consistency log and editable session archive
           </p>
         </div>
       </header>
@@ -139,7 +149,7 @@ function History() {
           <input
             type="text"
             className="search-input"
-            placeholder="Search lectures or notes..."
+            placeholder="Search sessions or notes..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
           />
@@ -161,7 +171,7 @@ function History() {
             className={`filter-pill ${selectedSubject === 'ALL' ? 'active' : ''}`}
             onClick={() => setSelectedSubject('ALL')}
           >
-            All Subjects
+            All Tags
           </button>
           {availableSubjects.map((sub) => (
             <button
@@ -199,8 +209,8 @@ function History() {
             <p className="empty-state-title">No matching sessions</p>
             <p className="empty-state-desc">
               {sessions.length === 0
-                ? 'Start your first lecture in Focus Clock to build your study archive.'
-                : 'Try clearing the search query, subject filter, or selected date.'}
+                ? 'Start your first session in Focus Clock to build your archive.'
+                : 'Try clearing the search query, tag filter, or selected date.'}
             </p>
           </div>
         ) : (
@@ -211,7 +221,7 @@ function History() {
                   {formatFullDate(dateKey)}
                 </span>
                 <span className="archive-day-meta mono">
-                  {group.sessions.length} lecture
+                  {group.sessions.length} session
                   {group.sessions.length === 1 ? '' : 's'} ·{' '}
                   <strong>{formatMs(group.totalMs, true)}</strong>
                 </span>
