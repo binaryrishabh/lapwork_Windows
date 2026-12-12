@@ -89,6 +89,8 @@ let isRunning = false;
 let isMinimizingFromMini = false;
 let wasMainWindowMaximized = false;
 let suppressMiniOnMinimize = false;
+let closeToTrayEnabled = true;
+let shownTrayStandbyBalloon = false;
 let isInstallingUpdate = false;
 let isManualUpdateCheck = false;
 let isDownloadingUpdate = false;
@@ -354,6 +356,20 @@ async function initDatabase() {
       updated_at TEXT NOT NULL
     )`);
 
+  try {
+    const cttStmt = db.prepare(
+      "SELECT value FROM app_settings WHERE key = 'close_to_tray'",
+    );
+    if (cttStmt.step()) {
+      closeToTrayEnabled = String(cttStmt.getAsObject().value) !== "false";
+    } else {
+      closeToTrayEnabled = true;
+    }
+    cttStmt.free();
+  } catch {
+    closeToTrayEnabled = true;
+  }
+
   saveDatabase();
 }
 
@@ -446,7 +462,7 @@ function updateTrayMenu() {
     },
     { type: "separator" },
     {
-      label: "Quit",
+      label: "Quit Lapwork",
       click: () => {
         app.isQuitting = true;
         app.quit();
@@ -776,10 +792,15 @@ function setupIpcHandlers() {
   ipcMain.handle("settings:set", (_event, key: string, value: string) => {
     if (!db) return { success: false, error: "Database not initialized" };
     try {
+      const k = String(key);
+      const v = String(value ?? "");
+      if (k === "close_to_tray") {
+        closeToTrayEnabled = v !== "false";
+      }
       const nowIso = new Date().toISOString();
       db.run(
         "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)",
-        [String(key), String(value ?? ""), nowIso],
+        [k, v, nowIso],
       );
       saveDatabase();
       return { success: true };
@@ -870,6 +891,11 @@ function setupIpcHandlers() {
               subtractedMs: Number.isFinite(snapshotOrRunning.subtractedMs)
                 ? snapshotOrRunning.subtractedMs
                 : 0,
+              voiceWakeStage:
+                snapshotOrRunning.voiceWakeStage === "standby" ||
+                snapshotOrRunning.voiceWakeStage === "awake"
+                  ? snapshotOrRunning.voiceWakeStage
+                  : "off",
               receivedAt: Date.now(),
             }
           : {
@@ -880,6 +906,7 @@ function setupIpcHandlers() {
               lectureName: "",
               subject: "General",
               subtractedMs: 0,
+              voiceWakeStage: "off",
               receivedAt: Date.now(),
             };
 
@@ -1105,6 +1132,28 @@ function setupIpcHandlers() {
     }
   });
 
+  ipcMain.handle("app:get-close-to-tray", () => ({
+    enabled: closeToTrayEnabled,
+  }));
+
+  ipcMain.handle("app:set-close-to-tray", (_event, enabled: boolean) => {
+    const flag = Boolean(enabled);
+    closeToTrayEnabled = flag;
+    const nowIso = new Date().toISOString();
+    try {
+      if (db) {
+        db.run(
+          "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)",
+          ["close_to_tray", flag ? "true" : "false", nowIso],
+        );
+        saveDatabase();
+      }
+      return { ok: true, enabled: flag };
+    } catch (err: any) {
+      return { ok: false, enabled: flag, error: err?.message || String(err) };
+    }
+  });
+
   ipcMain.handle("app:reveal-from-voice", async () => {
     const isMainVisible =
       Boolean(mainWindow) &&
@@ -1120,6 +1169,24 @@ function setupIpcHandlers() {
       }
     }
     return { revealedMini: !isMainVisible };
+  });
+
+  ipcMain.handle("app:open-main-from-voice", () => {
+    restoreMainWindowState();
+    return { ok: true };
+  });
+
+  ipcMain.handle("app:hide-to-tray-from-voice", () => {
+    if (miniWindow && !miniWindow.isDestroyed()) {
+      miniWindow.close();
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isVisible() && !mainWindow.isMinimized()) {
+        wasMainWindowMaximized = mainWindow.isMaximized();
+      }
+      mainWindow.hide();
+    }
+    return { ok: true };
   });
 
   ipcMain.handle("app:get-version", () => app.getVersion());
@@ -1401,18 +1468,37 @@ function createWindow() {
   });
 
   mainWindow.on("close", (event) => {
-    if (!app.isQuitting && !isInstallingUpdate) {
-      event.preventDefault();
-      safeSend(mainWindow, "before-close");
-
-      // FORCE QUIT FALLBACK: If renderer is dead, force close after 3 seconds
-      // setTimeout(() => {
-      //   if (!app.isQuitting) {
-      //     app.isQuitting = true;
-      //     app.quit();
-      //   }
-      // }, 3000);
+    if (app.isQuitting || isInstallingUpdate) {
+      return;
     }
+    event.preventDefault();
+    if (closeToTrayEnabled) {
+      if (
+        mainWindow &&
+        !mainWindow.isDestroyed() &&
+        mainWindow.isVisible() &&
+        !mainWindow.isMinimized()
+      ) {
+        wasMainWindowMaximized = mainWindow.isMaximized();
+      }
+      if (miniWindow && !miniWindow.isDestroyed()) {
+        miniWindow.close();
+      }
+      mainWindow?.hide();
+      if (!shownTrayStandbyBalloon && tray) {
+        shownTrayStandbyBalloon = true;
+        try {
+          tray.displayBalloon({
+            title: "lapwork",
+            content:
+              "Lapwork is running in System Tray — say 'Timer' anytime, or right-click tray icon to Quit",
+            noSound: true,
+          });
+        } catch {}
+      }
+      return;
+    }
+    safeSend(mainWindow, "before-close");
   });
 
   mainWindow.on("closed", () => {

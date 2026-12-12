@@ -1,4 +1,5 @@
 export type VoiceCommand =
+  | { type: 'wake' }
   | { type: 'start'; lectureName: string; subject?: string }
   | { type: 'pause' }
   | { type: 'resume' }
@@ -7,7 +8,14 @@ export type VoiceCommand =
   | { type: 'save' }
   | { type: 'next'; lectureName: string; subject?: string }
   | { type: 'total' }
+  | { type: 'open_window' }
+  | { type: 'hide_window' }
+  | { type: 'mic_off' }
   | { type: 'ignored'; reason: 'no-wake-word' | 'unrecognized'; raw: string };
+
+export interface ParseVoiceOptions {
+  allowWithoutWakeWord?: boolean;
+}
 
 const NUMBER_WORDS: Record<string, number> = {
   zero: 0,
@@ -429,10 +437,21 @@ function normalizeLectureCode(rawRest: string): string {
   return source.charAt(0).toUpperCase() + source.slice(1);
 }
 
+export function parseBareCommand(
+  transcript: string,
+  customTags?: VoiceCustomTagInput[],
+  wakeWord: string = 'timer',
+): VoiceCommand {
+  return parseVoiceTranscript(transcript, wakeWord, customTags, {
+    allowWithoutWakeWord: true,
+  });
+}
+
 export function parseVoiceTranscript(
   transcript: string,
   wakeWord: string = 'timer',
   customTags?: VoiceCustomTagInput[],
+  options?: ParseVoiceOptions,
 ): VoiceCommand {
   const raw = transcript || '';
   const normalized = normalizeText(raw);
@@ -462,13 +481,16 @@ export function parseVoiceTranscript(
         ];
 
   let remainder: string | null = null;
+  let matchedBareWake = false;
   for (const w of wakeVariants) {
     if (normalized === w) {
       remainder = '';
+      matchedBareWake = true;
       break;
     }
     if (normalized.startsWith(`${w} `)) {
       remainder = normalized.slice(w.length).trim();
+      if (!remainder) matchedBareWake = true;
       break;
     }
   }
@@ -479,7 +501,7 @@ export function parseVoiceTranscript(
   // mentioning "timer" never false-triggers.
   if (remainder === null) {
     const commandVerbRe =
-      /^(?:start|begin|pause|hold|break|take|resume|continue|unpause|minus|subtract|remove|deduct|plus|add|save|finish|done|stop|end|next|total|daily|today|todays|today's|status|check|current|what|show)\b/;
+      /^(?:start|begin|pause|hold|break|take|resume|continue|unpause|minus|subtract|remove|deduct|plus|add|save|finish|done|stop|end|next|total|daily|today|todays|today's|status|check|current|what|show|open|maximize|hide|minimize|close|mic|mute|sleep|voice)\b/;
     for (const w of wakeVariants) {
       const escapedWake = w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const boundaryRe = new RegExp(`(?:^|\\s)${escapedWake}\\s+(.+)$`);
@@ -494,12 +516,42 @@ export function parseVoiceTranscript(
     }
   }
 
+  if (matchedBareWake) {
+    return { type: 'wake' };
+  }
+
   if (remainder === null) {
-    return { type: 'ignored', reason: 'no-wake-word', raw };
+    if (options?.allowWithoutWakeWord) {
+      remainder = normalized;
+    } else {
+      return { type: 'ignored', reason: 'no-wake-word', raw };
+    }
   }
 
   if (!remainder) {
-    return { type: 'ignored', reason: 'unrecognized', raw };
+    return { type: 'wake' };
+  }
+
+  // Mic off / pause listening (checked BEFORE stop/save so "stop listening" never saves)
+  if (
+    matchesRelaxedCommand(
+      remainder,
+      ['mic off', 'stop listening', 'mute mic', 'sleep mic', 'turn off mic', 'voice off'],
+      [],
+    )
+  ) {
+    return { type: 'mic_off' };
+  }
+
+  // Hide / minimize to tray
+  if (
+    matchesRelaxedCommand(
+      remainder,
+      ['hide window', 'hide', 'minimize', 'close window', 'hide to tray', 'minimize to tray'],
+      [],
+    )
+  ) {
+    return { type: 'hide_window' };
   }
 
   // Check Next / Save and Start Next BEFORE relaxed Save so "save and start 3B" never matches Save!
@@ -551,7 +603,7 @@ export function parseVoiceTranscript(
     return { type: 'save' };
   }
 
-  // Total / Daily total / Status
+  // Total / Daily total / Status (checked BEFORE open_window so "show status"/"show total" never match "show")
   if (
     matchesRelaxedCommand(
       remainder,
@@ -570,6 +622,17 @@ export function parseVoiceTranscript(
     )
   ) {
     return { type: 'total' };
+  }
+
+  // Open / show / maximize main window
+  if (
+    matchesRelaxedCommand(
+      remainder,
+      ['open window', 'open', 'show window', 'show', 'maximize', 'open app'],
+      [],
+    )
+  ) {
+    return { type: 'open_window' };
   }
 
   // Start / Begin

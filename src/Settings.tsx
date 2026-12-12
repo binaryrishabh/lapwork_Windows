@@ -97,6 +97,9 @@ function Settings() {
   const [alwaysListen, setAlwaysListen] = useState(
     settings.voice_auto_listen !== 'false',
   );
+  const [closeToTray, setCloseToTray] = useState(
+    settings.close_to_tray !== 'false',
+  );
   const [voskMode, setVoskMode] = useState<'focused' | 'open'>(
     settings.voice_vosk_mode === 'open' ? 'open' : 'focused',
   );
@@ -161,6 +164,7 @@ function Settings() {
       setWakeStartup(settings.voice_wake_on_startup === 'true');
     }
     setAlwaysListen(settings.voice_auto_listen !== 'false');
+    setCloseToTray(settings.close_to_tray !== 'false');
     setVoskMode(settings.voice_vosk_mode === 'open' ? 'open' : 'focused');
     setSheetsUrl(settings.sheets_webhook_url ?? '');
     setSheetsSecret(settings.sheets_webhook_secret ?? '');
@@ -320,6 +324,22 @@ function Settings() {
       }
       await startVoiceListening();
     }
+  };
+
+  const handleToggleCloseToTray = async (checked: boolean) => {
+    setCloseToTray(checked);
+    await setSetting('close_to_tray', String(checked));
+    const api =
+      typeof window !== 'undefined' ? window.electronAPI : undefined;
+    if (api?.appSetCloseToTray) {
+      await api.appSetCloseToTray(checked);
+    }
+    showToast(
+      checked
+        ? 'Lapwork will keep running in System Tray on close'
+        : 'Window close button will confirm & exit Lapwork',
+      'success',
+    );
   };
 
   const handleModelAction = async (redownload: boolean) => {
@@ -1122,22 +1142,40 @@ function Settings() {
               </label>
 
               {hasDesktopVosk && (
-                <label className="settings-toggle-row">
-                  <div>
-                    <strong>Wake-on-Voice at Windows Startup</strong>
-                    <span>
-                      Starts silently in System Tray with voice listening on;
-                      opens mini-timer automatically when you speak a command
-                    </span>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={wakeStartup}
-                    onChange={(e) =>
-                      void handleToggleWakeStartup(e.target.checked)
-                    }
-                  />
-                </label>
+                <>
+                  <label className="settings-toggle-row">
+                    <div>
+                      <strong>Keep running in System Tray on Close (recommended for hands-free voice)</strong>
+                      <span>
+                        Closing the window hides Lapwork silently to the tray so &ldquo;Timer&rdquo; works anytime; right-click the tray icon to Quit
+                      </span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={closeToTray}
+                      onChange={(e) =>
+                        void handleToggleCloseToTray(e.target.checked)
+                      }
+                    />
+                  </label>
+
+                  <label className="settings-toggle-row">
+                    <div>
+                      <strong>Wake-on-Voice at Windows Startup</strong>
+                      <span>
+                        Starts silently in System Tray with voice listening on;
+                        opens mini-timer automatically when you speak a command
+                      </span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={wakeStartup}
+                      onChange={(e) =>
+                        void handleToggleWakeStartup(e.target.checked)
+                      }
+                    />
+                  </label>
+                </>
               )}
 
               {(voiceStatus === 'listening' ||

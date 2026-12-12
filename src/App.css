@@ -664,6 +664,19 @@ textarea.input-field {
   background: var(--accent-running-soft);
 }
 
+.voice-pill.status-listening.is-standby {
+  color: var(--text-secondary);
+  border-color: rgba(16, 185, 129, 0.24);
+  background: var(--bg-card);
+}
+
+.voice-pill.status-listening.is-awake {
+  color: #22D3EE;
+  border-color: rgba(34, 211, 238, 0.48);
+  background: rgba(6, 182, 212, 0.16);
+  box-shadow: 0 0 14px rgba(34, 211, 238, 0.2);
+}
+
 .voice-pill.status-starting {
   color: var(--accent-primary);
   border-color: rgba(99, 102, 241, 0.28);
@@ -681,7 +694,12 @@ textarea.input-field {
   height: 6px;
   border-radius: 50%;
   background: var(--accent-running);
-  animation: breathe 1.4s ease-in-out infinite;
+  animation: breathe 1.8s ease-in-out infinite;
+}
+
+.voice-live-dot.is-awake {
+  background: #22D3EE;
+  animation: breathe 0.8s ease-in-out infinite;
 }
 
 .voice-command-strip {
@@ -695,6 +713,10 @@ textarea.input-field {
   font-size: 11.5px;
   color: var(--text-secondary);
   contain: layout style paint;
+}
+
+.voice-command-strip.is-awake {
+  border-color: rgba(34, 211, 238, 0.45);
 }
 
 .voice-strip-heard {
@@ -712,6 +734,11 @@ textarea.input-field {
   background: var(--accent-running-soft);
   padding: 2px 6px;
   border-radius: 999px;
+}
+
+.voice-strip-badge.is-awake {
+  color: #22D3EE;
+  background: rgba(6, 182, 212, 0.18);
 }
 
 .voice-mic-meter {

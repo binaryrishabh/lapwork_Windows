@@ -62,6 +62,7 @@ function Stopwatch() {
   const cloudSyncError = useStudyStore((s) => s.cloudSyncError);
   const lastCloudSyncAt = useStudyStore((s) => s.lastCloudSyncAt);
   const voiceStatus = useStudyStore((s) => s.voiceStatus);
+  const voiceWakeStage = useStudyStore((s) => s.voiceWakeStage);
   const voicePartialTranscript = useStudyStore((s) => s.voicePartialTranscript);
   const voiceModelProgress = useStudyStore((s) => s.voiceModelProgress);
   const lastVoiceTranscript = useStudyStore((s) => s.lastVoiceTranscript);
@@ -537,9 +538,13 @@ function Stopwatch() {
   const wakeLabel =
     voiceWakeWord.charAt(0).toUpperCase() + voiceWakeWord.slice(1);
 
+  const isVoiceAwake = voiceStatus === 'listening' && voiceWakeStage === 'awake';
+
   const voicePillLabel =
     voiceStatus === 'listening'
-      ? `Listening ("${wakeLabel} ...")`
+      ? isVoiceAwake
+        ? 'Awake · Speak command...'
+        : `Standby · Say "${wakeLabel}"`
       : voiceStatus === 'starting'
         ? voiceModelProgress && voiceModelProgress.stage !== 'ready'
           ? voiceModelProgress.stage === 'preparing'
@@ -554,7 +559,9 @@ function Stopwatch() {
     voiceStatus === 'error'
       ? `${voiceError || 'Voice engine error'} · Click to retry (Ctrl+Shift+V)`
       : voiceStatus === 'listening'
-        ? `Listening offline with wake word "${wakeLabel}" · Click or press Ctrl+Shift+V to stop`
+        ? isVoiceAwake
+          ? 'Awake — speak a bare command (start, pause, plus 10m, minus 5m, open, hide, mic off)'
+          : `Standby offline listening · Say "${wakeLabel}" to chime & wake · Click or Ctrl+Shift+V to pause mic`
         : 'Start offline hands-free voice control (Ctrl+Shift+V)';
 
   return (
@@ -616,11 +623,21 @@ function Stopwatch() {
 
             <button
               type="button"
-              className={`meta-pill meta-pill-btn voice-pill status-${voiceStatus}`}
+              className={`meta-pill meta-pill-btn voice-pill status-${voiceStatus}${
+                voiceStatus === 'listening'
+                  ? isVoiceAwake
+                    ? ' is-awake'
+                    : ' is-standby'
+                  : ''
+              }`}
               onClick={() => void toggleVoiceListening()}
               title={voicePillTitle}
             >
-              {voiceStatus === 'listening' && <span className="voice-live-dot" />}
+              {voiceStatus === 'listening' && (
+                <span
+                  className={`voice-live-dot${isVoiceAwake ? ' is-awake' : ''}`}
+                />
+              )}
               <IconMic size={13} />
               {voicePillLabel}
             </button>
@@ -669,22 +686,32 @@ function Stopwatch() {
           )}
 
         {voiceStatus === 'listening' && (
-          <div className="voice-command-strip">
+          <div
+            className={`voice-command-strip${isVoiceAwake ? ' is-awake' : ''}`}
+          >
             <div className="voice-strip-heard">
-              <span className="voice-strip-badge">LIVE VOICE</span>
+              <span
+                className={`voice-strip-badge${isVoiceAwake ? ' is-awake' : ''}`}
+              >
+                {isVoiceAwake ? 'AWAKE' : 'STANDBY'}
+              </span>
               <VoiceMicMeter />
               {voicePartialTranscript ? (
                 <span className="mono">
                   Heard: &ldquo;{voicePartialTranscript}&rdquo;
                 </span>
+              ) : isVoiceAwake ? (
+                <span>
+                  Speak command: &ldquo;start 7B&rdquo; · &ldquo;pause&rdquo; · &ldquo;plus 10 minutes&rdquo; · &ldquo;minus 5 minutes&rdquo; · &ldquo;open&rdquo; · &ldquo;hide&rdquo; · &ldquo;mic off&rdquo;
+                </span>
               ) : lastVoiceTranscript ? (
                 <span className="mono">
-                  Heard: &ldquo;{lastVoiceTranscript}&rdquo;
+                  Last: &ldquo;{lastVoiceTranscript}&rdquo;
                   {lastVoiceAction ? ` → ${lastVoiceAction}` : ''}
                 </span>
               ) : (
                 <span>
-                  Say &ldquo;{wakeLabel} start 7B&rdquo; · &ldquo;{wakeLabel} pause&rdquo; · &ldquo;{wakeLabel} plus 15 minutes&rdquo; · &ldquo;{wakeLabel} minus 15 minutes&rdquo; · &ldquo;{wakeLabel} total&rdquo;
+                  Say &ldquo;{wakeLabel}&rdquo; to wake · or one-shot &ldquo;{wakeLabel} start 7B&rdquo; · &ldquo;{wakeLabel} pause&rdquo; · &ldquo;{wakeLabel} total&rdquo;
                 </span>
               )}
             </div>

@@ -42,10 +42,8 @@ import {
   type TagPresetPack,
 } from '../types/study';
 import { extractDateKey, shiftLocalDateKey } from '../utils/studyMetrics';
-import {
-  getActiveTagsFromSettings,
-  getPresetPackTags,
-} from '../utils/subjects';
+import { playSleepChime, playWakeChime } from '../utils/chime';
+import { getActiveTagsFromSettings, getPresetPackTags } from '../utils/subjects';
 
 export type SheetsSyncStatus =
   | 'unconfigured'
@@ -73,7 +71,17 @@ export interface VoiceToastNotice {
   tone: 'success' | 'info' | 'warning';
 }
 
+export type VoiceWakeStage = 'off' | 'standby' | 'awake';
+
 let voiceToastCounter = 0;
+let awakeWindowTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearAwakeWindowTimer(): void {
+  if (awakeWindowTimer !== null) {
+    clearTimeout(awakeWindowTimer);
+    awakeWindowTimer = null;
+  }
+}
 
 const PENDING_DATES_SETTING_KEY = 'sheets_pending_dates';
 const LAST_SYNC_SETTING_KEY = 'sheets_last_sync_at';
@@ -245,6 +253,7 @@ export interface StudyStoreState {
   lastCloudSyncAt: string | null;
 
   voiceStatus: VoiceStatus;
+  voiceWakeStage: VoiceWakeStage;
   voiceLocale: string | null;
   voiceMicLevel: number;
   voicePartialTranscript: string | null;
@@ -360,6 +369,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
   cloudSyncError: null,
   lastCloudSyncAt: null,
   voiceStatus: 'off',
+  voiceWakeStage: 'off',
   voiceLocale: null,
   voiceMicLevel: 0,
   voicePartialTranscript: null,
@@ -1512,8 +1522,10 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
           .filter((s) => s.length > 0),
       ),
     );
+    clearAwakeWindowTimer();
     set({
       voiceStatus: 'starting',
+      voiceWakeStage: 'off',
       voiceError: null,
       voicePartialTranscript: null,
       voiceMicLevel: 0,
@@ -1533,14 +1545,30 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
             set({ voiceMicLevel: nextLevel });
           }
         } else if (ev.type === 'partial') {
-          const nextPartial = ev.text ?? null;
+          const rawPartial = ev.text ?? null;
+          const stage = get().voiceWakeStage;
+          const wakeLower = wakeWord.toLowerCase();
+          const shouldShow =
+            stage === 'awake' ||
+            Boolean(rawPartial && rawPartial.toLowerCase().includes(wakeLower));
+          const nextPartial = shouldShow ? rawPartial : null;
           if (nextPartial !== get().voicePartialTranscript) {
             set({ voicePartialTranscript: nextPartial });
           }
         } else if (ev.type === 'status') {
           const nextStatus = ev.status || 'off';
+          if (nextStatus === 'off' || nextStatus === 'error') {
+            clearAwakeWindowTimer();
+          }
+          const prevStage = get().voiceWakeStage;
           set({
             voiceStatus: nextStatus,
+            voiceWakeStage:
+              nextStatus === 'listening'
+                ? prevStage === 'awake'
+                  ? 'awake'
+                  : 'standby'
+                : 'off',
             voiceLocale: ev.locale ?? get().voiceLocale,
             voiceError: nextStatus === 'listening' ? null : get().voiceError,
             ...(nextStatus === 'off'
@@ -1554,8 +1582,10 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
               : {}),
           });
         } else if (ev.type === 'error') {
+          clearAwakeWindowTimer();
           set({
             voiceStatus: 'error',
+            voiceWakeStage: 'off',
             voiceMicLevel: 0,
             voicePartialTranscript: null,
             voiceModelProgress: null,
@@ -1578,9 +1608,11 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
   },
 
   async stopVoiceListening() {
+    clearAwakeWindowTimer();
     await getVoiceController().stop();
     set({
       voiceStatus: 'off',
+      voiceWakeStage: 'off',
       voiceMicLevel: 0,
       voicePartialTranscript: null,
       voiceModelProgress: null,
@@ -1609,14 +1641,113 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     const activeTags = getActiveTagsFromSettings(
       state.settings.custom_tags_json,
     );
-    const command = parseVoiceTranscript(transcript, wakeWord, activeTags);
 
+    const suppressedByEcho = !options?.ignoreEchoSuppression && isSpeaking();
+    if (suppressedByEcho) {
+      return {
+        command: {
+          type: 'ignored',
+          reason: 'no-wake-word',
+          raw: transcript,
+        } satisfies VoiceCommand,
+        result: {
+          executed: false,
+          feedbackText: '',
+          toastMessage: '',
+          tone: 'info' as const,
+        },
+      };
+    }
+
+    const isAwake = state.voiceWakeStage === 'awake';
+    const command = parseVoiceTranscript(transcript, wakeWord, activeTags, {
+      allowWithoutWakeWord: isAwake,
+    });
+
+    if (command.type === 'wake') {
+      clearAwakeWindowTimer();
+      awakeWindowTimer = setTimeout(() => {
+        awakeWindowTimer = null;
+        if (get().voiceWakeStage === 'awake') {
+          set({
+            voiceWakeStage:
+              get().voiceStatus === 'listening' ? 'standby' : 'off',
+            voicePartialTranscript: null,
+            lastVoiceAction: null,
+          });
+          playSleepChime();
+        }
+      }, 8000);
+
+      set({
+        voiceWakeStage: 'awake',
+        lastVoiceTranscript: transcript,
+        lastVoiceConfidence: options?.confidence ?? null,
+        lastVoiceAction: 'Listening for command…',
+        voicePartialTranscript: null,
+      });
+      playWakeChime();
+
+      if (
+        typeof window !== 'undefined' &&
+        typeof window.electronAPI?.appRevealFromVoice === 'function'
+      ) {
+        void window.electronAPI.appRevealFromVoice().catch(() => {});
+      }
+
+      return {
+        command,
+        result: {
+          executed: true,
+          feedbackText: '',
+          toastMessage: '',
+          tone: 'info' as const,
+        },
+      };
+    }
+
+    if (command.type === 'ignored') {
+      // Keep Standby quiet: never clutter UI with background room/lecture speech
+      if (!isAwake && command.reason === 'no-wake-word') {
+        return {
+          command,
+          result: {
+            executed: false,
+            feedbackText: '',
+            toastMessage: '',
+            tone: 'info' as const,
+          },
+        };
+      }
+
+      set({
+        lastVoiceTranscript: transcript,
+        lastVoiceConfidence: options?.confidence ?? null,
+        lastVoiceAction: `Unrecognized: "${transcript.trim()}"`,
+      });
+      return {
+        command,
+        result: {
+          executed: false,
+          feedbackText: '',
+          toastMessage: '',
+          tone: 'info' as const,
+        },
+      };
+    }
+
+    // Valid command -> cancel Awake timer and transition immediately back to Standby (or Off on mic_off)
+    clearAwakeWindowTimer();
     set({
       lastVoiceTranscript: transcript,
       lastVoiceConfidence: options?.confidence ?? null,
+      ...(command.type === 'mic_off'
+        ? {}
+        : {
+            voiceWakeStage:
+              get().voiceStatus === 'listening' ? 'standby' : 'off',
+          }),
     });
-
-    const suppressedByEcho = !options?.ignoreEchoSuppression && isSpeaking();
 
     const result = await executeVoiceCommand(command, get(), {
       ignoreEchoSuppression: options?.ignoreEchoSuppression,
@@ -1630,13 +1761,6 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
           message: result.toastMessage,
           tone: result.tone,
         },
-      });
-    } else if (command.type === 'ignored' && !suppressedByEcho) {
-      set({
-        lastVoiceAction:
-          command.reason === 'unrecognized'
-            ? `Unrecognized: "${transcript.trim()}"`
-            : null,
       });
     }
 

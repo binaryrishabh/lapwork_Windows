@@ -65,6 +65,7 @@ function App() {
   const stopVoiceListening = useStudyStore((s) => s.stopVoiceListening);
   const lastVoiceToast = useStudyStore((s) => s.lastVoiceToast);
   const voiceError = useStudyStore((s) => s.voiceError);
+  const voiceWakeStage = useStudyStore((s) => s.voiceWakeStage);
 
   const [showCloseDialog, setShowCloseDialog] = useState(false);
   const [readyUpdate, setReadyUpdate] = useState<ReadyUpdateBanner | null>(null);
@@ -74,6 +75,8 @@ function App() {
 
   const activeTimerRef = useRef(activeTimer);
   activeTimerRef.current = activeTimer;
+  const voiceWakeStageRef = useRef(voiceWakeStage);
+  voiceWakeStageRef.current = voiceWakeStage;
 
   // Hydrate SQLite / fallback state on mount and start configured sync clients
   useEffect(() => {
@@ -315,6 +318,7 @@ function App() {
         lectureName: timer.lectureName,
         subject: timer.subject,
         subtractedMs: timer.subtractedMs,
+        voiceWakeStage: voiceWakeStageRef.current,
       });
     };
 
@@ -331,6 +335,7 @@ function App() {
     activeTimer.subtractedMs,
     activeTimer.accumulatedMs,
     activeTimer.startedAtEpochMs,
+    voiceWakeStage,
   ]);
 
   // Respond immediately when mini-window requests initial state
@@ -346,6 +351,7 @@ function App() {
         lectureName: timer.lectureName,
         subject: timer.subject,
         subtractedMs: timer.subtractedMs,
+        voiceWakeStage: voiceWakeStageRef.current,
       });
     };
 

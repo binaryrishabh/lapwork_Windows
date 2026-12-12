@@ -67,6 +67,7 @@ export type VoiceCommandStoreSlice = Pick<
   | 'subtractFromSavedSession'
   | 'saveAndReset'
   | 'saveAndStartNext'
+  | 'stopVoiceListening'
 >;
 
 export async function executeVoiceCommand(
@@ -103,6 +104,59 @@ export async function executeVoiceCommand(
   let result: VoiceExecutionResult;
 
   switch (command.type) {
+    case 'wake': {
+      result = {
+        executed: true,
+        feedbackText: '',
+        toastMessage: '',
+        tone: 'info',
+      };
+      break;
+    }
+
+    case 'open_window': {
+      if (
+        typeof window !== 'undefined' &&
+        typeof window.electronAPI?.appOpenMainFromVoice === 'function'
+      ) {
+        void window.electronAPI.appOpenMainFromVoice().catch(() => {});
+      }
+      result = {
+        executed: true,
+        feedbackText: 'Opened main window',
+        toastMessage: 'Opened main window',
+        tone: 'info',
+      };
+      break;
+    }
+
+    case 'hide_window': {
+      if (
+        typeof window !== 'undefined' &&
+        typeof window.electronAPI?.appHideToTrayFromVoice === 'function'
+      ) {
+        void window.electronAPI.appHideToTrayFromVoice().catch(() => {});
+      }
+      result = {
+        executed: true,
+        feedbackText: 'Hidden to tray',
+        toastMessage: 'Hidden to System Tray',
+        tone: 'info',
+      };
+      break;
+    }
+
+    case 'mic_off': {
+      await store.stopVoiceListening();
+      result = {
+        executed: true,
+        feedbackText: '',
+        toastMessage: 'Voice paused — click Voice to resume',
+        tone: 'info',
+      };
+      break;
+    }
+
     case 'start': {
       const targetSubject =
         command.subject ??
@@ -369,6 +423,9 @@ export async function executeVoiceCommand(
     (command.type === 'start' ||
       command.type === 'next' ||
       command.type === 'resume' ||
+      command.type === 'pause' ||
+      command.type === 'save' ||
+      command.type === 'total' ||
       command.type === 'subtract' ||
       command.type === 'add') &&
     typeof window !== 'undefined' &&

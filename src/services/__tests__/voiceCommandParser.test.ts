@@ -16,7 +16,10 @@ import {
   speakFeedback,
   suppressVoiceForMs,
 } from '../ttsService';
-import { parseVoiceTranscript } from '../voiceCommandParser';
+import {
+  parseBareCommand,
+  parseVoiceTranscript,
+} from '../voiceCommandParser';
 import { executeVoiceCommand } from '../voiceService';
 import { buildVoskGrammar, stripVoskUnknownTokens } from '../voskVoiceEngine';
 
@@ -116,6 +119,7 @@ describe('Voice Command Parser & Executor', () => {
       cloudSyncError: null,
       lastCloudSyncAt: null,
       voiceStatus: 'off',
+      voiceWakeStage: 'off',
       voiceLocale: null,
       voiceMicLevel: 0,
       voicePartialTranscript: null,
@@ -593,5 +597,105 @@ describe('Voice Command Parser & Executor', () => {
     expect(useStudyStore.getState().activeTimer.subtractedMs).toBe(
       -15 * 60_000,
     );
+  });
+
+  test('10. Two-step Standby -> Awake -> Command flow, bare wake detection, and window/mic commands work accurately', async () => {
+    // 1) Bare wake detection
+    expect(parseVoiceTranscript('timer')).toEqual({ type: 'wake' });
+    expect(parseVoiceTranscript('hey timer')).toEqual({ type: 'wake' });
+    expect(parseVoiceTranscript('okay timer')).toEqual({ type: 'wake' });
+
+    // 2) Background speech rejected when allowWithoutWakeWord is false
+    expect(
+      parseVoiceTranscript('pause', 'timer', undefined, {
+        allowWithoutWakeWord: false,
+      }),
+    ).toEqual({
+      type: 'ignored',
+      reason: 'no-wake-word',
+      raw: 'pause',
+    });
+
+    // 3) Bare commands work when allowWithoutWakeWord is true (Awake mode)
+    expect(
+      parseVoiceTranscript('start 7b', 'timer', undefined, {
+        allowWithoutWakeWord: true,
+      }),
+    ).toEqual({
+      type: 'start',
+      lectureName: 'Lec 7B',
+    });
+    expect(parseBareCommand('pause')).toEqual({ type: 'pause' });
+    expect(parseBareCommand('plus 10 minutes')).toEqual({
+      type: 'add',
+      minutes: 10,
+    });
+    expect(parseBareCommand('minus 5')).toEqual({
+      type: 'subtract',
+      minutes: 5,
+    });
+    expect(parseBareCommand('open window')).toEqual({ type: 'open_window' });
+    expect(parseBareCommand('hide')).toEqual({ type: 'hide_window' });
+    expect(parseBareCommand('mic off')).toEqual({ type: 'mic_off' });
+
+    // 4) One-shot window/mic commands in Standby
+    expect(parseVoiceTranscript('timer open')).toEqual({
+      type: 'open_window',
+    });
+    expect(parseVoiceTranscript('timer hide')).toEqual({
+      type: 'hide_window',
+    });
+    expect(parseVoiceTranscript('timer mic off')).toEqual({
+      type: 'mic_off',
+    });
+
+    // 5) Vosk focused grammar contains new window/mic tokens
+    const grammarList = JSON.parse(buildVoskGrammar('Timer')) as string[];
+    expect(grammarList).toContain('open');
+    expect(grammarList).toContain('hide');
+    expect(grammarList).toContain('window');
+    expect(grammarList).toContain('mic');
+
+    // 6) End-to-end store transitions: Standby ignores chatter, "Timer" wakes -> bare command -> Standby -> "mic off" -> Off
+    await useStudyStore
+      .getState()
+      .setSetting('voice_tts_enabled', 'false');
+    await useStudyStore
+      .getState()
+      .setSetting('voice_auto_listen', 'true');
+    useStudyStore.setState({
+      voiceStatus: 'listening',
+      voiceWakeStage: 'standby',
+      lastVoiceTranscript: null,
+      lastVoiceAction: null,
+    });
+
+    // Random lecture speech in standby does NOT pollute UI or awake state
+    await useStudyStore
+      .getState()
+      .processVoiceTranscript('now notice the interrupt timer');
+    expect(useStudyStore.getState().voiceWakeStage).toBe('standby');
+    expect(useStudyStore.getState().lastVoiceTranscript).toBeNull();
+
+    // Wake word enters Awake mode
+    await useStudyStore.getState().processVoiceTranscript('Timer');
+    expect(useStudyStore.getState().voiceWakeStage).toBe('awake');
+    expect(useStudyStore.getState().lastVoiceAction).toBe(
+      'Listening for command…',
+    );
+
+    // Bare command while Awake runs & immediately returns to Standby
+    await useStudyStore.getState().processVoiceTranscript('start 7b');
+    expect(useStudyStore.getState().activeTimer.status).toBe('running');
+    expect(useStudyStore.getState().activeTimer.lectureName).toBe('Lec 7B');
+    expect(useStudyStore.getState().voiceWakeStage).toBe('standby');
+
+    // Second wake -> bare "mic off" stops listening WITHOUT corrupting voice_auto_listen
+    await useStudyStore.getState().processVoiceTranscript('hey timer');
+    expect(useStudyStore.getState().voiceWakeStage).toBe('awake');
+    await useStudyStore.getState().processVoiceTranscript('mic off');
+    expect(useStudyStore.getState().voiceStatus).toBe('off');
+    expect(useStudyStore.getState().voiceWakeStage).toBe('off');
+    expect(useStudyStore.getState().settings.voice_auto_listen).toBe('true');
   });
 });

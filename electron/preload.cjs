@@ -128,5 +128,11 @@ contextBridge.exposeInMainWorld("electronAPI", {
   appSetWakeStartup: (enabled) =>
     ipcRenderer.invoke("app:set-wake-startup", enabled),
   appRevealFromVoice: () => ipcRenderer.invoke("app:reveal-from-voice"),
+  appOpenMainFromVoice: () => ipcRenderer.invoke("app:open-main-from-voice"),
+  appHideToTrayFromVoice: () =>
+    ipcRenderer.invoke("app:hide-to-tray-from-voice"),
+  appGetCloseToTray: () => ipcRenderer.invoke("app:get-close-to-tray"),
+  appSetCloseToTray: (enabled) =>
+    ipcRenderer.invoke("app:set-close-to-tray", enabled),
   onPowerResume: (callback) => subscribeChannel("system:power-resume", callback),
 });

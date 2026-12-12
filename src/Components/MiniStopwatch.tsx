@@ -18,6 +18,7 @@ function MiniStopwatch() {
     lectureName: '',
     subject: 'General',
     subtractedMs: 0,
+    voiceWakeStage: 'off',
     receivedAt: Date.now(),
   });
   const [displayMs, setDisplayMs] = useState(0);
@@ -42,6 +43,10 @@ function MiniStopwatch() {
         subtractedMs: Number.isFinite(data?.subtractedMs)
           ? data.subtractedMs
           : 0,
+        voiceWakeStage:
+          data?.voiceWakeStage === 'awake' || data?.voiceWakeStage === 'standby'
+            ? data.voiceWakeStage
+            : 'off',
         receivedAt: data?.receivedAt || Date.now(),
       };
       setSnapshot(next);
@@ -109,12 +114,16 @@ function MiniStopwatch() {
   const subjectMeta = getSubjectMeta(snapshot.subject);
   const canActOnElapsed =
     snapshot.status !== 'idle' && displayMs >= 1000;
+  const isVoiceAwake = snapshot.voiceWakeStage === 'awake';
+  const showVoiceDot =
+    !isVoiceAwake &&
+    (voiceListening || snapshot.voiceWakeStage === 'standby');
 
   return (
     <div
       className={`mini-pill state-${snapshot.status} ${
         isFocused ? 'focused' : 'unfocused'
-      }`}
+      }${isVoiceAwake ? ' voice-awake' : ''}`}
       onMouseDown={() => window.electronAPI?.focusMiniWindow()}
     >
       {/* Top Draggable Context Strip */}
@@ -178,14 +187,19 @@ function MiniStopwatch() {
       <div className="mini-bottom-row">
         <div className="mini-clock-group">
           <span className={`mini-status-dot state-${snapshot.status}`} />
-          {voiceListening && (
+          {showVoiceDot && (
             <span
               className="mini-voice-dot"
-              title="Voice commands active"
-              aria-label="Voice listening"
+              title="Voice standby active"
+              aria-label="Voice standby"
             />
           )}
           <span className="mini-clock mono">{formatClock(displayMs)}</span>
+          {isVoiceAwake && (
+            <span className="mini-awake-pill" title="Awake — speak command">
+              Listening...
+            </span>
+          )}
           {snapshot.subtractedMs !== 0 && (
             <span
               className={`mini-adj-tag mono${snapshot.subtractedMs < 0 ? ' added' : ''}`}
