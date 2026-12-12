@@ -1,6 +1,6 @@
 {
   "name": "lapwork",
-  "version": "2.3.7",
+  "version": "2.4.0",
   "description": "lapwork - personal productivity tracker",
   "main": "electron/main.js",
   "type": "commonjs",
@@ -53,7 +53,8 @@
       "target": "nsis",
       "forceCodeSigning": false,
       "signAndEditExecutable": false,
-      "icon": "build/icon.ico"
+      "icon": "build/icon.ico",
+      "artifactName": "lapwork.Setup.${version}.exe"
     },
     "nsis": {
       "oneClick": false,

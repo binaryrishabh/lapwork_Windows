@@ -82,7 +82,7 @@ function App() {
   const [currentDistractionName, setCurrentDistractionName] = useState("");
   const [showCloseDialog, setShowCloseDialog] = useState(false);
   const [updateBanner, setUpdateBanner] = useState<{
-    status: "downloading" | "ready";
+    status: "available" | "downloading" | "ready";
     version?: string;
     percent?: number;
   } | null>(null);
@@ -108,11 +108,7 @@ function App() {
   useEffect(() => {
     if (window.electronAPI) {
       window.electronAPI.onUpdateAvailable((data) => {
-        setUpdateBanner({
-          status: "downloading",
-          version: data.version,
-          percent: 0,
-        });
+        setUpdateBanner({ status: "available", version: data.version });
       });
       window.electronAPI.onUpdateProgress((data) => {
         setUpdateBanner((prev) =>
@@ -123,6 +119,10 @@ function App() {
       });
       window.electronAPI.onUpdateDownloaded((data) => {
         setUpdateBanner({ status: "ready", version: data.version });
+      });
+      window.electronAPI.onUpdateError((data) => {
+        showToast("Update failed: " + data.message, "error");
+        setUpdateBanner(null);
       });
     }
   }, []);
@@ -711,14 +711,36 @@ function App() {
             boxShadow: "0 8px 24px rgba(0,0,0,0.4)",
           }}
         >
-          {updateBanner.status === "downloading" ? (
-            <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>
-              Downloading v{updateBanner.version}... {updateBanner.percent}%
-            </span>
-          ) : (
+          {updateBanner.status === "available" && (
             <>
               <span style={{ color: "var(--text-primary)", fontSize: 13 }}>
-                v{updateBanner.version} is ready!
+                🎉 v{updateBanner.version} is available!
+              </span>
+              <button
+                className="btn btn-primary"
+                style={{ height: 32, padding: "0 16px", fontSize: 13 }}
+                onClick={() => window.electronAPI.downloadUpdate()}
+              >
+                Update Now
+              </button>
+              <button
+                className="btn"
+                style={{ height: 32, padding: "0 16px", fontSize: 13 }}
+                onClick={() => setUpdateBanner(null)}
+              >
+                Later
+              </button>
+            </>
+          )}
+          {updateBanner.status === "downloading" && (
+            <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>
+              ⬇️ Downloading v{updateBanner.version}… {updateBanner.percent}%
+            </span>
+          )}
+          {updateBanner.status === "ready" && (
+            <>
+              <span style={{ color: "var(--text-primary)", fontSize: 13 }}>
+                ✅ v{updateBanner.version} is ready!
               </span>
               <button
                 className="btn btn-primary"

@@ -117,7 +117,9 @@ function getIconPath(): string {
     // Fallback to resources root
     return path.join(process.resourcesPath, iconName);
   }
-  return path.join(__dirname, "..", "build", iconName);
+
+  // Use app.getAppPath() instead of __dirname to prevent Bun bundler hardcoding bugs
+  return path.join(app.getAppPath(), "build", iconName);
 }
 
 // ===== DATABASE FUNCTIONS =====
@@ -609,6 +611,16 @@ function setupIpcHandlers() {
   ipcMain.on("install-update-and-restart", () => {
     autoUpdater.quitAndInstall(false, true);
   });
+
+  ipcMain.on("download-update", () => {
+    autoUpdater.downloadUpdate().catch((err) => {
+      console.warn("[UPDATER] Download failed:", err);
+      writeCrashLog(`Download update failed: ${err}`);
+      safeSend(mainWindow, "update-error", {
+        message: err.message || String(err),
+      });
+    });
+  });
 }
 
 function attachRenderGuards(win: BrowserWindow) {
@@ -750,19 +762,19 @@ function createWindow() {
     createMiniWindow();
     mainWindow?.hide();
   });
-  
+
   mainWindow.on("close", (event) => {
     if (!app.isQuitting) {
       event.preventDefault();
       safeSend(mainWindow, "before-close");
 
       // FORCE QUIT FALLBACK: If renderer is dead, force close after 3 seconds
-      setTimeout(() => {
-        if (!app.isQuitting) {
-          app.isQuitting = true;
-          app.quit();
-        }
-      }, 3000);
+      // setTimeout(() => {
+      //   if (!app.isQuitting) {
+      //     app.isQuitting = true;
+      //     app.quit();
+      //   }
+      // }, 3000);
     }
   });
 
@@ -798,9 +810,9 @@ app.whenReady().then(async () => {
     createTray();
 
     if (app.isPackaged) {
-      // ===== BULLETPROOF AUTO-UPDATER =====
-      autoUpdater.autoDownload = true;
-      autoUpdater.autoInstallOnAppQuit = true;
+      // --------------- AUTO-UPDATER ---------------------
+      autoUpdater.autoDownload = false;
+      autoUpdater.autoInstallOnAppQuit = false;
 
       autoUpdater.on("checking-for-update", () => {
         console.log("[UPDATER] Checking for updates...");
@@ -832,9 +844,13 @@ app.whenReady().then(async () => {
       });
 
       // Initial check on launch
-      autoUpdater.checkForUpdates().catch((err) => {
-        console.warn("Update check failed:", err);
-      });
+      if (mainWindow) {
+        mainWindow.webContents.once("did-finish-load", () => {
+          autoUpdater.checkForUpdates().catch((err) => {
+            console.warn("Update check failed:", err);
+          });
+        });
+      }
 
       // Re-check every 3 hours (so ignored prompts come back)
       updateInterval = setInterval(

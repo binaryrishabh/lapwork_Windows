@@ -81,13 +81,12 @@ jobs:
           echo "=== Checking if index.html exists ==="
           find . -name "index.html" 2>/dev/null || echo "index.html not found!"
 
-      - name: Rename installer files
+      - name: Prepare release files
         id: rename_file
         shell: bash
         run: |
           VERSION="${{ steps.get_version.outputs.version }}"
           
-          # Find the .exe file (not blockmap)
           EXE_FILE=$(find release -maxdepth 1 -name "*.exe" ! -name "*.blockmap" | head -n 1)
           
           if [ -z "$EXE_FILE" ]; then
@@ -96,31 +95,16 @@ jobs:
           fi
           
           echo "Found installer: $EXE_FILE"
+          FILE_NAME=$(basename "$EXE_FILE")
           
-          # Create new name with dots
-          NEW_NAME="lapwork.Setup.${VERSION}.exe"
-          NEW_PATH="release/${NEW_NAME}"
+          echo "file_name=$FILE_NAME" >> $GITHUB_OUTPUT
+          echo "file_path=$EXE_FILE" >> $GITHUB_OUTPUT
           
-          # Copy to new name
-          cp "$EXE_FILE" "$NEW_PATH"
-          
-          echo "Renamed to: $NEW_NAME"
-          echo "file_name=$NEW_NAME" >> $GITHUB_OUTPUT
-          echo "file_path=$NEW_PATH" >> $GITHUB_OUTPUT
-          
-          # Get file size
-          FILE_SIZE=$(stat -c%s "$NEW_PATH")
+          FILE_SIZE=$(stat -c%s "$EXE_FILE")
           echo "size=$FILE_SIZE" >> $GITHUB_OUTPUT
           
-          # Also rename blockmap file if exists
-          BLOCKMAP_FILE=$(find release -maxdepth 1 -name "*.blockmap" | head -n 1)
-          if [ -n "$BLOCKMAP_FILE" ]; then
-            NEW_BLOCKMAP_NAME="lapwork.Setup.${VERSION}.exe.blockmap"
-            NEW_BLOCKMAP_PATH="release/${NEW_BLOCKMAP_NAME}"
-            cp "$BLOCKMAP_FILE" "$NEW_BLOCKMAP_PATH"
-            echo "Blockmap renamed to: $NEW_BLOCKMAP_NAME"
-          fi
-
+          echo "✅ Release file: $FILE_NAME ($FILE_SIZE bytes)"
+          
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v1
         with:
