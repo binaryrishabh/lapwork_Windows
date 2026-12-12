@@ -1,9 +1,18 @@
 import { getLapworkVoicePlugin, isAndroidNative } from './androidBridge';
 
 const TAIL_BUFFER_MS = 800;
+const TTS_SAFETY_TIMEOUT_MS = 8000;
 
 let speakingNow = false;
 let lastSpokenUntilEpochMs = 0;
+let safetyTimeoutId: ReturnType<typeof setTimeout> | null = null;
+
+function clearSafetyTimer(): void {
+  if (safetyTimeoutId !== null) {
+    clearTimeout(safetyTimeoutId);
+    safetyTimeoutId = null;
+  }
+}
 
 export function isSpeaking(nowMs: number = Date.now()): boolean {
   return speakingNow || nowMs < lastSpokenUntilEpochMs;
@@ -24,6 +33,7 @@ export function suppressVoiceForMs(
 }
 
 export function resetTtsSuppression(): void {
+  clearSafetyTimer();
   speakingNow = false;
   lastSpokenUntilEpochMs = 0;
 }
@@ -47,6 +57,7 @@ export function speakFeedback(
   text: string,
   enabled: boolean,
   nowMs: number = Date.now(),
+  safetyTimeoutMs: number = TTS_SAFETY_TIMEOUT_MS,
 ): boolean {
   const clean = (text || '').trim();
   if (!enabled || !clean) return false;
@@ -72,17 +83,24 @@ export function speakFeedback(
   }
 
   try {
+    clearSafetyTimer();
     window.speechSynthesis.cancel();
     const utterance = new SpeechSynthesisUtterance(clean);
     utterance.rate = 1.04;
     utterance.pitch = 1.0;
 
     speakingNow = true;
+    safetyTimeoutId = setTimeout(() => {
+      speakingNow = false;
+      safetyTimeoutId = null;
+    }, Math.max(1, safetyTimeoutMs));
+
     utterance.onstart = () => {
       speakingNow = true;
       suppressVoiceForMs(estimatedSpeechMs + TAIL_BUFFER_MS, Date.now());
     };
     const handleEnd = () => {
+      clearSafetyTimer();
       speakingNow = false;
       lastSpokenUntilEpochMs = Date.now() + TAIL_BUFFER_MS;
     };
@@ -92,6 +110,7 @@ export function speakFeedback(
     window.speechSynthesis.speak(utterance);
     return true;
   } catch {
+    clearSafetyTimer();
     speakingNow = false;
     return false;
   }

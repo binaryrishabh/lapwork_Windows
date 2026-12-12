@@ -402,6 +402,27 @@ export function parseVoiceTranscript(
     }
   }
 
+  // Freeform continuous ASR (e.g. Vosk) guard: allow leading filler words
+  // ("okay timer pause", "uh timer start 7B") ONLY when the wake word is
+  // followed immediately by a valid command verb so background lecture talk
+  // mentioning "timer" never false-triggers.
+  if (remainder === null) {
+    const commandVerbRe =
+      /^(?:start|begin|pause|hold|resume|continue|unpause|minus|subtract|remove|deduct|save|finish|done|next|total|daily|today|status)\b/;
+    for (const w of wakeVariants) {
+      const escapedWake = w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const boundaryRe = new RegExp(`(?:^|\\s)${escapedWake}\\s+(.+)$`);
+      const m = boundaryRe.exec(normalized);
+      if (m && m[1]) {
+        const tail = m[1].trim();
+        if (commandVerbRe.test(tail)) {
+          remainder = tail;
+          break;
+        }
+      }
+    }
+  }
+
   if (remainder === null) {
     return { type: 'ignored', reason: 'no-wake-word', raw };
   }

@@ -45,6 +45,10 @@ function Settings() {
   const lastCloudSyncAt = useStudyStore((s) => s.lastCloudSyncAt);
   const voiceStatus = useStudyStore((s) => s.voiceStatus);
   const voiceLocale = useStudyStore((s) => s.voiceLocale);
+  const voiceMicLevel = useStudyStore((s) => s.voiceMicLevel);
+  const voicePartialTranscript = useStudyStore((s) => s.voicePartialTranscript);
+  const voiceModelProgress = useStudyStore((s) => s.voiceModelProgress);
+  const voiceModelStatus = useStudyStore((s) => s.voiceModelStatus);
   const lastVoiceTranscript = useStudyStore((s) => s.lastVoiceTranscript);
   const lastVoiceConfidence = useStudyStore((s) => s.lastVoiceConfidence);
   const lastVoiceAction = useStudyStore((s) => s.lastVoiceAction);
@@ -59,6 +63,9 @@ function Settings() {
   const syncNowWithCloud = useStudyStore((s) => s.syncNowWithCloud);
   const pullFullCloudHistory = useStudyStore((s) => s.pullFullCloudHistory);
   const testCloudSyncConnection = useStudyStore((s) => s.testCloudSyncConnection);
+  const refreshVoiceModelStatus = useStudyStore((s) => s.refreshVoiceModelStatus);
+  const prepareVoiceModel = useStudyStore((s) => s.prepareVoiceModel);
+  const deleteVoiceModel = useStudyStore((s) => s.deleteVoiceModel);
   const startVoiceListening = useStudyStore((s) => s.startVoiceListening);
   const toggleVoiceListening = useStudyStore((s) => s.toggleVoiceListening);
   const processVoiceTranscript = useStudyStore((s) => s.processVoiceTranscript);
@@ -75,6 +82,16 @@ function Settings() {
   const [ttsEnabled, setTtsEnabled] = useState(
     settings.voice_tts_enabled !== 'false',
   );
+  const [selectedMicId, setSelectedMicId] = useState(
+    settings.voice_mic_device_id ?? '',
+  );
+  const [audioInputs, setAudioInputs] = useState<
+    Array<{ deviceId: string; label: string }>
+  >([]);
+  const [wakeStartup, setWakeStartup] = useState(
+    settings.voice_wake_on_startup === 'true',
+  );
+  const [modelBusy, setModelBusy] = useState(false);
   const [voiceTestPhrase, setVoiceTestPhrase] = useState(
     'Timer minus 60 minutes',
   );
@@ -130,6 +147,10 @@ function Settings() {
     );
     setWakeWord(settings.voice_wake_word ?? 'timer');
     setTtsEnabled(settings.voice_tts_enabled !== 'false');
+    setSelectedMicId(settings.voice_mic_device_id ?? '');
+    if (settings.voice_wake_on_startup !== undefined) {
+      setWakeStartup(settings.voice_wake_on_startup === 'true');
+    }
     setSheetsUrl(settings.sheets_webhook_url ?? '');
     setSheetsSecret(settings.sheets_webhook_secret ?? '');
     setSheetsAutoSync(settings.sheets_auto_sync !== 'false');
@@ -158,6 +179,58 @@ function Settings() {
   );
   const isElectron =
     typeof window !== 'undefined' && typeof window.electronAPI !== 'undefined';
+  const hasDesktopVosk =
+    typeof window !== 'undefined' &&
+    typeof window.electronAPI?.voicePrepareModel === 'function';
+
+  useEffect(() => {
+    let active = true;
+
+    const loadAudioDevices = async () => {
+      if (
+        typeof navigator === 'undefined' ||
+        !navigator.mediaDevices?.enumerateDevices
+      ) {
+        return;
+      }
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        if (!active) return;
+        const mics = devices
+          .filter((d) => d.kind === 'audioinput' && d.deviceId)
+          .map((d, idx) => ({
+            deviceId: d.deviceId,
+            label: d.label?.trim() || `Microphone ${idx + 1}`,
+          }));
+        setAudioInputs(mics);
+      } catch {
+        // Ignore device enumeration errors
+      }
+    };
+
+    void loadAudioDevices();
+    navigator.mediaDevices?.addEventListener?.('devicechange', loadAudioDevices);
+
+    if (hasDesktopVosk) {
+      void refreshVoiceModelStatus();
+      void window.electronAPI
+        ?.appGetWakeStartup?.()
+        .then((res) => {
+          if (active && typeof res?.enabled === 'boolean') {
+            setWakeStartup(res.enabled);
+          }
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      active = false;
+      navigator.mediaDevices?.removeEventListener?.(
+        'devicechange',
+        loadAudioDevices,
+      );
+    };
+  }, [hasDesktopVosk, refreshVoiceModelStatus, voiceStatus]);
 
   const saveTargets = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -179,10 +252,57 @@ function Settings() {
     const cleanWake = wakeWord.trim() || 'timer';
     await setSetting('voice_wake_word', cleanWake);
     await setSetting('voice_tts_enabled', String(ttsEnabled));
+    await setSetting('voice_mic_device_id', selectedMicId);
     if (voiceStatus === 'listening') {
       await startVoiceListening();
     }
     showToast('Voice settings saved', 'success');
+  };
+
+  const handleMicChange = async (nextId: string) => {
+    setSelectedMicId(nextId);
+    await setSetting('voice_mic_device_id', nextId);
+    if (voiceStatus === 'listening') {
+      await startVoiceListening();
+    }
+  };
+
+  const handleToggleWakeStartup = async (checked: boolean) => {
+    setWakeStartup(checked);
+    await setSetting('voice_wake_on_startup', String(checked));
+    const api =
+      typeof window !== 'undefined' ? window.electronAPI : undefined;
+    if (api?.appSetWakeStartup) {
+      const res = await api.appSetWakeStartup(checked);
+      if (!res.ok) {
+        showToast(res.error || 'Could not update Windows startup setting', 'error');
+        return;
+      }
+    }
+    showToast(
+      checked
+        ? 'Wake-on-Voice startup enabled'
+        : 'Wake-on-Voice startup disabled',
+      'success',
+    );
+  };
+
+  const handleModelAction = async (redownload: boolean) => {
+    if (modelBusy) return;
+    setModelBusy(true);
+    try {
+      if (redownload) {
+        await deleteVoiceModel();
+      }
+      const res = await prepareVoiceModel();
+      if (res.ok) {
+        showToast('Offline en-IN speech model is ready', 'success');
+      } else {
+        showToast(res.error || 'Failed to download en-IN speech model', 'error');
+      }
+    } finally {
+      setModelBusy(false);
+    }
   };
 
   const handleRunVoiceTestPhrase = async () => {
@@ -817,7 +937,9 @@ function Settings() {
                   Hands-Free Voice Control
                 </h2>
                 <p className="card-subheading">
-                  Offline Windows Speech sidecar · Global hotkey Ctrl+Shift+V
+                  {hasDesktopVosk
+                    ? 'Offline neural en-IN engine (Vosk) · Global hotkey Ctrl+Shift+V'
+                    : 'Offline hands-free voice control & spoken readouts'}
                 </p>
               </div>
               <span
@@ -830,7 +952,7 @@ function Settings() {
                 }`}
               >
                 {voiceStatus === 'listening'
-                  ? `Listening (${voiceLocale || 'en'})`
+                  ? `Listening (${voiceLocale || 'en-IN'})`
                   : voiceStatus === 'starting'
                     ? 'Starting…'
                     : voiceStatus === 'error'
@@ -851,6 +973,65 @@ function Settings() {
                 />
               </label>
 
+              <label className="settings-field">
+                <span>Microphone</span>
+                <select
+                  className="input-field"
+                  value={selectedMicId}
+                  onChange={(e) => void handleMicChange(e.target.value)}
+                >
+                  <option value="">System Default Microphone</option>
+                  {audioInputs.map((mic) => (
+                    <option key={mic.deviceId} value={mic.deviceId}>
+                      {mic.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {hasDesktopVosk && (
+                <div className="voice-model-row">
+                  <div className="voice-model-header">
+                    <div className="voice-model-meta">
+                      <strong>Offline en-IN Model (Vosk)</strong>
+                      <span className="mono">
+                        {voiceModelProgress &&
+                        voiceModelProgress.stage !== 'ready'
+                          ? voiceModelProgress.stage === 'preparing'
+                            ? `Extracting archive… ${voiceModelProgress.percent}%`
+                            : `Downloading… ${voiceModelProgress.percent}% (${voiceModelProgress.downloadedMb}/${voiceModelProgress.totalMb} MB)`
+                          : voiceModelStatus?.ready
+                            ? `Ready · ${voiceModelStatus.sizeMb} MB`
+                            : 'Not downloaded (~36 MB)'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-surface"
+                      disabled={modelBusy || voiceStatus === 'starting'}
+                      onClick={() =>
+                        void handleModelAction(Boolean(voiceModelStatus?.ready))
+                      }
+                    >
+                      {modelBusy
+                        ? 'Working…'
+                        : voiceModelStatus?.ready
+                          ? 'Re-download'
+                          : 'Download Now'}
+                    </button>
+                  </div>
+                  {voiceModelProgress &&
+                    voiceModelProgress.stage !== 'ready' && (
+                      <div className="voice-model-progress">
+                        <div
+                          className="voice-model-progress-fill"
+                          style={{ width: `${voiceModelProgress.percent}%` }}
+                        />
+                      </div>
+                    )}
+                </div>
+              )}
+
               <label className="settings-toggle-row">
                 <div>
                   <strong>Spoken TTS Confirmations</strong>
@@ -866,6 +1047,62 @@ function Settings() {
                   }}
                 />
               </label>
+
+              {hasDesktopVosk && (
+                <label className="settings-toggle-row">
+                  <div>
+                    <strong>Wake-on-Voice at Windows Startup</strong>
+                    <span>
+                      Starts silently in System Tray with voice listening on;
+                      opens mini-timer automatically when you speak a command
+                    </span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={wakeStartup}
+                    onChange={(e) =>
+                      void handleToggleWakeStartup(e.target.checked)
+                    }
+                  />
+                </label>
+              )}
+
+              {(voiceStatus === 'listening' ||
+                voicePartialTranscript ||
+                voiceTestOutput ||
+                lastVoiceTranscript ||
+                voiceError) && (
+                <div className="voice-tester-output mono">
+                  {voiceStatus === 'listening' && (
+                    <div className="voice-inline-meter-row">
+                      <span>Mic</span>
+                      <span className="voice-mic-meter wide">
+                        <span
+                          className="voice-mic-fill"
+                          style={{ width: `${Math.max(4, voiceMicLevel)}%` }}
+                        />
+                      </span>
+                      <span>{voiceMicLevel}%</span>
+                    </div>
+                  )}
+                  {voiceError && (
+                    <div className="sheets-error-inline">{voiceError}</div>
+                  )}
+                  {voicePartialTranscript && (
+                    <div>Hearing: &ldquo;{voicePartialTranscript}&rdquo;</div>
+                  )}
+                  {lastVoiceTranscript && (
+                    <div>
+                      Heard: &ldquo;{lastVoiceTranscript}&rdquo;
+                      {lastVoiceConfidence !== null
+                        ? ` (${Math.round(lastVoiceConfidence * 100)}%)`
+                        : ''}
+                      {lastVoiceAction ? ` · ${lastVoiceAction}` : ''}
+                    </div>
+                  )}
+                  {voiceTestOutput && <div>{voiceTestOutput}</div>}
+                </div>
+              )}
 
               <div className="settings-field">
                 <span>Voice Command Tester</span>
@@ -893,24 +1130,6 @@ function Settings() {
                 </div>
               </div>
             </div>
-
-            {(voiceTestOutput || lastVoiceTranscript || voiceError) && (
-              <div className="voice-tester-output mono">
-                {voiceError && (
-                  <div className="sheets-error-inline">{voiceError}</div>
-                )}
-                {lastVoiceTranscript && (
-                  <div>
-                    Heard: “{lastVoiceTranscript}”
-                    {lastVoiceConfidence !== null
-                      ? ` (${Math.round(lastVoiceConfidence * 100)}%)`
-                      : ''}
-                    {lastVoiceAction ? ` · ${lastVoiceAction}` : ''}
-                  </div>
-                )}
-                {voiceTestOutput && <div>{voiceTestOutput}</div>}
-              </div>
-            )}
 
             <div className="settings-actions sheets-btn-row">
               <button

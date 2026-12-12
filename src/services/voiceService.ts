@@ -6,6 +6,7 @@ import {
 } from '../store/useStudyStore';
 import { getLocalDateKey } from '../types/study';
 import { formatMs } from '../utils/formatTime';
+import type { VoiceModelProgressPayload } from '../types/global';
 import { getLapworkVoicePlugin, isAndroidNative } from './androidBridge';
 import {
   formatDurationForSpeech,
@@ -13,14 +14,17 @@ import {
   speakFeedback,
 } from './ttsService';
 import type { VoiceCommand } from './voiceCommandParser';
+import { getVoskVoiceEngine } from './voskVoiceEngine';
 
 export type VoiceStatus = 'off' | 'starting' | 'listening' | 'error';
 
 export interface VoiceControllerEvent {
-  type: 'status' | 'transcript' | 'error';
+  type: 'status' | 'transcript' | 'partial' | 'level' | 'model-progress' | 'error';
   status?: VoiceStatus;
   locale?: string;
   text?: string;
+  level?: number;
+  progress?: VoiceModelProgressPayload;
   confidence?: number;
   message?: string;
 }
@@ -29,7 +33,7 @@ export interface VoiceController {
   start: (
     wakeWord: string,
     onEvent: (ev: VoiceControllerEvent) => void,
-    options?: { extraTags?: string[] },
+    options?: { extraTags?: string[]; deviceId?: string },
   ) => Promise<void>;
   stop: () => Promise<void>;
 }
@@ -318,6 +322,20 @@ export async function executeVoiceCommand(
     speakFeedback(result.feedbackText, ttsEnabled, nowMs);
   }
 
+  if (
+    result.executed &&
+    (command.type === 'start' ||
+      command.type === 'next' ||
+      command.type === 'resume' ||
+      command.type === 'subtract') &&
+    typeof window !== 'undefined' &&
+    typeof window.electronAPI?.appRevealFromVoice === 'function'
+  ) {
+    void window.electronAPI.appRevealFromVoice().catch(() => {
+      // Ignore if mini reveal unavailable
+    });
+  }
+
   return result;
 }
 
@@ -409,52 +427,108 @@ class BrowserSpeechController implements VoiceController {
   }
 }
 
-class ElectronSpeechController implements VoiceController {
-  private subscribed = false;
+class ElectronVoskSpeechController implements VoiceController {
+  private unsubProgress: (() => void) | null = null;
+  private startSequence = 0;
 
   async start(
-    wakeWord: string,
+    _wakeWord: string,
     onEvent: (ev: VoiceControllerEvent) => void,
-    options?: { extraTags?: string[] },
+    options?: { extraTags?: string[]; deviceId?: string },
   ): Promise<void> {
     const api = window.electronAPI;
-    if (!api?.voiceStart) return;
+    if (!api?.voicePrepareModel) return;
 
-    if (this.subscribed) {
-      api.removeVoiceEventListener();
-      this.subscribed = false;
+    const seq = ++this.startSequence;
+    this.clearProgressSub();
+
+    if (api.onVoiceModelProgress) {
+      this.unsubProgress = api.onVoiceModelProgress((progress) => {
+        if (seq !== this.startSequence) return;
+        onEvent({ type: 'model-progress', progress });
+      });
     }
 
-    api.onVoiceEvent((ev) => {
-      onEvent({
-        type: ev.type,
-        status: ev.status,
-        locale: ev.locale,
-        text: ev.text,
-        confidence: ev.confidence,
-        message: ev.message,
-      });
-    });
-    this.subscribed = true;
+    onEvent({ type: 'status', status: 'starting', locale: 'en-IN' });
 
-    onEvent({ type: 'status', status: 'starting' });
-    const res = await api.voiceStart({
-      wakeWord,
-      extraTags: options?.extraTags,
-    });
-    if (!res.success && res.error) {
-      onEvent({ type: 'error', message: res.error });
+    try {
+      const prep = await api.voicePrepareModel();
+      if (seq !== this.startSequence) return;
+
+      if (!prep.ok || !prep.modelUrl) {
+        this.clearProgressSub();
+        onEvent({
+          type: 'error',
+          message:
+            prep.error || 'Failed to prepare offline en-IN voice model.',
+        });
+        return;
+      }
+
+      onEvent({
+        type: 'model-progress',
+        progress: {
+          stage: 'ready',
+          percent: 100,
+          downloadedMb: prep.status?.sizeMb ?? 0,
+          totalMb: prep.status?.sizeMb ?? 0,
+        },
+      });
+
+      await getVoskVoiceEngine().start(
+        {
+          modelUrl: prep.modelUrl,
+          deviceId: options?.deviceId,
+        },
+        {
+          onStatus: (status, locale) => {
+            if (seq !== this.startSequence) return;
+            onEvent({ type: 'status', status, locale });
+          },
+          onLevel: (level) => {
+            if (seq !== this.startSequence) return;
+            onEvent({ type: 'level', level });
+          },
+          onPartial: (text) => {
+            if (seq !== this.startSequence) return;
+            onEvent({ type: 'partial', text });
+          },
+          onResult: (text, confidence) => {
+            if (seq !== this.startSequence) return;
+            onEvent({ type: 'transcript', text, confidence });
+          },
+          onError: (message) => {
+            if (seq !== this.startSequence) return;
+            onEvent({ type: 'error', message });
+          },
+        },
+      );
+    } catch (err) {
+      if (seq !== this.startSequence) return;
+      this.clearProgressSub();
+      onEvent({
+        type: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Failed to start offline speech engine.',
+      });
+    }
+  }
+
+  private clearProgressSub(): void {
+    if (this.unsubProgress) {
+      try {
+        this.unsubProgress();
+      } catch {}
+      this.unsubProgress = null;
     }
   }
 
   async stop(): Promise<void> {
-    const api = window.electronAPI;
-    if (!api) return;
-    await api.voiceStop();
-    if (this.subscribed) {
-      api.removeVoiceEventListener();
-      this.subscribed = false;
-    }
+    this.startSequence++;
+    this.clearProgressSub();
+    await getVoskVoiceEngine().stop();
   }
 }
 
@@ -509,16 +583,16 @@ class AndroidSpeechController implements VoiceController {
   }
 }
 
-const electronController = new ElectronSpeechController();
+const electronVoskController = new ElectronVoskSpeechController();
 const androidController = new AndroidSpeechController();
 const browserController = new BrowserSpeechController();
 
 export function getVoiceController(): VoiceController {
   if (
     typeof window !== 'undefined' &&
-    typeof window.electronAPI?.voiceStart === 'function'
+    typeof window.electronAPI?.voicePrepareModel === 'function'
   ) {
-    return electronController;
+    return electronVoskController;
   }
   if (isAndroidNative()) {
     return androidController;

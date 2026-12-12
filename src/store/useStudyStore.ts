@@ -27,6 +27,11 @@ import {
   type VoiceExecutionResult,
   type VoiceStatus,
 } from '../services/voiceService';
+import { releaseCachedVoskModel } from '../services/voskVoiceEngine';
+import type {
+  VoiceModelProgressPayload,
+  VoiceModelStatusPayload,
+} from '../types/global';
 import {
   getLocalDateKey,
   type ActiveTimerState,
@@ -233,6 +238,10 @@ export interface StudyStoreState {
 
   voiceStatus: VoiceStatus;
   voiceLocale: string | null;
+  voiceMicLevel: number;
+  voicePartialTranscript: string | null;
+  voiceModelProgress: VoiceModelProgressPayload | null;
+  voiceModelStatus: VoiceModelStatusPayload | null;
   lastVoiceTranscript: string | null;
   lastVoiceConfidence: number | null;
   lastVoiceAction: string | null;
@@ -282,6 +291,9 @@ export interface StudyStoreState {
   pullFullCloudHistory: () => Promise<CloudActionResult>;
   testCloudSyncConnection: () => Promise<CloudActionResult>;
 
+  refreshVoiceModelStatus: () => Promise<VoiceModelStatusPayload | null>;
+  prepareVoiceModel: () => Promise<{ ok: boolean; error?: string }>;
+  deleteVoiceModel: () => Promise<boolean>;
   startVoiceListening: () => Promise<void>;
   stopVoiceListening: () => Promise<void>;
   toggleVoiceListening: () => Promise<void>;
@@ -339,6 +351,10 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
   lastCloudSyncAt: null,
   voiceStatus: 'off',
   voiceLocale: null,
+  voiceMicLevel: 0,
+  voicePartialTranscript: null,
+  voiceModelProgress: null,
+  voiceModelStatus: null,
   lastVoiceTranscript: null,
   lastVoiceConfidence: null,
   lastVoiceAction: null,
@@ -1310,6 +1326,94 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     return client.testConnection(config, roomId);
   },
 
+  async refreshVoiceModelStatus() {
+    if (
+      typeof window === 'undefined' ||
+      typeof window.electronAPI?.voiceGetModelStatus !== 'function'
+    ) {
+      return null;
+    }
+    try {
+      const status = await window.electronAPI.voiceGetModelStatus();
+      set({ voiceModelStatus: status });
+      return status;
+    } catch {
+      return null;
+    }
+  },
+
+  async prepareVoiceModel() {
+    const api =
+      typeof window !== 'undefined' ? window.electronAPI : undefined;
+    if (!api?.voicePrepareModel) {
+      return {
+        ok: false,
+        error: 'Offline model manager is available on Windows desktop.',
+      };
+    }
+
+    const unsub = api.onVoiceModelProgress
+      ? api.onVoiceModelProgress((progress) => {
+          set({ voiceModelProgress: progress });
+        })
+      : null;
+
+    set({
+      voiceError: null,
+      voiceModelProgress: {
+        stage: 'downloading',
+        percent: 0,
+        downloadedMb: 0,
+        totalMb: 36,
+      },
+    });
+
+    try {
+      const res = await api.voicePrepareModel();
+      if (res.status) {
+        set({ voiceModelStatus: res.status });
+      }
+      if (!res.ok) {
+        set({ voiceModelProgress: null, voiceError: res.error || null });
+        return { ok: false, error: res.error };
+      }
+      set({
+        voiceModelProgress: {
+          stage: 'ready',
+          percent: 100,
+          downloadedMb: res.status?.sizeMb ?? 0,
+          totalMb: res.status?.sizeMb ?? 0,
+        },
+      });
+      return { ok: true };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Model download failed';
+      set({ voiceModelProgress: null, voiceError: msg });
+      return { ok: false, error: msg };
+    } finally {
+      unsub?.();
+    }
+  },
+
+  async deleteVoiceModel() {
+    const wasListening =
+      get().voiceStatus === 'listening' || get().voiceStatus === 'starting';
+    if (wasListening) {
+      await get().stopVoiceListening();
+    }
+    releaseCachedVoskModel();
+    const api =
+      typeof window !== 'undefined' ? window.electronAPI : undefined;
+    if (!api?.voiceDeleteModel) return false;
+    const res = await api.voiceDeleteModel();
+    const status = await get().refreshVoiceModelStatus();
+    set({
+      voiceModelProgress: null,
+      voiceModelStatus: status,
+    });
+    return Boolean(res?.success);
+  },
+
   async startVoiceListening() {
     const settings = get().settings;
     const wakeWord = (settings.voice_wake_word || 'timer').trim() || 'timer';
@@ -1322,29 +1426,60 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
           .filter((s) => s.length > 0),
       ),
     );
-    set({ voiceStatus: 'starting', voiceError: null });
+    set({
+      voiceStatus: 'starting',
+      voiceError: null,
+      voicePartialTranscript: null,
+      voiceMicLevel: 0,
+    });
 
     await getVoiceController().start(
       wakeWord,
       (ev) => {
-        if (ev.type === 'status') {
+        if (ev.type === 'model-progress' && ev.progress) {
+          set({ voiceModelProgress: ev.progress });
+          if (ev.progress.stage === 'ready') {
+            void get().refreshVoiceModelStatus();
+          }
+        } else if (ev.type === 'level') {
+          set({ voiceMicLevel: ev.level ?? 0 });
+        } else if (ev.type === 'partial') {
+          set({ voicePartialTranscript: ev.text ?? null });
+        } else if (ev.type === 'status') {
+          const nextStatus = ev.status || 'off';
           set({
-            voiceStatus: ev.status || 'off',
+            voiceStatus: nextStatus,
             voiceLocale: ev.locale ?? get().voiceLocale,
-            voiceError: ev.status === 'listening' ? null : get().voiceError,
+            voiceError: nextStatus === 'listening' ? null : get().voiceError,
+            ...(nextStatus === 'off'
+              ? {
+                  voiceMicLevel: 0,
+                  voicePartialTranscript: null,
+                }
+              : {}),
+            ...(nextStatus === 'listening'
+              ? { voiceModelProgress: null }
+              : {}),
           });
         } else if (ev.type === 'error') {
           set({
             voiceStatus: 'error',
+            voiceMicLevel: 0,
+            voicePartialTranscript: null,
+            voiceModelProgress: null,
             voiceError: ev.message || 'Voice engine error',
           });
         } else if (ev.type === 'transcript' && ev.text) {
+          set({ voicePartialTranscript: null });
           void get().processVoiceTranscript(ev.text, {
             confidence: ev.confidence,
           });
         }
       },
-      { extraTags },
+      {
+        extraTags,
+        deviceId: settings.voice_mic_device_id || undefined,
+      },
     );
   },
 
@@ -1352,6 +1487,9 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     await getVoiceController().stop();
     set({
       voiceStatus: 'off',
+      voiceMicLevel: 0,
+      voicePartialTranscript: null,
+      voiceModelProgress: null,
       voiceError: null,
     });
   },

@@ -95,6 +95,22 @@ function App() {
       ) {
         void st.connectCloudSync();
       }
+
+      const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
+      if (api?.voiceGetModelStatus) {
+        void st.refreshVoiceModelStatus().then(async (modelStatus) => {
+          if (!active) return;
+          if (!api.appGetLaunchMode) return;
+          try {
+            const mode = await api.appGetLaunchMode();
+            if (active && mode?.hiddenVoice && modelStatus?.ready) {
+              await useStudyStore.getState().startVoiceListening();
+            }
+          } catch {
+            // ignore
+          }
+        });
+      }
     });
     return () => {
       active = false;

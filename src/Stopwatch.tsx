@@ -61,6 +61,9 @@ function Stopwatch() {
   const cloudSyncError = useStudyStore((s) => s.cloudSyncError);
   const lastCloudSyncAt = useStudyStore((s) => s.lastCloudSyncAt);
   const voiceStatus = useStudyStore((s) => s.voiceStatus);
+  const voiceMicLevel = useStudyStore((s) => s.voiceMicLevel);
+  const voicePartialTranscript = useStudyStore((s) => s.voicePartialTranscript);
+  const voiceModelProgress = useStudyStore((s) => s.voiceModelProgress);
   const lastVoiceTranscript = useStudyStore((s) => s.lastVoiceTranscript);
   const lastVoiceAction = useStudyStore((s) => s.lastVoiceAction);
   const voiceError = useStudyStore((s) => s.voiceError);
@@ -525,7 +528,11 @@ function Stopwatch() {
     voiceStatus === 'listening'
       ? `Listening ("${wakeLabel} ...")`
       : voiceStatus === 'starting'
-        ? 'Starting Voice…'
+        ? voiceModelProgress && voiceModelProgress.stage !== 'ready'
+          ? voiceModelProgress.stage === 'preparing'
+            ? 'Preparing en-IN…'
+            : `Downloading en-IN ${voiceModelProgress.percent}%…`
+          : 'Starting Voice…'
         : voiceStatus === 'error'
           ? 'Voice Error'
           : 'Voice: Off';
@@ -627,18 +634,53 @@ function Stopwatch() {
           </div>
         </header>
 
+        {voiceStatus === 'starting' &&
+          voiceModelProgress &&
+          voiceModelProgress.stage !== 'ready' && (
+            <div className="voice-command-strip">
+              <div className="voice-strip-heard">
+                <span className="voice-strip-badge">MODEL SETUP</span>
+                <span className="mono">
+                  {voiceModelProgress.stage === 'preparing'
+                    ? 'Extracting offline en-IN voice model…'
+                    : `Downloading en-IN model ${voiceModelProgress.percent}% (${voiceModelProgress.downloadedMb}/${voiceModelProgress.totalMb} MB)`}
+                </span>
+              </div>
+              <div className="voice-model-progress" style={{ marginTop: 6 }}>
+                <div
+                  className="voice-model-progress-fill"
+                  style={{ width: `${voiceModelProgress.percent}%` }}
+                />
+              </div>
+            </div>
+          )}
+
         {voiceStatus === 'listening' && (
           <div className="voice-command-strip">
             <div className="voice-strip-heard">
               <span className="voice-strip-badge">LIVE VOICE</span>
-              {lastVoiceTranscript ? (
+              <span
+                className="voice-mic-meter"
+                aria-label={`Microphone input level ${voiceMicLevel}%`}
+                title={`Mic activity: ${voiceMicLevel}%`}
+              >
+                <span
+                  className="voice-mic-fill"
+                  style={{ width: `${Math.max(4, voiceMicLevel)}%` }}
+                />
+              </span>
+              {voicePartialTranscript ? (
                 <span className="mono">
-                  “{lastVoiceTranscript}”
+                  Heard: &ldquo;{voicePartialTranscript}&rdquo;
+                </span>
+              ) : lastVoiceTranscript ? (
+                <span className="mono">
+                  Heard: &ldquo;{lastVoiceTranscript}&rdquo;
                   {lastVoiceAction ? ` → ${lastVoiceAction}` : ''}
                 </span>
               ) : (
                 <span>
-                  Say &ldquo;{wakeLabel} start 7B&rdquo; · &ldquo;{wakeLabel} pause&rdquo; · &ldquo;{wakeLabel} minus 60 minutes&rdquo; · &ldquo;{wakeLabel} next 7C&rdquo; · &ldquo;{wakeLabel} total&rdquo;
+                  Say &ldquo;{wakeLabel} start 7B&rdquo; · &ldquo;{wakeLabel} start coding&rdquo; · &ldquo;{wakeLabel} pause&rdquo; · &ldquo;{wakeLabel} minus 15 minutes&rdquo; · &ldquo;{wakeLabel} total&rdquo;
                 </span>
               )}
             </div>

@@ -30,6 +30,19 @@ export interface VoiceEngineEventPayload {
   message?: string;
 }
 
+export interface VoiceModelProgressPayload {
+  stage: 'downloading' | 'preparing' | 'ready';
+  percent: number;
+  downloadedMb: number;
+  totalMb: number;
+}
+
+export interface VoiceModelStatusPayload {
+  ready: boolean;
+  modelName: string;
+  sizeMb: number;
+}
+
 export interface UpdateInfoPayload {
   version?: string;
   releaseNotes?: string;
@@ -137,6 +150,25 @@ export interface ElectronAPI {
   removeVoiceEventListener: () => void;
   onVoiceToggleRequest: (callback: () => void) => void;
   removeVoiceToggleRequestListener: () => void;
+
+  voiceGetModelStatus: () => Promise<VoiceModelStatusPayload>;
+  voicePrepareModel: () => Promise<{
+    ok: boolean;
+    modelUrl?: string;
+    error?: string;
+    status: VoiceModelStatusPayload;
+  }>;
+  voiceDeleteModel: () => Promise<{ success: boolean; error?: string }>;
+  onVoiceModelProgress: (
+    callback: (progress: VoiceModelProgressPayload) => void,
+  ) => () => void;
+
+  appGetLaunchMode: () => Promise<{ hiddenVoice: boolean }>;
+  appGetWakeStartup: () => Promise<{ enabled: boolean; packaged: boolean }>;
+  appSetWakeStartup: (
+    enabled: boolean,
+  ) => Promise<{ ok: boolean; enabled: boolean; error?: string }>;
+  appRevealFromVoice: () => Promise<{ revealedMini: boolean }>;
 }
 
 declare global {

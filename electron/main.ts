@@ -13,6 +13,15 @@ import path from "path";
 import fs from "fs";
 import { autoUpdater } from "electron-updater";
 import { VoiceEngineManager } from "./voiceEngine";
+import {
+  deleteModel,
+  ensureModelReady,
+  getModelStatus,
+  startLocalModelServer,
+  stopLocalModelServer,
+} from "./voiceModelManager";
+
+const isHiddenVoiceLaunch = process.argv.includes("--hidden-voice");
 
 declare global {
   namespace Electron {
@@ -984,6 +993,115 @@ function setupIpcHandlers() {
     return voiceEngine.getStatus();
   });
 
+  ipcMain.handle("voice:get-model-status", () => {
+    return getModelStatus();
+  });
+
+  ipcMain.handle("voice:prepare-model", async () => {
+    try {
+      await ensureModelReady((progress) => {
+        safeSend(mainWindow, "voice:model-progress", progress);
+        safeSend(miniWindow, "voice:model-progress", progress);
+      });
+      const modelUrl = await startLocalModelServer();
+      return {
+        ok: true,
+        modelUrl,
+        status: getModelStatus(),
+      };
+    } catch (err: any) {
+      const msg = err?.message || String(err);
+      return {
+        ok: false,
+        error: msg,
+        status: getModelStatus(),
+      };
+    }
+  });
+
+  ipcMain.handle("voice:delete-model", () => {
+    return deleteModel();
+  });
+
+  ipcMain.handle("app:get-launch-mode", () => ({
+    hiddenVoice: isHiddenVoiceLaunch,
+  }));
+
+  ipcMain.handle("app:get-wake-startup", () => {
+    let dbEnabled = false;
+    if (db) {
+      try {
+        const stmt = db.prepare(
+          "SELECT value FROM app_settings WHERE key = 'voice_wake_on_startup'",
+        );
+        if (stmt.step()) {
+          const row = stmt.getAsObject();
+          dbEnabled = String(row.value) === "true";
+        }
+        stmt.free();
+      } catch {}
+    }
+
+    let osEnabled = dbEnabled;
+    if (process.platform === "win32" || process.platform === "darwin") {
+      try {
+        const loginSettings = app.getLoginItemSettings({
+          path: process.execPath,
+          args: ["--hidden-voice"],
+        });
+        const defaultSettings = app.getLoginItemSettings();
+        osEnabled = Boolean(
+          loginSettings.openAtLogin || defaultSettings.openAtLogin || dbEnabled,
+        );
+      } catch {}
+    }
+    return {
+      enabled: osEnabled,
+      packaged: app.isPackaged,
+    };
+  });
+
+  ipcMain.handle("app:set-wake-startup", (_event, enabled: boolean) => {
+    const flag = Boolean(enabled);
+    const nowIso = new Date().toISOString();
+    try {
+      if (db) {
+        db.run(
+          "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)",
+          ["voice_wake_on_startup", flag ? "true" : "false", nowIso],
+        );
+        saveDatabase();
+      }
+      if (process.platform === "win32" || process.platform === "darwin") {
+        app.setLoginItemSettings({
+          openAtLogin: flag,
+          path: process.execPath,
+          args: flag ? ["--hidden-voice"] : [],
+        });
+      }
+      return { ok: true, enabled: flag };
+    } catch (err: any) {
+      return { ok: false, enabled: flag, error: err?.message || String(err) };
+    }
+  });
+
+  ipcMain.handle("app:reveal-from-voice", async () => {
+    const isMainVisible =
+      Boolean(mainWindow) &&
+      !mainWindow!.isDestroyed() &&
+      mainWindow!.isVisible() &&
+      !mainWindow!.isMinimized();
+
+    if (!isMainVisible) {
+      if (!miniWindow || miniWindow.isDestroyed()) {
+        await createMiniWindow();
+      } else if (!miniWindow.isVisible()) {
+        miniWindow.showInactive();
+      }
+    }
+    return { revealedMini: !isMainVisible };
+  });
+
   ipcMain.handle("app:get-version", () => app.getVersion());
 
   ipcMain.handle("get-update-state", () => ({
@@ -1204,7 +1322,8 @@ function createWindow() {
       preload: path.join(app.getAppPath(), "electron", "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false, // ← ADD THIS LINE
+      sandbox: false,
+      backgroundThrottling: false,
       webSecurity: false,
       allowRunningInsecureContent: false,
     },
@@ -1221,8 +1340,10 @@ function createWindow() {
   }
 
   mainWindow.once("ready-to-show", () => {
-    mainWindow?.maximize();
-    mainWindow?.show();
+    if (!isHiddenVoiceLaunch) {
+      mainWindow?.maximize();
+      mainWindow?.show();
+    }
   });
 
   mainWindow.on("minimize", () => {
@@ -1433,6 +1554,7 @@ app.whenReady().then(async () => {
 app.on("before-quit", () => {
   app.isQuitting = true;
   voiceEngine.forceStopSync();
+  stopLocalModelServer();
   if (updateStartupTimer) {
     clearTimeout(updateStartupTimer);
     updateStartupTimer = null;

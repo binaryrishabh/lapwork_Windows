@@ -1,6 +1,6 @@
 {
   "name": "lapwork",
-  "version": "3.1.1",
+  "version": "3.2.0",
   "description": "lapwork - personal productivity tracker",
   "main": "electron/main.js",
   "type": "commonjs",
@@ -29,6 +29,7 @@
     "react-router-dom": "^6.30.3",
     "sql.js": "^1.14.1",
     "uuid": "^14.0.0",
+    "vosk-browser": "^0.0.8",
     "zustand": "^5.0.12"
   },
   "devDependencies": {

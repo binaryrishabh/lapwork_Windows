@@ -115,4 +115,16 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.on("voice:toggle-request", () => callback()),
   removeVoiceToggleRequestListener: () =>
     ipcRenderer.removeAllListeners("voice:toggle-request"),
+
+  voiceGetModelStatus: () => ipcRenderer.invoke("voice:get-model-status"),
+  voicePrepareModel: () => ipcRenderer.invoke("voice:prepare-model"),
+  voiceDeleteModel: () => ipcRenderer.invoke("voice:delete-model"),
+  onVoiceModelProgress: (callback) =>
+    subscribeChannel("voice:model-progress", callback),
+
+  appGetLaunchMode: () => ipcRenderer.invoke("app:get-launch-mode"),
+  appGetWakeStartup: () => ipcRenderer.invoke("app:get-wake-startup"),
+  appSetWakeStartup: (enabled) =>
+    ipcRenderer.invoke("app:set-wake-startup", enabled),
+  appRevealFromVoice: () => ipcRenderer.invoke("app:reveal-from-voice"),
 });

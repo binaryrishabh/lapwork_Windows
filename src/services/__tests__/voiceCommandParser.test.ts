@@ -11,7 +11,9 @@ import type {
   StudySession,
 } from '../../types/study';
 import {
+  isSpeaking,
   resetTtsSuppression,
+  speakFeedback,
   suppressVoiceForMs,
 } from '../ttsService';
 import { parseVoiceTranscript } from '../voiceCommandParser';
@@ -114,6 +116,10 @@ describe('Voice Command Parser & Executor', () => {
       lastCloudSyncAt: null,
       voiceStatus: 'off',
       voiceLocale: null,
+      voiceMicLevel: 0,
+      voicePartialTranscript: null,
+      voiceModelProgress: null,
+      voiceModelStatus: null,
       lastVoiceTranscript: null,
       lastVoiceConfidence: null,
       lastVoiceAction: null,
@@ -161,6 +167,32 @@ describe('Voice Command Parser & Executor', () => {
       type: 'ignored',
       reason: 'no-wake-word',
       raw: 'timer pause',
+    });
+
+    // Background lecture speech & leading filler boundary checks
+    expect(
+      parseVoiceTranscript(
+        'the timer interrupts the CPU every 10 milliseconds',
+      ),
+    ).toEqual({
+      type: 'ignored',
+      reason: 'no-wake-word',
+      raw: 'the timer interrupts the CPU every 10 milliseconds',
+    });
+
+    expect(parseVoiceTranscript("now let's pause here")).toEqual({
+      type: 'ignored',
+      reason: 'no-wake-word',
+      raw: "now let's pause here",
+    });
+
+    expect(parseVoiceTranscript('okay timer pause')).toEqual({
+      type: 'pause',
+    });
+
+    expect(parseVoiceTranscript('uh timer start 7B')).toEqual({
+      type: 'start',
+      lectureName: 'Lec 7B',
     });
   });
 
@@ -251,6 +283,22 @@ describe('Voice Command Parser & Executor', () => {
     expect(parseVoiceTranscript('Timer save and next 7B')).toEqual({
       type: 'next',
       lectureName: 'Lec 7B',
+    });
+
+    // Freeform topic names supported seamlessly by continuous Vosk ASR
+    expect(parseVoiceTranscript('Timer start graphs')).toEqual({
+      type: 'start',
+      lectureName: 'Graphs',
+    });
+
+    expect(parseVoiceTranscript('Timer start dynamic programming')).toEqual({
+      type: 'start',
+      lectureName: 'Dynamic programming',
+    });
+
+    expect(parseVoiceTranscript('Timer next mock test 2')).toEqual({
+      type: 'next',
+      lectureName: 'Mock test 2',
     });
   });
 
@@ -371,5 +419,57 @@ describe('Voice Command Parser & Executor', () => {
     expect(totalRes.feedbackText).toBe(
       "Today's total is 1 hour and 35 minutes",
     );
+  });
+
+  test('6. ttsService safety timeout clears speakingNow even if speechSynthesis never fires onend/onerror', async () => {
+    const g = globalThis as any;
+    const prevWindow = g.window;
+    const prevUtterance = g.SpeechSynthesisUtterance;
+
+    class MockUtterance {
+      text: string;
+      rate = 1;
+      pitch = 1;
+      onstart: (() => void) | null = null;
+      onend: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(text: string) {
+        this.text = text;
+      }
+    }
+
+    g.SpeechSynthesisUtterance = MockUtterance;
+    g.window = {
+      ...(prevWindow || {}),
+      speechSynthesis: {
+        cancel() {},
+        speak(_utt: MockUtterance) {
+          // Intentionally never invoke onend/onerror to simulate hung Chromium TTS
+        },
+      },
+    };
+
+    try {
+      resetTtsSuppression();
+      const pastEpochMs = Date.now() - 10_000;
+      const spoke = speakFeedback('Started Graphs', true, pastEpochMs, 20);
+      expect(spoke).toBe(true);
+      expect(isSpeaking(Date.now())).toBe(true);
+
+      await new Promise((r) => setTimeout(r, 45));
+      expect(isSpeaking(Date.now())).toBe(false);
+    } finally {
+      resetTtsSuppression();
+      if (prevWindow === undefined) {
+        delete g.window;
+      } else {
+        g.window = prevWindow;
+      }
+      if (prevUtterance === undefined) {
+        delete g.SpeechSynthesisUtterance;
+      } else {
+        g.SpeechSynthesisUtterance = prevUtterance;
+      }
+    }
   });
 });
