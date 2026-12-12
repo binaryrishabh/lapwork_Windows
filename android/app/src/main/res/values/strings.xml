@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Lapwork</string>
+    <string name="title_activity_main">Lapwork</string>
+    <string name="package_name">com.lapwork.app</string>
+    <string name="custom_url_scheme">com.lapwork.app</string>
+</resources>

@@ -7,6 +7,12 @@ import {
   computeRawElapsedMs,
   useStudyStore,
 } from './store/useStudyStore';
+import {
+  isAndroidNative,
+  registerAndroidResumeListener,
+  syncAndroidStatusBar,
+  updateAndroidTimerNotification,
+} from './services/androidBridge';
 import { formatClock, formatMinutesRounded } from './utils/formatTime';
 import Stopwatch from './Stopwatch';
 import History from './History';
@@ -136,10 +142,54 @@ function App() {
     };
   }, [flushPendingSheetSyncs]);
 
-  // Reflect active timer status on documentElement for ambient styling
+  // Reflect active timer status on documentElement and Android status bar / foreground notification
   useEffect(() => {
     document.documentElement.dataset.state = activeTimer.status;
   }, [activeTimer.status]);
+
+  useEffect(() => {
+    void syncAndroidStatusBar(theme);
+  }, [theme]);
+
+  useEffect(() => {
+    if (!isAndroidNative()) return;
+    void updateAndroidTimerNotification({
+      status: activeTimer.status,
+      lectureName: activeTimer.lectureName,
+      subject: activeTimer.subject,
+      startedAtEpochMs: activeTimer.startedAtEpochMs,
+      accumulatedMs: activeTimer.accumulatedMs,
+    });
+  }, [
+    activeTimer.status,
+    activeTimer.lectureName,
+    activeTimer.subject,
+    activeTimer.startedAtEpochMs,
+    activeTimer.accumulatedMs,
+    activeTimer.version,
+  ]);
+
+  useEffect(() => {
+    if (!isAndroidNative()) return;
+    return registerAndroidResumeListener(() => {
+      const st = useStudyStore.getState();
+      const hasSheetsUrl = Boolean((st.settings.sheets_webhook_url || '').trim());
+      if (
+        hasSheetsUrl &&
+        st.pendingSheetDates.length > 0 &&
+        (typeof navigator === 'undefined' || navigator.onLine !== false)
+      ) {
+        void st.flushPendingSheetSyncs();
+      }
+      if (
+        st.settings.firebase_sync_enabled === 'true' &&
+        st.cloudSyncStatus !== 'connected' &&
+        st.cloudSyncStatus !== 'connecting'
+      ) {
+        void st.connectCloudSync();
+      }
+    });
+  }, []);
 
   // Push timer snapshots to Electron main / mini-window on transitions and every 250ms while running
   useEffect(() => {

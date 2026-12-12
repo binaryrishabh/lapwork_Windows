@@ -21,6 +21,7 @@ import {
   formatShortDate,
 } from './utils/formatTime';
 import { getSubjectMeta } from './utils/subjects';
+import { triggerAndroidHaptic } from './services/androidBridge';
 import SubjectPicker from './Components/SubjectPicker';
 import SessionRowCard from './Components/SessionRowCard';
 import { showToast } from './Components/Toast';
@@ -254,6 +255,7 @@ function Stopwatch() {
 
   const handlePrimaryToggle = useCallback(async () => {
     await flushPendingMeta();
+    void triggerAndroidHaptic('medium');
     if (activeTimer.status === 'running') {
       await pause();
     } else if (activeTimer.status === 'paused') {
@@ -275,6 +277,7 @@ function Stopwatch() {
     await flushPendingMeta();
     const saved = await saveAndReset();
     if (saved) {
+      void triggerAndroidHaptic('medium');
       setShowNextPrompt(false);
       setConfirmDiscard(false);
       setShowNoteField(false);
@@ -292,6 +295,7 @@ function Stopwatch() {
     await flushPendingMeta();
     const trimmed = nextLectureName.trim();
     const prevSaved = await saveAndStartNext(trimmed, nextSubject);
+    void triggerAndroidHaptic('medium');
     setShowNextPrompt(false);
     setNextLectureName('');
     setConfirmDiscard(false);
@@ -308,6 +312,7 @@ function Stopwatch() {
 
   const handleSubtractActive = async (minutes: number) => {
     if (!Number.isFinite(minutes) || minutes <= 0) return;
+    void triggerAndroidHaptic('light');
     const res = await subtractActiveTime(minutes);
     setShowCustomSub(false);
     setCustomMinutes('');

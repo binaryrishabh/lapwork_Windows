@@ -1,3 +1,5 @@
+import { getLapworkVoicePlugin, isAndroidNative } from './androidBridge';
+
 const TAIL_BUFFER_MS = 800;
 
 let speakingNow = false;
@@ -51,6 +53,15 @@ export function speakFeedback(
 
   const estimatedSpeechMs = Math.min(8000, Math.max(1200, clean.length * 65));
   suppressVoiceForMs(estimatedSpeechMs + TAIL_BUFFER_MS, nowMs);
+
+  if (isAndroidNative()) {
+    void getLapworkVoicePlugin()
+      .speak({ text: clean })
+      .catch(() => {
+        // Ignore Android TTS errors
+      });
+    return true;
+  }
 
   if (
     typeof window === 'undefined' ||

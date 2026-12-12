@@ -6,6 +6,7 @@ import {
 } from '../store/useStudyStore';
 import { getLocalDateKey } from '../types/study';
 import { formatMs } from '../utils/formatTime';
+import { getLapworkVoicePlugin, isAndroidNative } from './androidBridge';
 import {
   formatDurationForSpeech,
   isSpeaking,
@@ -449,7 +450,59 @@ class ElectronSpeechController implements VoiceController {
   }
 }
 
+class AndroidSpeechController implements VoiceController {
+  private listenerHandle: { remove: () => Promise<void> } | null = null;
+
+  async start(
+    wakeWord: string,
+    onEvent: (ev: VoiceControllerEvent) => void,
+  ): Promise<void> {
+    if (this.listenerHandle !== null) {
+      await this.stop();
+    }
+    const plugin = getLapworkVoicePlugin();
+
+    onEvent({ type: 'status', status: 'starting' });
+    this.listenerHandle = await plugin.addListener('voiceEvent', (ev) => {
+      onEvent({
+        type: ev.type,
+        status: ev.status,
+        locale: ev.locale,
+        text: ev.text,
+        confidence: ev.confidence,
+        message: ev.message,
+      });
+    });
+
+    try {
+      await plugin.startListening({ wakeWord });
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error ? err.message : 'Failed to start Android voice';
+      onEvent({ type: 'error', message });
+    }
+  }
+
+  async stop(): Promise<void> {
+    const plugin = getLapworkVoicePlugin();
+    if (this.listenerHandle) {
+      try {
+        await this.listenerHandle.remove();
+      } catch {
+        // ignore
+      }
+      this.listenerHandle = null;
+    }
+    try {
+      await plugin.stopListening();
+    } catch {
+      // ignore
+    }
+  }
+}
+
 const electronController = new ElectronSpeechController();
+const androidController = new AndroidSpeechController();
 const browserController = new BrowserSpeechController();
 
 export function getVoiceController(): VoiceController {
@@ -458,6 +511,9 @@ export function getVoiceController(): VoiceController {
     typeof window.electronAPI?.voiceStart === 'function'
   ) {
     return electronController;
+  }
+  if (isAndroidNative()) {
+    return androidController;
   }
   return browserController;
 }
