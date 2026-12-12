@@ -15,7 +15,10 @@ import {
 } from '../../../electron/geminiVoiceBridge';
 import { setPlatformAdapter } from '../../platform';
 import { webFallbackAdapter } from '../../platform/webFallbackAdapter';
-import { parseGeminiVoiceResponse } from '../geminiVoiceClient';
+import {
+  parseGeminiVoiceActions,
+  parseGeminiVoiceResponse,
+} from '../geminiVoiceClient';
 import {
   HybridVoiceStateMachine,
   isGenuineConnectivityError,
@@ -27,7 +30,7 @@ import {
   rmsToMeterPercent,
 } from '../sileroVadEngine';
 import { executeVoiceCommand } from '../voiceService';
-import { useStudyStore } from '../../store/useStudyStore';
+import { computeNetElapsedMs, useStudyStore } from '../../store/useStudyStore';
 import { ALL_BUILTIN_TAGS } from '../../utils/subjects';
 
 describe('HybridVoiceStateMachine (online priority, zero offline RAM, 60s stability)', () => {
@@ -137,10 +140,10 @@ describe('HybridVoiceStateMachine (online priority, zero offline RAM, 60s stabil
 });
 
 describe('Audio Normalizer & WAV Encoder', () => {
-  test('normalizeSpeechClip removes DC offset and boosts quiet signals without clipping', () => {
+  test('normalizeSpeechClip removes DC offset, boosts quiet clips at most 4x, and leaves AGC-clear clips untouched', () => {
     expect(normalizeSpeechClip(new Float32Array(0)).length).toBe(0);
 
-    // Quiet signal (+0.02 DC offset, +/-0.05 amplitude)
+    // Quiet signal (+0.02 DC offset, +/-0.05 amplitude) -> boosted 4x max -> ~0.20 peak
     const quiet = new Float32Array([0.07, -0.03, 0.07, -0.03]);
     const normalized = normalizeSpeechClip(quiet);
     let maxAbs = 0;
@@ -150,8 +153,17 @@ describe('Audio Normalizer & WAV Encoder', () => {
       sum += normalized[i];
     }
     expect(Math.abs(sum)).toBeLessThan(1e-5);
-    expect(Math.abs(maxAbs - 0.6)).toBeLessThan(0.01);
+    expect(Math.abs(maxAbs - 0.2)).toBeLessThan(0.01);
     expect(maxAbs <= 1).toBe(true);
+
+    // Already clear WebRTC-AGC clip (peak 0.6 >= 0.45) -> NOT re-amplified
+    const agcClear = new Float32Array([0.6, -0.6, 0.4, -0.4]);
+    const clearOut = normalizeSpeechClip(agcClear);
+    let clearMax = 0;
+    for (let i = 0; i < clearOut.length; i++) {
+      clearMax = Math.max(clearMax, Math.abs(clearOut[i]));
+    }
+    expect(Math.abs(clearMax - 0.6)).toBeLessThan(0.01);
   });
 
   test('encodePcm16Wav emits valid 44-byte RIFF PCM16 WAV header and payload', () => {
@@ -423,16 +435,18 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
   });
 
   test('v3.4.4 fixes: dB mic meter scaling, genuine-only failover, and zero tag hallucination on "Lecture 5E"', () => {
-    // 1. Perceptual dBFS meter curve (-55 dB -> 0%, -6 dB -> 100%)
-    expect(rmsToMeterPercent(0.0005)).toBe(0);
+    // 1. Perceptual dBFS meter curve (-42 dB -> 0%, -6 dB -> 100%)
+    expect(rmsToMeterPercent(0.005)).toBe(0);
     expect(rmsToMeterPercent(0)).toBe(0);
-    expect(rmsToMeterPercent(0.015)).toBeGreaterThan(30);
-    expect(rmsToMeterPercent(0.015)).toBeLessThan(46);
+    expect(rmsToMeterPercent(0.025)).toBeGreaterThan(20);
+    expect(rmsToMeterPercent(0.025)).toBeLessThan(40);
+    expect(rmsToMeterPercent(0.15)).toBeGreaterThanOrEqual(70);
     expect(rmsToMeterPercent(0.8)).toBe(100);
     expect(rmsToMeterPercent(1.5)).toBe(100);
+    expect(getSileroSensitivityGain()).toBe(1.0);
     expect(getSileroSensitivityGain('normal')).toBe(1.0);
-    expect(getSileroSensitivityGain('high')).toBe(1.6);
-    expect(getSileroSensitivityGain('max')).toBe(2.4);
+    expect(getSileroSensitivityGain('high')).toBe(1.25);
+    expect(getSileroSensitivityGain('max')).toBe(1.5);
 
     // 2. Auto mode does NOT fail over on ignored / malformed JSON / API_ERROR / AUTH
     const sm = new HybridVoiceStateMachine({
@@ -482,6 +496,60 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
       transcript: 'timer start lecture 5E',
     });
     expect('subject' in parsedStart).toBe(false);
+  });
+
+  test('v3.4.5 fixes: parses and executes multi-step Hindi commands and increments version on rename', async () => {
+    const multiRaw = JSON.stringify({
+      transcript: 'iska naam lecture 7E kar do aur 5 minute jod do',
+      actions: [
+        { intent: 'rename', title: 'Lecture 7E', tag: null },
+        { intent: 'add', minutes: 5 },
+      ],
+    });
+    const parsedMulti = parseGeminiVoiceActions(multiRaw, ALL_BUILTIN_TAGS);
+    expect(parsedMulti.transcript).toBe(
+      'iska naam lecture 7E kar do aur 5 minute jod do',
+    );
+    expect(parsedMulti.actions).toEqual([
+      {
+        type: 'rename',
+        lectureName: 'Lecture 7E',
+        transcript: 'iska naam lecture 7E kar do aur 5 minute jod do',
+      },
+      {
+        type: 'add',
+        minutes: 5,
+        transcript: 'iska naam lecture 7E kar do aur 5 minute jod do',
+      },
+    ]);
+
+    // Store executes sequential actions cleanly while keeping existing subject & updating title/version
+    setPlatformAdapter(webFallbackAdapter);
+    await useStudyStore.getState().hydrate();
+    await useStudyStore.getState().resetTimer();
+    const t0 = 1_760_000_000_000;
+    await useStudyStore.getState().start('Lecture 5E', 'General', t0);
+    const prevVersion = useStudyStore.getState().activeTimer.version;
+
+    const chainRes = await useStudyStore
+      .getState()
+      .processParsedVoiceCommands(parsedMulti.actions, parsedMulti.transcript, {
+        ignoreEchoSuppression: true,
+        nowMs: t0,
+      });
+
+    expect(chainRes.result.executed).toBe(true);
+    expect(chainRes.result.toastMessage).toBe(
+      'Renamed to "Lecture 7E" · Added +5m · Total 5m',
+    );
+    const updatedTimer = useStudyStore.getState().activeTimer;
+    expect(updatedTimer.lectureName).toBe('Lecture 7E');
+    expect(updatedTimer.subject).toBe('General');
+    expect(computeNetElapsedMs(updatedTimer, t0)).toBe(5 * 60_000);
+    expect(updatedTimer.version).toBe(prevVersion + 2);
+    expect(useStudyStore.getState().lastVoiceTranscript).toBe(
+      'iska naam lecture 7E kar do aur 5 minute jod do',
+    );
   });
 
   test('defaults to gemini-3.5-flash-lite, strips models/ prefix, and auto-migrates deprecated presets', async () => {

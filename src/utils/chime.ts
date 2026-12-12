@@ -1,3 +1,8 @@
+import {
+  beginPlaybackMute,
+  schedulePlaybackUnmute,
+} from '../services/ttsService';
+
 let chimeAudioCtx: AudioContext | null = null;
 
 function getChimeAudioContext(): AudioContext | null {
@@ -28,6 +33,7 @@ export function playWakeChime(): void {
   try {
     const ctx = getChimeAudioContext();
     if (!ctx) return;
+    beginPlaybackMute(6000);
 
     const now = ctx.currentTime;
 
@@ -56,8 +62,9 @@ export function playWakeChime(): void {
     gain2.connect(ctx.destination);
     osc2.start(now + 0.055);
     osc2.stop(now + 0.145);
+    schedulePlaybackUnmute(145 + 700);
   } catch {
-    // Never fail voice pipeline if Web Audio output is unavailable
+    schedulePlaybackUnmute(700);
   }
 }
 
@@ -68,6 +75,7 @@ export function playSleepChime(): void {
   try {
     const ctx = getChimeAudioContext();
     if (!ctx) return;
+    beginPlaybackMute(6000);
 
     const now = ctx.currentTime;
     const osc = ctx.createOscillator();
@@ -82,7 +90,8 @@ export function playSleepChime(): void {
     gain.connect(ctx.destination);
     osc.start(now);
     osc.stop(now + 0.11);
+    schedulePlaybackUnmute(110 + 700);
   } catch {
-    // Ignore audio errors
+    schedulePlaybackUnmute(700);
   }
 }

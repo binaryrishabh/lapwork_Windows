@@ -3,32 +3,34 @@ import type { VoiceMicSensitivity } from './voskVoiceEngine';
 
 const TARGET_SAMPLE_RATE = 16000;
 const FRAME_SAMPLES = 512; // 32ms @ 16kHz (required by Silero VAD v5)
-const ONSET_PROB = 0.30;
-const RELEASE_PROB = 0.20;
-const PRE_ROLL_FRAMES = 13; // ~416ms
-const MIN_SPEECH_FRAMES = 6; // ~192ms
-const END_SILENCE_FRAMES = 20; // ~640ms
-const MAX_STANDBY_FRAMES = Math.ceil(5500 / 32); // 5.5s chatter cap
-const MAX_AWAKE_FRAMES = Math.ceil(12000 / 32); // 12s full utterance cap
+const ONSET_PROB = 0.45;
+const RELEASE_PROB = 0.30;
+const PRE_ROLL_FRAMES = 12; // ~384ms
+const MIN_SPEECH_FRAMES = 7; // ~224ms
+const STANDBY_END_SILENCE_FRAMES = 24; // ~768ms fast wake
+const AWAKE_END_SILENCE_FRAMES = 36; // ~1152ms allows natural Hindi sentence pauses
+const MAX_STANDBY_FRAMES = Math.ceil(6000 / 32); // 6.0s chatter cap
+const MAX_AWAKE_FRAMES = Math.ceil(15000 / 32); // 15s full sentence cap
 
-const METER_MIN_DB = -55;
+const METER_MIN_DB = -42;
 const METER_MAX_DB = -6;
 
 export function getSileroSensitivityGain(
   sensitivity?: VoiceMicSensitivity,
 ): number {
-  if (sensitivity === 'normal') return 1.0;
-  if (sensitivity === 'max') return 2.4;
-  return 1.6;
+  if (sensitivity === 'high') return 1.25;
+  if (sensitivity === 'max') return 1.5;
+  return 1.0;
 }
 
 /**
- * Perceptual dBFS microphone meter curve mapping -55 dB (silence) -> 0%
- * up to -6 dB (loud close speech) -> 100%, so soft laptop mics visibly react.
+ * Perceptual dBFS microphone meter curve mapping -42 dB (quiet room) -> 0%
+ * up to -6 dB (loud close speech) -> 100%, suppressing room hiss cleanly.
  */
 export function rmsToMeterPercent(rms: number): number {
   if (!Number.isFinite(rms) || rms <= 0) return 0;
   const dB = 20 * Math.log10(Math.max(rms, 1e-6));
+  if (dB <= METER_MIN_DB) return 0;
   const normalized = ((dB - METER_MIN_DB) / (METER_MAX_DB - METER_MIN_DB)) * 100;
   return Math.min(100, Math.max(0, Math.round(normalized)));
 }
@@ -51,8 +53,9 @@ export interface SileroVadCallbacks {
 }
 
 /**
- * DC-offset removal + peak normalization to ~-3 dBFS (0.707) with max 12x gain
- * so quiet/distant speech near the desk mic remains crisp for Gemini & Whisper.
+ * DC-offset removal + conservative peak normalization: leaves AGC-balanced
+ * clips untouched (peak >= 0.45) and caps boost at 4x (targeting 0.75 peak)
+ * so quiet clips gain clarity without amplifying room static.
  */
 export function normalizeSpeechClip(samples: Float32Array): Float32Array {
   const len = samples.length;
@@ -73,11 +76,11 @@ export function normalizeSpeechClip(samples: Float32Array): Float32Array {
     if (abs > peak) peak = abs;
   }
 
-  if (peak <= 1e-5) {
+  if (peak <= 1e-5 || peak >= 0.45) {
     return centered;
   }
 
-  const gain = Math.min(12.0, 0.707 / peak);
+  const gain = Math.min(4.0, 0.75 / peak);
   if (gain <= 1.001) {
     return centered;
   }
@@ -202,7 +205,6 @@ export class SileroVadEngine {
   private mediaStream: MediaStream | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
   private micGainNode: GainNode | null = null;
-  private compressorNode: DynamicsCompressorNode | null = null;
   private workletNode: AudioWorkletNode | null = null;
   private processorNode: ScriptProcessorNode | null = null;
   private zeroGain: GainNode | null = null;
@@ -212,6 +214,7 @@ export class SileroVadEngine {
   private preRoll: Float32Array[] = [];
   private activeFrames: Float32Array[] = [];
   private isSpeaking = false;
+  private playbackMuted = false;
   private silenceFrames = 0;
   private lastLevelEmitMs = 0;
   private running = false;
@@ -221,6 +224,21 @@ export class SileroVadEngine {
 
   public isRunning(): boolean {
     return this.running;
+  }
+
+  public setPlaybackMuted(muted: boolean): void {
+    this.playbackMuted = muted;
+    if (muted) {
+      this.pendingSamples = new Float32Array(0);
+      this.preRoll = [];
+      if (this.isSpeaking || this.activeFrames.length > 0 || this.silenceFrames > 0) {
+        this.isSpeaking = false;
+        this.activeFrames = [];
+        this.silenceFrames = 0;
+        this.callbacks?.onSpeechStateChange?.(false);
+      }
+      this.callbacks?.onLevel?.(0);
+    }
   }
 
   public setMicSensitivity(sensitivity?: VoiceMicSensitivity): void {
@@ -309,15 +327,8 @@ export class SileroVadEngine {
       this.micGainNode.gain.value = getSileroSensitivityGain(
         options?.micSensitivity,
       );
-      this.compressorNode = this.audioCtx.createDynamicsCompressor();
-      this.compressorNode.threshold.setValueAtTime(-16, this.audioCtx.currentTime);
-      this.compressorNode.knee.setValueAtTime(12, this.audioCtx.currentTime);
-      this.compressorNode.ratio.setValueAtTime(6, this.audioCtx.currentTime);
-      this.compressorNode.attack.setValueAtTime(0.003, this.audioCtx.currentTime);
-      this.compressorNode.release.setValueAtTime(0.15, this.audioCtx.currentTime);
 
       this.sourceNode.connect(this.micGainNode);
-      this.micGainNode.connect(this.compressorNode);
 
       this.zeroGain = this.audioCtx.createGain();
       this.zeroGain.gain.value = 0;
@@ -350,14 +361,14 @@ export class SileroVadEngine {
             handleChunk(event.data);
           }
         };
-        this.compressorNode.connect(this.workletNode);
+        this.micGainNode.connect(this.workletNode);
         this.workletNode.connect(this.zeroGain);
       } else {
         this.processorNode = this.audioCtx.createScriptProcessor(1024, 1, 1);
         this.processorNode.onaudioprocess = (ev: AudioProcessingEvent) => {
           handleChunk(new Float32Array(ev.inputBuffer.getChannelData(0)));
         };
-        this.compressorNode.connect(this.processorNode);
+        this.micGainNode.connect(this.processorNode);
         this.processorNode.connect(this.zeroGain);
       }
 
@@ -386,6 +397,17 @@ export class SileroVadEngine {
 
   private enqueueSamples(chunk16k: Float32Array): void {
     if (chunk16k.length === 0) return;
+
+    if (this.playbackMuted) {
+      const now = performance.now();
+      if (now - this.lastLevelEmitMs >= 80) {
+        this.lastLevelEmitMs = now;
+        this.callbacks?.onLevel?.(0);
+      }
+      this.pendingSamples = new Float32Array(0);
+      this.preRoll = [];
+      return;
+    }
 
     // Emit live mic meter level cleanly (~12Hz max)
     const now = performance.now();
@@ -431,6 +453,17 @@ export class SileroVadEngine {
 
   private async processFrame(frame: Float32Array): Promise<void> {
     if (!this.running || !this.session || !this.vadState || !this.srTensor) {
+      return;
+    }
+
+    if (this.playbackMuted) {
+      if (this.isSpeaking) {
+        this.isSpeaking = false;
+        this.activeFrames = [];
+        this.silenceFrames = 0;
+        this.callbacks?.onSpeechStateChange?.(false);
+      }
+      this.preRoll = [];
       return;
     }
 
@@ -482,9 +515,13 @@ export class SileroVadEngine {
     const stage = this.callbacks?.getWakeStage() || 'standby';
     const maxFrames =
       stage === 'awake' ? MAX_AWAKE_FRAMES : MAX_STANDBY_FRAMES;
+    const endSilenceFrames =
+      stage === 'awake'
+        ? AWAKE_END_SILENCE_FRAMES
+        : STANDBY_END_SILENCE_FRAMES;
 
     if (
-      this.silenceFrames >= END_SILENCE_FRAMES ||
+      this.silenceFrames >= endSilenceFrames ||
       this.activeFrames.length >= maxFrames
     ) {
       this.flushSegment();
@@ -551,12 +588,6 @@ export class SileroVadEngine {
       } catch {}
       this.processorNode = null;
     }
-    if (this.compressorNode) {
-      try {
-        this.compressorNode.disconnect();
-      } catch {}
-      this.compressorNode = null;
-    }
     if (this.micGainNode) {
       try {
         this.micGainNode.disconnect();
@@ -600,6 +631,7 @@ export class SileroVadEngine {
     this.preRoll = [];
     this.activeFrames = [];
     this.isSpeaking = false;
+    this.playbackMuted = false;
     this.silenceFrames = 0;
 
     if (releaseModelSession && this.session) {

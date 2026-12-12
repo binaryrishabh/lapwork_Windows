@@ -1,17 +1,75 @@
 import { getLapworkVoicePlugin, isAndroidNative } from './androidBridge';
 
-const TAIL_BUFFER_MS = 800;
+const TAIL_BUFFER_MS = 700;
 const TTS_SAFETY_TIMEOUT_MS = 8000;
+const PLAYBACK_UNMUTE_DELAY_MS = 700;
+const PLAYBACK_MUTE_MAX_MS = 6000;
 
 let speakingNow = false;
 let lastSpokenUntilEpochMs = 0;
 let safetyTimeoutId: ReturnType<typeof setTimeout> | null = null;
+let playbackUnmuteTimerId: ReturnType<typeof setTimeout> | null = null;
+let playbackMaxMuteTimerId: ReturnType<typeof setTimeout> | null = null;
+let playbackMuteHandler: ((muted: boolean) => void) | null = null;
 
 function clearSafetyTimer(): void {
   if (safetyTimeoutId !== null) {
     clearTimeout(safetyTimeoutId);
     safetyTimeoutId = null;
   }
+}
+
+function clearPlaybackMuteTimers(): void {
+  if (playbackUnmuteTimerId !== null) {
+    clearTimeout(playbackUnmuteTimerId);
+    playbackUnmuteTimerId = null;
+  }
+  if (playbackMaxMuteTimerId !== null) {
+    clearTimeout(playbackMaxMuteTimerId);
+    playbackMaxMuteTimerId = null;
+  }
+}
+
+export function registerPlaybackMuteHandler(
+  handler: ((muted: boolean) => void) | null,
+): void {
+  playbackMuteHandler = handler;
+}
+
+export function beginPlaybackMute(maxMs: number = PLAYBACK_MUTE_MAX_MS): void {
+  clearPlaybackMuteTimers();
+  try {
+    playbackMuteHandler?.(true);
+  } catch {
+    // ignore
+  }
+  playbackMaxMuteTimerId = setTimeout(() => {
+    playbackMaxMuteTimerId = null;
+    playbackUnmuteTimerId = null;
+    try {
+      playbackMuteHandler?.(false);
+    } catch {
+      // ignore
+    }
+  }, Math.max(200, maxMs));
+}
+
+export function schedulePlaybackUnmute(
+  delayMs: number = PLAYBACK_UNMUTE_DELAY_MS,
+): void {
+  if (playbackUnmuteTimerId !== null) {
+    clearTimeout(playbackUnmuteTimerId);
+  }
+  playbackUnmuteTimerId = setTimeout(() => {
+    clearPlaybackMuteTimers();
+    if (!speakingNow) {
+      try {
+        playbackMuteHandler?.(false);
+      } catch {
+        // ignore
+      }
+    }
+  }, Math.max(0, delayMs));
 }
 
 export function isSpeaking(nowMs: number = Date.now()): boolean {
@@ -34,8 +92,14 @@ export function suppressVoiceForMs(
 
 export function resetTtsSuppression(): void {
   clearSafetyTimer();
+  clearPlaybackMuteTimers();
   speakingNow = false;
   lastSpokenUntilEpochMs = 0;
+  try {
+    playbackMuteHandler?.(false);
+  } catch {
+    // ignore
+  }
 }
 
 export function formatDurationForSpeech(ms: number): string {
@@ -105,19 +169,23 @@ export function speakFeedback(
     utterance.pitch = 1.0;
 
     speakingNow = true;
+    beginPlaybackMute(PLAYBACK_MUTE_MAX_MS);
     safetyTimeoutId = setTimeout(() => {
       speakingNow = false;
       safetyTimeoutId = null;
+      schedulePlaybackUnmute(PLAYBACK_UNMUTE_DELAY_MS);
     }, Math.max(1, safetyTimeoutMs));
 
     utterance.onstart = () => {
       speakingNow = true;
+      beginPlaybackMute(PLAYBACK_MUTE_MAX_MS);
       suppressVoiceForMs(estimatedSpeechMs + TAIL_BUFFER_MS, Date.now());
     };
     const handleEnd = () => {
       clearSafetyTimer();
       speakingNow = false;
       lastSpokenUntilEpochMs = Date.now() + TAIL_BUFFER_MS;
+      schedulePlaybackUnmute(PLAYBACK_UNMUTE_DELAY_MS);
     };
     utterance.onend = handleEnd;
     utterance.onerror = handleEnd;
@@ -127,6 +195,7 @@ export function speakFeedback(
   } catch {
     clearSafetyTimer();
     speakingNow = false;
+    schedulePlaybackUnmute(0);
     return false;
   }
 }

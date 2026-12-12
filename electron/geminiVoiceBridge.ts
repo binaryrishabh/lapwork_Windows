@@ -461,7 +461,7 @@ function buildGeminiVoicePrompt(req: GeminiInterpretRequest): string {
 
   return [
     "You are the strict voice intent router for Lapwork, a distraction-free desktop focus timer.",
-    "The user may speak English, Hindi, or Hinglish (e.g. 'timer band karo', 'paanch minute aur add karo', 'naam change karke Lecture 5 kar do', 'timer hatao', 'timer shuru karo').",
+    "The user may speak English, Hindi, or Hinglish (e.g. 'timer band karo', 'paanch minute aur add karo', 'naam change karke Lecture 7E kar do', 'iska naam Lecture 5 kar do aur 5 minute jod do', 'timer hatao', 'timer shuru karo').",
     `Wake word: "${req.wakeWord}". Current voice stage: "${req.wakeStage}".`,
     `Current timer state: status="${req.activeTimer.status}", currentTitle="${req.activeTimer.lectureName}", currentTag="${req.activeTimer.subject}", netMinutes=${req.activeTimer.netMinutes}.`,
     `Available tag codes: ${tagList || "General (General)"}.`,
@@ -478,13 +478,21 @@ function buildGeminiVoicePrompt(req: GeminiInterpretRequest): string {
       ? "- If the speech does NOT begin with or address the wake word (for instance background YouTube lecture audio, conversation, coughing, or random noise), MUST output intent \"ignored\" with reason \"no-wake-word\"."
       : "- If the speech is clearly unintelligible noise, silence, or unrelated background speech, output intent \"ignored\" with reason \"unrecognized\".",
     "",
+    "INDIAN ENGLISH ALPHANUMERIC CODES & HINDI/HINGLISH PHRASING:",
+    "- Carefully preserve Indian English lecture/chapter codes and single-letter suffixes such as 'Lecture 5A', 'Lecture 7E', 'Lecture 9I', 'Chapter 4B', 'Lec 12C'. NEVER turn '9I' into 'Line Hi'/'Nine Eye' or '7E' into 'Seven He'.",
+    "- Support Hindi/Hinglish multi-word commands naturally:",
+    "  * Rename: 'iska naam Lecture 7E kar do', 'title change karke Graph DP rakh do', 'session ka naam badal ke System Design karo'",
+    "  * Start / Next: 'Lecture 5E shuru karo', 'ye save karke agla Lecture 8A start karo'",
+    "  * Adjust time: '5 minute aur jod do', 'paanch minute add karo', '10 minute kam kar do / ghatao / minus karo'",
+    "  * Control: 'ab isko pause kar do', 'phir se chalu karo / resume karo', 'is session ko discard karo', 'wapas lao / undo karo', 'tray mein bhej do'",
+    "",
     "STRICT ANTI-HALLUCINATION GROUNDING RULES FOR TITLE & TAG:",
     "- NEVER invent, guess, or prepend a subject/tag name (such as OS, CN, DSA, DBMS, EM, etc.) to `title` unless the user EXPLICITLY spoke that subject name in this audio clip.",
-    '- If the user says "Start lecture 5E" or "Lecture 5E", you MUST return {"intent":"start","title":"Lecture 5E","tag":null} — NEVER "OS Lecture 5E" and NEVER guess tag: "OS".',
+    '- If the user says "Start lecture 5E" or "Rename to Lecture 7E", you MUST set "title": "Lecture 5E" / "Lecture 7E" and "tag": null — NEVER "OS Lecture 5E" and NEVER guess tag: "OS".',
     "- Only set `tag` if the user explicitly spoke a tag/subject keyword matching the Available tag codes; otherwise ALWAYS return `\"tag\": null`.",
     "- Do NOT copy currentTag or currentTitle into a new command unless the user did not speak a title.",
     "",
-    "Supported intents (pick exactly one):",
+    "Supported intents (per action):",
     '- "wake": wake word addressed alone.',
     '- "start": start session, optionally setting `title` and `tag`.',
     '- "pause": pause/hold/ruk jao/break.',
@@ -503,10 +511,12 @@ function buildGeminiVoicePrompt(req: GeminiInterpretRequest): string {
     '- "mic_off": turn microphone off completely.',
     '- "ignored": not a valid command.',
     "",
-    'Return ONLY a single JSON object matching: {"intent":"...","transcript":"exact words heard","title":"","tag":null,"minutes":0,"reason":""}',
+    "OUTPUT FORMAT (JSON ONLY):",
+    '- For a SINGLE action: {"intent":"...","transcript":"exact words heard","title":"","tag":null,"minutes":0,"reason":""}',
+    '- For a MULTI-STEP chained request (up to 4 sequential actions in spoken order, e.g. "iska naam lecture 7E kar do aur 5 minute jod do"): {"transcript":"exact words heard","actions":[{"intent":"rename","title":"Lecture 7E","tag":null},{"intent":"add","minutes":5}]}',
     "Rules:",
+    "- Always fill `transcript` with the exact words spoken (in clean Latin/English script).",
     "- Match `tag` strictly to one of the available tag codes when EXPLICITLY spoken, otherwise `null`.",
-    "- Normalize lecture codes cleanly if spoken (e.g. 'lecture seven b' -> 'Lecture 7B' or 'Lec 7B', without adding any unspoken subject prefix).",
     "- Never invent commands if audio is silence or background speech.",
   ]
     .filter(Boolean)
@@ -561,7 +571,7 @@ export async function interpretAudioWithGemini(
     ],
     generationConfig: {
       temperature: 0,
-      maxOutputTokens: 256,
+      maxOutputTokens: 400,
       responseMimeType: "application/json",
     },
   };

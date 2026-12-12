@@ -51,33 +51,24 @@ function clampMinutes(val: unknown): number | null {
   return rounded;
 }
 
-/**
- * Strictly validates Gemini Flash JSON responses against Lapwork's allowed intents
- * and user tags. Never throws on malformed or fenced output.
- */
-export function parseGeminiVoiceResponse(
-  rawJson: string,
+const MAX_CHAINED_ACTIONS = 4;
+
+function parseSingleActionObject(
+  obj: any,
+  transcript: string,
   availableTags: ReadonlyArray<{ code: string; label?: string }>,
+  rawJson: string,
 ): GeminiVoiceCommandResult {
-  const jsonSlice = extractJsonObject(rawJson || '');
-  if (!jsonSlice) {
-    return { type: 'ignored', reason: 'unrecognized', raw: rawJson };
-  }
-
-  let obj: any;
-  try {
-    obj = JSON.parse(jsonSlice);
-  } catch {
-    return { type: 'ignored', reason: 'unrecognized', raw: rawJson };
-  }
-
   if (!obj || typeof obj !== 'object') {
-    return { type: 'ignored', reason: 'unrecognized', raw: rawJson };
+    return {
+      type: 'ignored',
+      reason: 'unrecognized',
+      raw: transcript || rawJson,
+      ...(transcript ? { transcript } : {}),
+    };
   }
 
   const intent = String(obj.intent || '').trim().toLowerCase();
-  const transcript =
-    typeof obj.transcript === 'string' ? obj.transcript.trim() : '';
   const rawTitle =
     typeof obj.title === 'string'
       ? obj.title
@@ -186,6 +177,82 @@ export function parseGeminiVoiceResponse(
   }
 }
 
+/**
+ * Parses either a single-intent JSON object OR a chained multi-step response
+ * (`{ transcript, actions: [...] }`, capped at 4 ordered actions).
+ */
+export function parseGeminiVoiceActions(
+  rawJson: string,
+  availableTags: ReadonlyArray<{ code: string; label?: string }>,
+): { transcript: string; actions: VoiceCommand[] } {
+  const jsonSlice = extractJsonObject(rawJson || '');
+  if (!jsonSlice) {
+    return {
+      transcript: '',
+      actions: [{ type: 'ignored', reason: 'unrecognized', raw: rawJson }],
+    };
+  }
+
+  let obj: any;
+  try {
+    obj = JSON.parse(jsonSlice);
+  } catch {
+    return {
+      transcript: '',
+      actions: [{ type: 'ignored', reason: 'unrecognized', raw: rawJson }],
+    };
+  }
+
+  if (!obj || typeof obj !== 'object') {
+    return {
+      transcript: '',
+      actions: [{ type: 'ignored', reason: 'unrecognized', raw: rawJson }],
+    };
+  }
+
+  const transcript =
+    typeof obj.transcript === 'string' ? obj.transcript.trim() : '';
+
+  if (Array.isArray(obj.actions)) {
+    const parsed = obj.actions
+      .slice(0, MAX_CHAINED_ACTIONS)
+      .map((item: unknown) =>
+        parseSingleActionObject(item, transcript, availableTags, rawJson),
+      );
+    const executable = parsed.filter((cmd) => cmd.type !== 'ignored');
+    if (executable.length > 0) {
+      return { transcript, actions: executable };
+    }
+    const firstIgnored = parsed[0] || {
+      type: 'ignored' as const,
+      reason: 'unrecognized' as const,
+      raw: transcript || rawJson,
+      ...(transcript ? { transcript } : {}),
+    };
+    return { transcript, actions: [firstIgnored] };
+  }
+
+  const single = parseSingleActionObject(obj, transcript, availableTags, rawJson);
+  return { transcript, actions: [single] };
+}
+
+/**
+ * Strictly validates Gemini Flash JSON responses against Lapwork's allowed intents
+ * and user tags. Never throws on malformed or fenced output.
+ */
+export function parseGeminiVoiceResponse(
+  rawJson: string,
+  availableTags: ReadonlyArray<{ code: string; label?: string }>,
+): GeminiVoiceCommandResult {
+  const { transcript, actions } = parseGeminiVoiceActions(rawJson, availableTags);
+  const first = actions[0] || {
+    type: 'ignored' as const,
+    reason: 'unrecognized' as const,
+    raw: transcript || rawJson,
+  };
+  return transcript ? { ...first, transcript } : first;
+}
+
 export async function interpretWithGeminiBridge(params: {
   wavBase64: string;
   wakeWord: string;
@@ -227,10 +294,18 @@ export async function interpretWithGeminiBridge(params: {
     };
   }
 
-  const command = parseGeminiVoiceResponse(res.rawText, params.tags);
+  const parsed = parseGeminiVoiceActions(res.rawText, params.tags);
+  const primary = parsed.actions[0];
+  const command: GeminiVoiceCommandResult | undefined = primary
+    ? parsed.transcript
+      ? { ...primary, transcript: parsed.transcript }
+      : primary
+    : undefined;
   return {
     ok: true as const,
     command,
+    commands: parsed.actions,
+    transcript: parsed.transcript,
     latencyMs: res.latencyMs ?? 0,
   };
 }

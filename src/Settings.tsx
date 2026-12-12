@@ -220,10 +220,10 @@ function Settings() {
     settings.voice_auto_listen !== 'false',
   );
   const [micSensitivity, setMicSensitivity] = useState<'normal' | 'high' | 'max'>(
-    settings.voice_mic_sensitivity === 'normal' ||
+    settings.voice_mic_sensitivity === 'high' ||
       settings.voice_mic_sensitivity === 'max'
       ? settings.voice_mic_sensitivity
-      : 'high',
+      : 'normal',
   );
   const [awakeSeconds, setAwakeSeconds] = useState(
     settings.voice_awake_seconds === '0' ||
@@ -364,10 +364,10 @@ function Settings() {
       setIsCustomGeminiModel(!isGeminiPresetModel(settings.voice_gemini_model));
     }
     setMicSensitivity(
-      settings.voice_mic_sensitivity === 'normal' ||
+      settings.voice_mic_sensitivity === 'high' ||
         settings.voice_mic_sensitivity === 'max'
         ? settings.voice_mic_sensitivity
-        : 'high',
+        : 'normal',
     );
     setAwakeSeconds(
       settings.voice_awake_seconds === '0' ||
@@ -1790,16 +1790,16 @@ function Settings() {
                             value={micSensitivity}
                             onChange={(e) =>
                               void handleMicSensitivityChange(
-                                e.target.value === 'normal' ||
+                                e.target.value === 'high' ||
                                   e.target.value === 'max'
                                   ? e.target.value
-                                  : 'high',
+                                  : 'normal',
                               )
                             }
                           >
-                            <option value="normal">Normal (1.0× Boost)</option>
-                            <option value="high">High (1.6× Boost · Recommended)</option>
-                            <option value="max">Max / Quiet Mic (2.4× Boost)</option>
+                            <option value="normal">Normal (1.0× — Recommended with Auto-Gain)</option>
+                            <option value="high">High (1.25×)</option>
+                            <option value="max">Max / Very Quiet Mic (1.5×)</option>
                           </select>
                         </label>
                       )}

@@ -40,6 +40,7 @@ export interface VoiceControllerEvent {
   level?: number;
   progress?: VoiceModelProgressPayload;
   command?: VoiceCommand;
+  commands?: VoiceCommand[];
   confidence?: number;
   message?: string;
 }
@@ -74,6 +75,7 @@ export interface VoiceController {
     },
   ) => Promise<void>;
   stop: () => Promise<void>;
+  setPlaybackMuted?: (muted: boolean) => void;
 }
 
 export interface VoiceExecutionResult {
@@ -110,6 +112,7 @@ export async function executeVoiceCommand(
   options?: {
     ttsEnabled?: boolean;
     ignoreEchoSuppression?: boolean;
+    suppressTts?: boolean;
     nowMs?: number;
   },
 ): Promise<VoiceExecutionResult> {
@@ -315,7 +318,7 @@ export async function executeVoiceCommand(
 
     case 'subtract': {
       if (store.activeTimer.status !== 'idle') {
-        const sub = await store.subtractActiveTime(command.minutes);
+        const sub = await store.subtractActiveTime(command.minutes, nowMs);
         const subMins = Math.round(sub.deductedMs / 60_000);
         if (subMins > 0) {
           const remSpeech = formatDurationForSpeech(sub.remainingMs);
@@ -371,7 +374,7 @@ export async function executeVoiceCommand(
 
     case 'add': {
       const wasIdle = store.activeTimer.status === 'idle';
-      const added = await store.adjustActiveTimerByMs(command.minutes * 60_000);
+      const added = await store.adjustActiveTimerByMs(command.minutes * 60_000, nowMs);
       const addMins = Math.round(added.deltaMs / 60_000);
       if (addMins > 0) {
         if (wasIdle) {
@@ -521,7 +524,7 @@ export async function executeVoiceCommand(
     }
   }
 
-  if (result.feedbackText) {
+  if (result.feedbackText && !options?.suppressTts) {
     speakFeedback(result.feedbackText, ttsEnabled, nowMs);
   }
 
@@ -700,6 +703,10 @@ class ElectronHybridSpeechController implements VoiceController {
 
   async stop(): Promise<void> {
     await getHybridVoiceController().stop();
+  }
+
+  public setPlaybackMuted(muted: boolean): void {
+    getHybridVoiceController().setPlaybackMuted(muted);
   }
 }
 

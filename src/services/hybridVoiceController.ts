@@ -3,7 +3,7 @@ import type {
   CapturedSpeechSegment,
   SileroVadEngine,
 } from './sileroVadEngine';
-import { isSpeaking } from './ttsService';
+import { isSpeaking, registerPlaybackMuteHandler } from './ttsService';
 import type { VoiceCommand } from './voiceCommandParser';
 import {
   buildVoskGrammar,
@@ -354,6 +354,7 @@ export type HybridEventCallback = (ev: {
   message?: string;
   progress?: VoiceModelProgressPayload;
   command?: VoiceCommand;
+  commands?: VoiceCommand[];
 }) => void;
 
 export class ElectronHybridVoiceController {
@@ -422,6 +423,10 @@ export class ElectronHybridVoiceController {
 
   public setMicSensitivity(sensitivity?: VoiceMicSensitivity): void {
     this.vad?.setMicSensitivity(sensitivity);
+  }
+
+  public setPlaybackMuted(muted: boolean): void {
+    this.vad?.setPlaybackMuted(muted);
   }
 
   public async refreshElectronState(): Promise<HybridEngineStatus> {
@@ -537,6 +542,10 @@ export class ElectronHybridVoiceController {
         if (seq !== this.startSequence) return;
         this.vad = new Ctor();
       }
+
+      registerPlaybackMuteHandler((muted) => {
+        this.vad?.setPlaybackMuted(muted);
+      });
 
       await this.vad.start(
         prep.sileroUrl,
@@ -661,7 +670,8 @@ export class ElectronHybridVoiceController {
         onEvent({
           type: 'command',
           command: res.command,
-          text: res.command.transcript || '',
+          commands: res.commands ?? [res.command],
+          text: res.transcript || res.command.transcript || '',
         });
         return;
       }
@@ -957,6 +967,8 @@ export class ElectronHybridVoiceController {
       } catch {}
       this.unsubProgress = null;
     }
+
+    registerPlaybackMuteHandler(null);
 
     this.detachConnectivityWatchers();
     this.sm.dispose();

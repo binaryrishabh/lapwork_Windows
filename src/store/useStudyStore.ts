@@ -17,7 +17,7 @@ import {
   resolveSessionMerge,
   shouldAcceptRemoteTimer,
 } from '../services/syncConflict';
-import { isSpeaking } from '../services/ttsService';
+import { isSpeaking, speakFeedback } from '../services/ttsService';
 import {
   getHybridVoiceController,
   type HybridEngineStatus,
@@ -419,10 +419,23 @@ export interface StudyStoreState {
   stopVoiceListening: () => Promise<void>;
   sleepVoiceToStandby: () => Promise<void>;
   toggleVoiceListening: () => Promise<void>;
+  processParsedVoiceCommands: (
+    commands: VoiceCommand[],
+    transcript: string,
+    options?: {
+      ignoreEchoSuppression?: boolean;
+      confidence?: number;
+      nowMs?: number;
+    },
+  ) => Promise<{ command: VoiceCommand; result: VoiceExecutionResult }>;
   processParsedVoiceCommand: (
     command: VoiceCommand,
     transcript: string,
-    options?: { ignoreEchoSuppression?: boolean; confidence?: number },
+    options?: {
+      ignoreEchoSuppression?: boolean;
+      confidence?: number;
+      nowMs?: number;
+    },
   ) => Promise<{ command: VoiceCommand; result: VoiceExecutionResult }>;
   processVoiceTranscript: (
     transcript: string,
@@ -1255,7 +1268,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       getHybridVoiceController().setEngineMode(mode);
     } else if (key === 'voice_mic_sensitivity') {
       const sens: VoiceMicSensitivity =
-        value === 'normal' || value === 'max' ? value : 'high';
+        value === 'high' || value === 'max' ? value : 'normal';
       getHybridVoiceController().setMicSensitivity(sens);
     } else if (key === 'voice_gemini_model') {
       void get().refreshHybridVoiceState();
@@ -1800,9 +1813,9 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     lastPartialWakeAtMs = 0;
     const rawSensitivity = settings.voice_mic_sensitivity;
     const micSensitivity: VoiceMicSensitivity =
-      rawSensitivity === 'normal' || rawSensitivity === 'max'
+      rawSensitivity === 'high' || rawSensitivity === 'max'
         ? rawSensitivity
-        : 'high';
+        : 'normal';
     const voiceEngineMode: VoiceEngineMode =
       settings.voice_engine_mode === 'offline' ||
       settings.voice_engine_mode === 'online'
@@ -1922,9 +1935,15 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
             voiceModelProgress: null,
             voiceError: ev.message || 'Voice engine error',
           });
-        } else if (ev.type === 'command' && ev.command) {
+        } else if (ev.type === 'command' && (ev.commands?.length || ev.command)) {
           set({ voicePartialTranscript: null });
-          void get().processParsedVoiceCommand(ev.command, ev.text || '', {
+          const commands =
+            ev.commands && ev.commands.length > 0
+              ? ev.commands
+              : ev.command
+                ? [ev.command]
+                : [];
+          void get().processParsedVoiceCommands(commands, ev.text || '', {
             confidence: ev.confidence,
           });
         } else if (ev.type === 'transcript' && ev.text) {
@@ -2014,7 +2033,23 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
   async processParsedVoiceCommand(
     command: VoiceCommand,
     transcript: string,
-    options?: { ignoreEchoSuppression?: boolean; confidence?: number },
+    options?: {
+      ignoreEchoSuppression?: boolean;
+      confidence?: number;
+      nowMs?: number;
+    },
+  ) {
+    return get().processParsedVoiceCommands([command], transcript, options);
+  },
+
+  async processParsedVoiceCommands(
+    commands: VoiceCommand[],
+    transcript: string,
+    options?: {
+      ignoreEchoSuppression?: boolean;
+      confidence?: number;
+      nowMs?: number;
+    },
   ) {
     const state = get();
     const suppressedByEcho = !options?.ignoreEchoSuppression && isSpeaking();
@@ -2054,7 +2089,56 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       }, awakeMs);
     };
 
-    if (command.type === 'wake') {
+    const nonIgnored = commands
+      .filter((cmd) => cmd.type !== 'ignored')
+      .slice(0, 4);
+
+    if (nonIgnored.length === 0) {
+      const firstIgnored: VoiceCommand =
+        commands[0]?.type === 'ignored'
+          ? commands[0]
+          : {
+              type: 'ignored',
+              reason: 'unrecognized',
+              raw: transcript,
+            };
+      if (
+        !isAwake &&
+        firstIgnored.type === 'ignored' &&
+        firstIgnored.reason === 'no-wake-word'
+      ) {
+        return {
+          command: firstIgnored,
+          result: {
+            executed: false,
+            feedbackText: '',
+            toastMessage: '',
+            tone: 'info' as const,
+          },
+        };
+      }
+
+      set({
+        lastVoiceTranscript: transcript,
+        lastVoiceConfidence: options?.confidence ?? null,
+        lastVoiceAction: `Unrecognized: "${transcript.trim()}"`,
+      });
+      return {
+        command: firstIgnored,
+        result: {
+          executed: false,
+          feedbackText: '',
+          toastMessage: '',
+          tone: 'info' as const,
+        },
+      };
+    }
+
+    const hasWake = nonIgnored.some((cmd) => cmd.type === 'wake');
+    const actions = nonIgnored.filter((cmd) => cmd.type !== 'wake');
+
+    if (actions.length === 0) {
+      const wakeCmd = nonIgnored[0];
       const dedupPartialWake =
         isAwake && Date.now() - lastPartialWakeAtMs < 1200;
       scheduleRollingAwake(state.settings);
@@ -2078,38 +2162,9 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       }
 
       return {
-        command,
+        command: wakeCmd,
         result: {
           executed: true,
-          feedbackText: '',
-          toastMessage: '',
-          tone: 'info' as const,
-        },
-      };
-    }
-
-    if (command.type === 'ignored') {
-      if (!isAwake && command.reason === 'no-wake-word') {
-        return {
-          command,
-          result: {
-            executed: false,
-            feedbackText: '',
-            toastMessage: '',
-            tone: 'info' as const,
-          },
-        };
-      }
-
-      set({
-        lastVoiceTranscript: transcript,
-        lastVoiceConfidence: options?.confidence ?? null,
-        lastVoiceAction: `Unrecognized: "${transcript.trim()}"`,
-      });
-      return {
-        command,
-        result: {
-          executed: false,
           feedbackText: '',
           toastMessage: '',
           tone: 'info' as const,
@@ -2122,21 +2177,26 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       lastVoiceConfidence: options?.confidence ?? null,
     });
 
-    if (command.type === 'mic_off' || command.type === 'sleep_voice') {
-      clearAwakeWindowTimer();
+    const isChain = actions.length > 1;
+    const results: VoiceExecutionResult[] = [];
+    let stoppedMicOrSlept = false;
+
+    for (const cmd of actions) {
+      if (cmd.type === 'mic_off' || cmd.type === 'sleep_voice') {
+        clearAwakeWindowTimer();
+        stoppedMicOrSlept = true;
+      }
+      const stepResult = await executeVoiceCommand(cmd, get(), {
+        ignoreEchoSuppression: isChain ? true : options?.ignoreEchoSuppression,
+        suppressTts: isChain,
+        nowMs: options?.nowMs,
+      });
+      results.push(stepResult);
     }
 
-    const result = await executeVoiceCommand(command, get(), {
-      ignoreEchoSuppression: options?.ignoreEchoSuppression,
-    });
-
     const after = get();
-    if (
-      command.type !== 'mic_off' &&
-      command.type !== 'sleep_voice' &&
-      after.voiceStatus === 'listening'
-    ) {
-      if (isAwake) {
+    if (!stoppedMicOrSlept && after.voiceStatus === 'listening') {
+      if (isAwake || hasWake) {
         scheduleRollingAwake(after.settings);
         if (after.voiceWakeStage !== 'awake') {
           set({ voiceWakeStage: 'awake' });
@@ -2146,19 +2206,57 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       }
     }
 
-    if (result.toastMessage) {
+    let finalResult: VoiceExecutionResult;
+    if (!isChain) {
+      finalResult = results[0];
+    } else {
+      const executedParts = results.filter((r) => r.executed);
+      const toastSource = executedParts.length > 0 ? executedParts : results;
+      const combinedToast = toastSource
+        .map((r) => r.toastMessage)
+        .filter(Boolean)
+        .join(' · ');
+      const combinedSpeech = executedParts
+        .map((r) => r.feedbackText)
+        .filter(Boolean)
+        .join(', and ');
+      const hasUndoAction = results.some((r) => r.hasUndoAction);
+      const tone = results.some((r) => r.tone === 'success')
+        ? 'success'
+        : results.some((r) => r.tone === 'warning')
+          ? 'warning'
+          : 'info';
+
+      if (combinedSpeech) {
+        speakFeedback(
+          combinedSpeech,
+          after.settings.voice_tts_enabled !== 'false',
+          Date.now(),
+        );
+      }
+
+      finalResult = {
+        executed: executedParts.length > 0,
+        feedbackText: combinedSpeech,
+        toastMessage: combinedToast,
+        tone,
+        hasUndoAction,
+      };
+    }
+
+    if (finalResult.toastMessage) {
       set({
-        lastVoiceAction: result.toastMessage,
+        lastVoiceAction: finalResult.toastMessage,
         lastVoiceToast: {
           id: ++voiceToastCounter,
-          message: result.toastMessage,
-          tone: result.tone,
-          hasUndoAction: result.hasUndoAction,
+          message: finalResult.toastMessage,
+          tone: finalResult.tone,
+          hasUndoAction: finalResult.hasUndoAction,
         },
       });
     }
 
-    return { command, result };
+    return { command: actions[0], result: finalResult };
   },
 
   async processVoiceTranscript(

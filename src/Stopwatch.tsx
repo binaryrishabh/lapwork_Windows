@@ -129,11 +129,17 @@ function Stopwatch() {
     activeTimer.subject || 'General',
   );
 
-  // Sync from store only on hydration, session boundary transitions, or remote updates
+  // Sync from store on hydration, session transitions, remote updates, OR any external local mutation (e.g. voice rename/start/discard/undo)
   const wasHydratedRef = useRef(false);
   const prevSessionIdRef = useRef(activeTimer.sessionId);
   const prevStatusRef = useRef(activeTimer.status);
   const prevVersionRef = useRef(activeTimer.version);
+  const prevStoreTitleRef = useRef(activeTimer.lectureName);
+  const prevStoreSubjectRef = useRef(activeTimer.subject);
+  const prevStoreNoteRef = useRef(activeTimer.note);
+  const lastTypedTitleRef = useRef(activeTimer.lectureName);
+  const lastTypedNoteRef = useRef(activeTimer.note);
+  const metaDebounceRef = useRef<number | null>(null);
 
   useEffect(() => {
     const justHydrated = !wasHydratedRef.current && isHydrated;
@@ -145,15 +151,46 @@ function Stopwatch() {
       Boolean(activeTimer.updatedByDeviceId) &&
       Boolean(deviceId) &&
       activeTimer.updatedByDeviceId !== deviceId;
+    const externalTitleChanged =
+      activeTimer.lectureName !== prevStoreTitleRef.current &&
+      activeTimer.lectureName !== lastTypedTitleRef.current;
+    const externalNoteChanged =
+      activeTimer.note !== prevStoreNoteRef.current &&
+      activeTimer.note !== lastTypedNoteRef.current;
+    const externalSubjectChanged =
+      activeTimer.subject !== prevStoreSubjectRef.current;
 
     if (justHydrated || sessionChanged || becameIdle || isRemoteUpdate) {
+      if (metaDebounceRef.current) {
+        window.clearTimeout(metaDebounceRef.current);
+        metaDebounceRef.current = null;
+      }
       setLectureInput(activeTimer.lectureName);
+      lastTypedTitleRef.current = activeTimer.lectureName;
       setNoteInput(activeTimer.note);
+      lastTypedNoteRef.current = activeTimer.note;
       setShowNoteField(Boolean(activeTimer.note));
       if (activeTimer.status !== 'idle' || activeTimer.subject !== 'General') {
         setSelectedSubject(activeTimer.subject || 'General');
       } else if (settings.last_subject) {
         setSelectedSubject(settings.last_subject);
+      }
+    } else {
+      if (externalTitleChanged) {
+        if (metaDebounceRef.current) {
+          window.clearTimeout(metaDebounceRef.current);
+          metaDebounceRef.current = null;
+        }
+        setLectureInput(activeTimer.lectureName);
+        lastTypedTitleRef.current = activeTimer.lectureName;
+      }
+      if (externalNoteChanged) {
+        setNoteInput(activeTimer.note);
+        lastTypedNoteRef.current = activeTimer.note;
+        setShowNoteField(Boolean(activeTimer.note));
+      }
+      if (externalSubjectChanged) {
+        setSelectedSubject(activeTimer.subject || 'General');
       }
     }
 
@@ -161,6 +198,9 @@ function Stopwatch() {
     prevSessionIdRef.current = activeTimer.sessionId;
     prevStatusRef.current = activeTimer.status;
     prevVersionRef.current = activeTimer.version;
+    prevStoreTitleRef.current = activeTimer.lectureName;
+    prevStoreSubjectRef.current = activeTimer.subject;
+    prevStoreNoteRef.current = activeTimer.note;
   }, [
     activeTimer.version,
     activeTimer.sessionId,
@@ -175,7 +215,6 @@ function Stopwatch() {
   ]);
 
   // Debounced metadata persistence while typing
-  const metaDebounceRef = useRef<number | null>(null);
   const scheduleMetaSync = useCallback(
     (nextName: string, nextSubject: string, nextNote: string) => {
       if (metaDebounceRef.current) {
@@ -765,14 +804,14 @@ function Stopwatch() {
                 <span className="mono">
                   {voicePartialTranscript}
                 </span>
+              ) : lastVoiceTranscript ? (
+                <span className="mono">
+                  Heard: &ldquo;{lastVoiceTranscript}&rdquo;
+                  {lastVoiceAction ? ` → ${lastVoiceAction}` : ''}
+                </span>
               ) : isVoiceAwake ? (
                 <span>
                   Speak command: &ldquo;start 7B&rdquo; · &ldquo;rename ...&rdquo; · &ldquo;plus 10m&rdquo; · &ldquo;minus 5m&rdquo; · &ldquo;save&rdquo; · &ldquo;discard&rdquo; · &ldquo;undo&rdquo; · &ldquo;sleep&rdquo;
-                </span>
-              ) : lastVoiceTranscript ? (
-                <span className="mono">
-                  Last: &ldquo;{lastVoiceTranscript}&rdquo;
-                  {lastVoiceAction ? ` → ${lastVoiceAction}` : ''}
                 </span>
               ) : (
                 <span>
@@ -830,18 +869,19 @@ function Stopwatch() {
               onChange={(code) => void handleSubjectChange(code)}
             />
 
-            <input
-              type="text"
-              className="lecture-title-input"
-              placeholder="What are you focusing on?"
-              value={lectureInput}
-              onChange={(e) => {
-                const v = e.target.value;
-                setLectureInput(v);
-                scheduleMetaSync(v, selectedSubject, noteInput);
-              }}
-              onBlur={() => void flushPendingMeta()}
-            />
+              <input
+                type="text"
+                className="lecture-title-input"
+                placeholder="What are you focusing on?"
+                value={lectureInput}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  lastTypedTitleRef.current = v;
+                  setLectureInput(v);
+                  scheduleMetaSync(v, selectedSubject, noteInput);
+                }}
+                onBlur={() => void flushPendingMeta()}
+              />
 
             <button
               type="button"
@@ -863,6 +903,7 @@ function Stopwatch() {
                 value={noteInput}
                 onChange={(e) => {
                   const v = e.target.value;
+                  lastTypedNoteRef.current = v;
                   setNoteInput(v);
                   scheduleMetaSync(lectureInput, selectedSubject, v);
                 }}
