@@ -5,6 +5,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   computeNetElapsedMs,
   computeRawElapsedMs,
@@ -39,12 +40,17 @@ import {
 const SUBTRACT_PRESETS = [5, 15, 30, 60] as const;
 
 function Stopwatch() {
+  const navigate = useNavigate();
   const activeTimer = useStudyStore((s) => s.activeTimer);
   const sessions = useStudyStore((s) => s.sessions);
   const todaySessions = useStudyStore((s) => s.todaySessions);
   const settings = useStudyStore((s) => s.settings);
   const deviceId = useStudyStore((s) => s.deviceId);
   const isHydrated = useStudyStore((s) => s.isHydrated);
+  const sheetsSyncStatus = useStudyStore((s) => s.sheetsSyncStatus);
+  const lastSheetsSyncAt = useStudyStore((s) => s.lastSheetsSyncAt);
+  const lastSheetsSyncError = useStudyStore((s) => s.lastSheetsSyncError);
+  const pendingSheetDates = useStudyStore((s) => s.pendingSheetDates);
 
   const setLectureMeta = useStudyStore((s) => s.setLectureMeta);
   const setSetting = useStudyStore((s) => s.setSetting);
@@ -60,6 +66,10 @@ function Stopwatch() {
     (s) => s.subtractFromSavedSession,
   );
   const deleteSavedSession = useStudyStore((s) => s.deleteSavedSession);
+  const syncDateToSheetsNow = useStudyStore((s) => s.syncDateToSheetsNow);
+  const flushPendingSheetSyncs = useStudyStore(
+    (s) => s.flushPendingSheetSyncs,
+  );
 
   // Smooth rAF wall-clock tick for zero-drift display
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -368,6 +378,56 @@ function Stopwatch() {
         ? 'PAUSED'
         : 'READY';
 
+  const handleSyncPillClick = async () => {
+    if (sheetsSyncStatus === 'unconfigured') {
+      navigate('/settings');
+      return;
+    }
+    if (sheetsSyncStatus === 'syncing') return;
+
+    const res =
+      pendingSheetDates.length > 0
+        ? await flushPendingSheetSyncs()
+        : await syncDateToSheetsNow(todayKey);
+
+    if (res.ok) {
+      showToast('Google Sheets synced', 'success');
+    } else {
+      showToast(res.error || 'Google Sheets sync failed', 'error');
+    }
+  };
+
+  const syncPillVariant =
+    sheetsSyncStatus === 'unconfigured'
+      ? 'unconfigured'
+      : sheetsSyncStatus === 'syncing'
+        ? 'syncing'
+        : sheetsSyncStatus === 'error' || pendingSheetDates.length > 0
+          ? 'pending'
+          : sheetsSyncStatus === 'synced'
+            ? 'synced'
+            : 'idle';
+
+  const syncPillLabel =
+    syncPillVariant === 'unconfigured'
+      ? 'Local Only'
+      : syncPillVariant === 'syncing'
+        ? 'Syncing Sheets…'
+        : syncPillVariant === 'pending'
+          ? `Sync Pending (${Math.max(1, pendingSheetDates.length)})`
+          : syncPillVariant === 'synced'
+            ? 'Sheets Synced'
+            : 'Sheets Ready';
+
+  const syncPillTitle =
+    syncPillVariant === 'unconfigured'
+      ? 'Click to configure Google Sheets sync in Settings'
+      : syncPillVariant === 'pending'
+        ? `${lastSheetsSyncError ? lastSheetsSyncError + ' · ' : ''}Click to retry now`
+        : lastSheetsSyncAt
+          ? `Last synced: ${new Date(lastSheetsSyncAt).toLocaleString('en-IN')} · Click to sync today`
+          : 'Click to sync today to Google Sheets';
+
   return (
     <div className="focus-layout">
       {/* Left 62% — Focus Canvas */}
@@ -382,13 +442,15 @@ function Stopwatch() {
               {stateLabel}
             </span>
 
-            <span
-              className="meta-pill"
-              title="Saved locally to SQLite · Cloud sync ready in Steps 3–4"
+            <button
+              type="button"
+              className={`meta-pill meta-pill-btn sync-pill variant-${syncPillVariant}`}
+              onClick={() => void handleSyncPillClick()}
+              title={syncPillTitle}
             >
-              <span className="sync-dot local" />
-              Local
-            </span>
+              <span className={`sync-dot ${syncPillVariant}`} />
+              {syncPillLabel}
+            </button>
 
             <button
               type="button"

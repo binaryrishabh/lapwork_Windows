@@ -42,6 +42,9 @@ function App() {
   const subtractActiveTime = useStudyStore((s) => s.subtractActiveTime);
   const saveAndReset = useStudyStore((s) => s.saveAndReset);
   const resetTimer = useStudyStore((s) => s.resetTimer);
+  const flushPendingSheetSyncs = useStudyStore(
+    (s) => s.flushPendingSheetSyncs,
+  );
 
   const [showCloseDialog, setShowCloseDialog] = useState(false);
   const [updateBanner, setUpdateBanner] = useState<UpdateBannerState | null>(
@@ -51,10 +54,45 @@ function App() {
   const activeTimerRef = useRef(activeTimer);
   activeTimerRef.current = activeTimer;
 
-  // Hydrate SQLite / fallback state on mount
+  // Hydrate SQLite / fallback state on mount and flush pending Sheets syncs if configured
   useEffect(() => {
-    void hydrate();
+    let active = true;
+    void hydrate().then(() => {
+      if (!active) return;
+      const st = useStudyStore.getState();
+      const hasUrl = Boolean((st.settings.sheets_webhook_url || '').trim());
+      if (
+        hasUrl &&
+        st.pendingSheetDates.length > 0 &&
+        (typeof navigator === 'undefined' || navigator.onLine !== false)
+      ) {
+        void st.flushPendingSheetSyncs();
+      }
+    });
+    return () => {
+      active = false;
+    };
   }, [hydrate]);
+
+  // Retry pending Google Sheets syncs on network reconnect & every 5 minutes when pending
+  useEffect(() => {
+    const maybeFlush = () => {
+      const st = useStudyStore.getState();
+      const hasUrl = Boolean((st.settings.sheets_webhook_url || '').trim());
+      const isOnline =
+        typeof navigator === 'undefined' || navigator.onLine !== false;
+      if (hasUrl && isOnline && st.pendingSheetDates.length > 0) {
+        void flushPendingSheetSyncs();
+      }
+    };
+
+    window.addEventListener('online', maybeFlush);
+    const intervalId = window.setInterval(maybeFlush, 5 * 60 * 1000);
+    return () => {
+      window.removeEventListener('online', maybeFlush);
+      window.clearInterval(intervalId);
+    };
+  }, [flushPendingSheetSyncs]);
 
   // Reflect active timer status on documentElement for ambient styling
   useEffect(() => {

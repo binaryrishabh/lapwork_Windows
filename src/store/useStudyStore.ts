@@ -2,11 +2,72 @@ import { create } from 'zustand';
 import { v4 as uuidv4 } from 'uuid';
 import { getPlatformAdapter } from '../platform';
 import {
+  buildDaySyncPayload,
+  pushDayToSheets,
+  testSheetsWebhook,
+  type FetchLike,
+  type SheetsSyncResult,
+} from '../services/sheetsSync';
+import {
   getLocalDateKey,
   type ActiveTimerState,
   type SessionUpdatePatch,
   type StudySession,
 } from '../types/study';
+import { extractDateKey, shiftLocalDateKey } from '../utils/studyMetrics';
+
+export type SheetsSyncStatus =
+  | 'unconfigured'
+  | 'idle'
+  | 'syncing'
+  | 'synced'
+  | 'error';
+
+const PENDING_DATES_SETTING_KEY = 'sheets_pending_dates';
+const LAST_SYNC_SETTING_KEY = 'sheets_last_sync_at';
+
+let customSheetsFetchImpl: FetchLike | null = null;
+let sheetsDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let isFlushingSheets = false;
+
+export function setSheetsFetchImpl(fetchImpl: FetchLike | null): void {
+  customSheetsFetchImpl = fetchImpl;
+}
+
+export function clearSheetsSyncDebounce(): void {
+  if (sheetsDebounceTimer !== null) {
+    clearTimeout(sheetsDebounceTimer);
+    sheetsDebounceTimer = null;
+  }
+}
+
+function parsePendingDates(raw?: string): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const unique = new Set<string>();
+    for (const item of parsed) {
+      const key = typeof item === 'string' ? extractDateKey(item) : '';
+      if (key) unique.add(key);
+    }
+    return Array.from(unique);
+  } catch {
+    return [];
+  }
+}
+
+function deriveIdleSheetsStatus(
+  settings: Record<string, string>,
+  pendingDates: string[],
+  lastSyncAt: string | null,
+): SheetsSyncStatus {
+  const url = (settings.sheets_webhook_url || '').trim();
+  if (!url) return 'unconfigured';
+  if (pendingDates.length > 0) return 'idle';
+  if (lastSyncAt) return 'synced';
+  return 'idle';
+}
 
 export function computeNetElapsedMs(
   timer: ActiveTimerState,
@@ -71,6 +132,11 @@ export interface StudyStoreState {
   deviceId: string;
   isHydrated: boolean;
 
+  sheetsSyncStatus: SheetsSyncStatus;
+  lastSheetsSyncAt: string | null;
+  lastSheetsSyncError: string | null;
+  pendingSheetDates: string[];
+
   hydrate: () => Promise<void>;
   setLectureMeta: (name: string, subject: string, note?: string) => Promise<void>;
   start: (lectureName?: string, subject?: string, nowMs?: number) => Promise<void>;
@@ -95,6 +161,12 @@ export interface StudyStoreState {
   deleteSavedSession: (id: string) => Promise<void>;
   applyRemoteTimerState: (remote: ActiveTimerState) => Promise<boolean>;
   setSetting: (key: string, value: string) => Promise<void>;
+
+  queueSheetSyncForDate: (date: string) => Promise<void>;
+  flushPendingSheetSyncs: (fetchImpl?: FetchLike) => Promise<SheetsSyncResult>;
+  syncDateToSheetsNow: (date: string, fetchImpl?: FetchLike) => Promise<SheetsSyncResult>;
+  syncRecentDaysToSheets: (days?: number, fetchImpl?: FetchLike) => Promise<SheetsSyncResult>;
+  testSheetsConnection: (fetchImpl?: FetchLike) => Promise<SheetsSyncResult>;
 }
 
 function buildSavedSession(
@@ -135,8 +207,13 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
   settings: {},
   deviceId: '',
   isHydrated: false,
+  sheetsSyncStatus: 'unconfigured',
+  lastSheetsSyncAt: null,
+  lastSheetsSyncError: null,
+  pendingSheetDates: [],
 
   async hydrate() {
+    clearSheetsSyncDebounce();
     const adapter = getPlatformAdapter();
     const todayKey = getLocalDateKey();
     const [deviceId, remoteTimer, allSessions, todayFromAdapter, settings] =
@@ -154,6 +231,16 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
         ? todayFromAdapter.filter((s) => !s.deletedAt)
         : filterSessionsForDate(cleanSessions, todayKey);
 
+    const pendingSheetDates = parsePendingDates(
+      settings[PENDING_DATES_SETTING_KEY],
+    );
+    const lastSheetsSyncAt = settings[LAST_SYNC_SETTING_KEY] || null;
+    const sheetsSyncStatus = deriveIdleSheetsStatus(
+      settings,
+      pendingSheetDates,
+      lastSheetsSyncAt,
+    );
+
     set({
       deviceId,
       activeTimer: remoteTimer ?? createIdleTimerState(deviceId, 0),
@@ -161,6 +248,10 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       todaySessions,
       settings,
       isHydrated: true,
+      pendingSheetDates,
+      lastSheetsSyncAt,
+      lastSheetsSyncError: null,
+      sheetsSyncStatus,
     });
   },
 
@@ -330,6 +421,8 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       activeTimer: nextIdle,
     });
 
+    await get().queueSheetSyncForDate(session.date);
+
     return session;
   },
 
@@ -376,6 +469,10 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       todaySessions: filterSessionsForDate(nextSessions, todayKey),
       activeTimer: nextTimer,
     });
+
+    if (savedSession) {
+      await get().queueSheetSyncForDate(savedSession.date);
+    }
 
     return savedSession;
   },
@@ -449,6 +546,14 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       sessions: nextSessions,
       todaySessions: filterSessionsForDate(nextSessions, todayKey),
     });
+
+    const dateKey =
+      extractDateKey(existing.date) ||
+      extractDateKey(existing.startedAt) ||
+      extractDateKey(existing.createdAt);
+    if (dateKey) {
+      await get().queueSheetSyncForDate(dateKey);
+    }
   },
 
   async subtractFromSavedSession(id: string, minutes: number) {
@@ -493,10 +598,19 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       todaySessions: filterSessionsForDate(nextSessions, todayKey),
     });
 
+    const dateKey =
+      extractDateKey(existing.date) ||
+      extractDateKey(existing.startedAt) ||
+      extractDateKey(existing.createdAt);
+    if (dateKey) {
+      await get().queueSheetSyncForDate(dateKey);
+    }
+
     return { deductedMs, remainingMs };
   },
 
   async deleteSavedSession(id: string) {
+    const existing = get().sessions.find((s) => s.id === id);
     await getPlatformAdapter().softDeleteSession(id);
     const state = get();
     const nextSessions = state.sessions.filter((s) => s.id !== id);
@@ -506,6 +620,16 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       sessions: nextSessions,
       todaySessions: filterSessionsForDate(nextSessions, todayKey),
     });
+
+    if (existing) {
+      const dateKey =
+        extractDateKey(existing.date) ||
+        extractDateKey(existing.startedAt) ||
+        extractDateKey(existing.createdAt);
+      if (dateKey) {
+        await get().queueSheetSyncForDate(dateKey);
+      }
+    }
   },
 
   async applyRemoteTimerState(remote: ActiveTimerState) {
@@ -526,12 +650,227 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
 
   async setSetting(key: string, value: string) {
     await getPlatformAdapter().setSetting(key, value);
-    set((state) => ({
-      settings: {
+    set((state) => {
+      const nextSettings = {
         ...state.settings,
         [key]: value,
-      },
-    }));
+      };
+      const nextStatus =
+        key === 'sheets_webhook_url'
+          ? deriveIdleSheetsStatus(
+              nextSettings,
+              state.pendingSheetDates,
+              state.lastSheetsSyncAt,
+            )
+          : state.sheetsSyncStatus;
+      return {
+        settings: nextSettings,
+        sheetsSyncStatus: nextStatus,
+      };
+    });
+  },
+
+  async queueSheetSyncForDate(date: string) {
+    const dateKey = extractDateKey(date);
+    if (!dateKey) return;
+
+    const state = get();
+    const nextPending = state.pendingSheetDates.includes(dateKey)
+      ? state.pendingSheetDates
+      : [...state.pendingSheetDates, dateKey];
+
+    set({ pendingSheetDates: nextPending });
+    await getPlatformAdapter().setSetting(
+      PENDING_DATES_SETTING_KEY,
+      JSON.stringify(nextPending),
+    );
+
+    const webhookUrl = (state.settings.sheets_webhook_url || '').trim();
+    const autoSyncEnabled = state.settings.sheets_auto_sync !== 'false';
+
+    if (webhookUrl && autoSyncEnabled) {
+      clearSheetsSyncDebounce();
+      sheetsDebounceTimer = setTimeout(() => {
+        sheetsDebounceTimer = null;
+        void get().flushPendingSheetSyncs();
+      }, 2500);
+    }
+  },
+
+  async flushPendingSheetSyncs(fetchImpl?: FetchLike) {
+    if (isFlushingSheets) {
+      return { ok: false, error: 'Sync already in progress' };
+    }
+
+    const state = get();
+    const webhookUrl = (state.settings.sheets_webhook_url || '').trim();
+    if (!webhookUrl) {
+      set({ sheetsSyncStatus: 'unconfigured' });
+      return { ok: false, error: 'Google Sheets Webhook URL is not configured' };
+    }
+
+    if (state.pendingSheetDates.length === 0) {
+      set({
+        sheetsSyncStatus: state.lastSheetsSyncAt ? 'synced' : 'idle',
+        lastSheetsSyncError: null,
+      });
+      return { ok: true };
+    }
+
+    isFlushingSheets = true;
+    clearSheetsSyncDebounce();
+    set({ sheetsSyncStatus: 'syncing', lastSheetsSyncError: null });
+
+    const adapter = getPlatformAdapter();
+    const resolvedFetch = fetchImpl ?? customSheetsFetchImpl ?? undefined;
+    const datesToPush = [...state.pendingSheetDates];
+
+    try {
+      for (const dateKey of datesToPush) {
+        const currentState = get();
+        const secret = currentState.settings.sheets_webhook_secret || '';
+        const dateObj = new Date(`${dateKey}T00:00:00`);
+        const dailyGoalMs = getDailyGoalMs(currentState.settings, dateObj);
+        const payload = buildDaySyncPayload(
+          dateKey,
+          currentState.sessions,
+          dailyGoalMs,
+          secret,
+        );
+
+        const res = await pushDayToSheets(webhookUrl, payload, resolvedFetch);
+        if (!res.ok) {
+          set({
+            sheetsSyncStatus: 'error',
+            lastSheetsSyncError: res.error || 'Failed to sync with Google Sheets',
+          });
+          return {
+            ok: false,
+            error: res.error || 'Failed to sync with Google Sheets',
+          };
+        }
+
+        const syncedIds = currentState.sessions
+          .filter((s) => {
+            if (s.deletedAt) return false;
+            const k =
+              extractDateKey(s.date) ||
+              extractDateKey(s.startedAt) ||
+              extractDateKey(s.createdAt);
+            return k === dateKey;
+          })
+          .map((s) => s.id);
+
+        if (syncedIds.length > 0) {
+          await adapter.markSessionsSynced(syncedIds);
+        }
+
+        const syncedIdSet = new Set(syncedIds);
+        const remainingPending = get().pendingSheetDates.filter(
+          (d) => d !== dateKey,
+        );
+        const nowIso = new Date().toISOString();
+
+        await adapter.setSetting(
+          PENDING_DATES_SETTING_KEY,
+          JSON.stringify(remainingPending),
+        );
+        await adapter.setSetting(LAST_SYNC_SETTING_KEY, nowIso);
+
+        const updatedSessions = get().sessions.map((s) =>
+          syncedIdSet.has(s.id) ? { ...s, syncStatus: 'synced' as const } : s,
+        );
+        const todayKey = getLocalDateKey();
+
+        set({
+          pendingSheetDates: remainingPending,
+          lastSheetsSyncAt: nowIso,
+          sessions: updatedSessions,
+          todaySessions: filterSessionsForDate(updatedSessions, todayKey),
+        });
+      }
+
+      set({
+        sheetsSyncStatus: 'synced',
+        lastSheetsSyncError: null,
+      });
+      return { ok: true };
+    } finally {
+      isFlushingSheets = false;
+    }
+  },
+
+  async syncDateToSheetsNow(date: string, fetchImpl?: FetchLike) {
+    const dateKey = extractDateKey(date);
+    if (!dateKey) {
+      return { ok: false, error: 'Invalid date' };
+    }
+
+    const state = get();
+    if (!state.pendingSheetDates.includes(dateKey)) {
+      const nextPending = [dateKey, ...state.pendingSheetDates];
+      set({ pendingSheetDates: nextPending });
+      await getPlatformAdapter().setSetting(
+        PENDING_DATES_SETTING_KEY,
+        JSON.stringify(nextPending),
+      );
+    }
+
+    return get().flushPendingSheetSyncs(fetchImpl);
+  },
+
+  async syncRecentDaysToSheets(days: number = 7, fetchImpl?: FetchLike) {
+    const todayKey = getLocalDateKey();
+    const minKey = shiftLocalDateKey(todayKey, -(Math.max(1, days) - 1));
+    const state = get();
+
+    const dateSet = new Set<string>(state.pendingSheetDates);
+    dateSet.add(todayKey);
+
+    for (const s of state.sessions) {
+      if (s.deletedAt) continue;
+      const key =
+        extractDateKey(s.date) ||
+        extractDateKey(s.startedAt) ||
+        extractDateKey(s.createdAt);
+      if (key && key >= minKey && key <= todayKey) {
+        dateSet.add(key);
+      }
+    }
+
+    const nextPending = Array.from(dateSet).sort((a, b) => b.localeCompare(a));
+    set({ pendingSheetDates: nextPending });
+    await getPlatformAdapter().setSetting(
+      PENDING_DATES_SETTING_KEY,
+      JSON.stringify(nextPending),
+    );
+
+    return get().flushPendingSheetSyncs(fetchImpl);
+  },
+
+  async testSheetsConnection(fetchImpl?: FetchLike) {
+    const state = get();
+    const webhookUrl = (state.settings.sheets_webhook_url || '').trim();
+    const secret = state.settings.sheets_webhook_secret || '';
+    const resolvedFetch = fetchImpl ?? customSheetsFetchImpl ?? undefined;
+    const res = await testSheetsWebhook(webhookUrl, secret, resolvedFetch);
+    if (res.ok) {
+      set({
+        lastSheetsSyncError: null,
+        sheetsSyncStatus:
+          state.pendingSheetDates.length > 0
+            ? 'idle'
+            : state.lastSheetsSyncAt
+              ? 'synced'
+              : 'idle',
+      });
+    } else {
+      set({
+        sheetsSyncStatus: webhookUrl ? 'error' : 'unconfigured',
+        lastSheetsSyncError: res.error || 'Connection test failed',
+      });
+    }
+    return res;
   },
 }));
 
