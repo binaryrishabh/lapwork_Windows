@@ -45,27 +45,46 @@ const BEZEL_TICKS: readonly TickGeometry[] = Array.from({ length: 60 }, (_, i) =
   };
 });
 
-const FocusRing: React.FC<FocusRingProps> = ({
-  status,
-  elapsedMs,
-  rawElapsedMs,
-  subtractedMs,
-  liveTodayTotalMs,
-  dailyGoalMs,
-  tagMeta,
-}) => {
-  const safeGoalMs = Math.max(1, dailyGoalMs);
-  const goalRatio = Math.min(1, Math.max(0, liveTodayTotalMs / safeGoalMs));
-  const goalPct = Math.min(100, Math.round(goalRatio * 100));
-  const dashOffset = GOAL_CIRCUMFERENCE * (1 - goalRatio);
+const StaticDialTicks = React.memo(() => (
+  <g aria-hidden="true">
+    {BEZEL_TICKS.map((t) => (
+      <line
+        key={t.index}
+        x1={t.x1}
+        y1={t.y1}
+        x2={t.x2}
+        y2={t.y2}
+        stroke={t.major ? 'var(--dial-tick-major)' : 'var(--dial-tick)'}
+        strokeWidth={t.major ? 1.6 : 1}
+        strokeLinecap="round"
+      />
+    ))}
+  </g>
+));
 
-  const { sweepAngleDeg, activeTick } = useMemo(() => {
-    const secondsInMinute = (elapsedMs % 60_000) / 1000;
-    return {
-      sweepAngleDeg: (elapsedMs / 1000) * 6,
-      activeTick: Math.floor(secondsInMinute) % 60,
-    };
-  }, [elapsedMs]);
+const FocusRing: React.FC<FocusRingProps> = React.memo(
+  ({
+    status,
+    elapsedMs,
+    rawElapsedMs,
+    subtractedMs,
+    liveTodayTotalMs,
+    dailyGoalMs,
+    tagMeta,
+  }) => {
+    const safeGoalMs = Math.max(1, dailyGoalMs);
+    const goalRatio = Math.min(1, Math.max(0, liveTodayTotalMs / safeGoalMs));
+    const goalPct = Math.min(100, Math.round(goalRatio * 100));
+    const dashOffset = GOAL_CIRCUMFERENCE * (1 - goalRatio);
+
+    const { sweepAngleDeg, litTick } = useMemo(() => {
+      const secondsInMinute = (elapsedMs % 60_000) / 1000;
+      const idx = Math.floor(secondsInMinute) % 60;
+      return {
+        sweepAngleDeg: (elapsedMs / 1000) * 6,
+        litTick: BEZEL_TICKS[idx] || null,
+      };
+    }, [elapsedMs]);
 
   const accentStroke =
     status === 'running'
@@ -102,31 +121,21 @@ const FocusRing: React.FC<FocusRingProps> = ({
           strokeWidth="1"
         />
 
-        {/* Outer 60-tick precision bezel */}
-        <g aria-hidden="true">
-          {BEZEL_TICKS.map((t) => {
-            const isLit = status !== 'idle' && t.index === activeTick;
-            return (
-              <line
-                key={t.index}
-                x1={t.x1}
-                y1={t.y1}
-                x2={t.x2}
-                y2={t.y2}
-                stroke={
-                  isLit
-                    ? accentStroke
-                    : t.major
-                      ? 'var(--dial-tick-major)'
-                      : 'var(--dial-tick)'
-                }
-                strokeWidth={isLit ? 2.2 : t.major ? 1.6 : 1}
-                strokeLinecap="round"
-                opacity={isLit ? 0.95 : 1}
-              />
-            );
-          })}
-        </g>
+        {/* Outer 60-tick precision bezel (memoized static geometry + single active tick) */}
+        <StaticDialTicks />
+        {status !== 'idle' && litTick && (
+          <line
+            aria-hidden="true"
+            x1={litTick.x1}
+            y1={litTick.y1}
+            x2={litTick.x2}
+            y2={litTick.y2}
+            stroke={accentStroke}
+            strokeWidth={2.2}
+            strokeLinecap="round"
+            opacity={0.95}
+          />
+        )}
 
         {/* Inner daily goal track & active progress arc */}
         <circle
@@ -190,10 +199,13 @@ const FocusRing: React.FC<FocusRingProps> = ({
           {formatClock(elapsedMs)}
         </div>
 
-        {subtractedMs > 0 ? (
-          <div className="adjusted-pill mono">
-            Adjusted −{formatMinutesRounded(subtractedMs)} (Raw{' '}
-            {formatClock(rawElapsedMs)})
+        {subtractedMs !== 0 ? (
+          <div
+            className={`adjusted-pill mono${subtractedMs < 0 ? ' added' : ''}`}
+          >
+            {subtractedMs > 0
+              ? `Adjusted −${formatMinutesRounded(subtractedMs)} (Raw ${formatClock(rawElapsedMs)})`
+              : `Added +${formatMinutesRounded(Math.abs(subtractedMs))} (Raw ${formatClock(rawElapsedMs)})`}
           </div>
         ) : (
           <div className="dial-meta-footer">
@@ -209,6 +221,7 @@ const FocusRing: React.FC<FocusRingProps> = ({
       </div>
     </div>
   );
-};
+  },
+);
 
 export default FocusRing;

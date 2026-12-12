@@ -4,6 +4,7 @@ import { getSubjectMeta } from '../utils/subjects';
 import type { TimerSnapshotPayload } from '../types/global';
 import {
   IconMaximize,
+  IconMinus,
   IconPause,
   IconPlay,
   IconSave,
@@ -138,6 +139,15 @@ function MiniStopwatch() {
           <button
             type="button"
             className="mini-win-btn"
+            title="Minimize to Taskbar"
+            aria-label="Minimize to Taskbar"
+            onClick={() => void window.electronAPI?.minimizeMiniToTaskbar()}
+          >
+            <IconMinus size={12} />
+          </button>
+          <button
+            type="button"
+            className="mini-win-btn"
             title="Expand to main window (F)"
             onClick={() => void window.electronAPI?.restoreMainWindow()}
           >
@@ -176,9 +186,13 @@ function MiniStopwatch() {
             />
           )}
           <span className="mini-clock mono">{formatClock(displayMs)}</span>
-          {snapshot.subtractedMs > 0 && (
-            <span className="mini-adj-tag mono">
-              −{formatMinutesRounded(snapshot.subtractedMs)}
+          {snapshot.subtractedMs !== 0 && (
+            <span
+              className={`mini-adj-tag mono${snapshot.subtractedMs < 0 ? ' added' : ''}`}
+            >
+              {snapshot.subtractedMs > 0
+                ? `−${formatMinutesRounded(snapshot.subtractedMs)}`
+                : `+${formatMinutesRounded(Math.abs(snapshot.subtractedMs))}`}
             </span>
           )}
         </div>

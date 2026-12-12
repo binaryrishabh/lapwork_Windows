@@ -97,6 +97,7 @@ export interface ElectronAPI {
   removeStopwatchStateListener: () => void;
 
   restoreMainWindow: () => Promise<void>;
+  minimizeMiniToTaskbar: () => Promise<void>;
   sendStopwatchCommand: (command: string) => void;
   minimizeToTray: () => Promise<void>;
   sendElapsedToMain: (elapsedMs: number) => void;
@@ -169,6 +170,7 @@ export interface ElectronAPI {
     enabled: boolean,
   ) => Promise<{ ok: boolean; enabled: boolean; error?: string }>;
   appRevealFromVoice: () => Promise<{ revealedMini: boolean }>;
+  onPowerResume: (callback: () => void) => () => void;
 }
 
 declare global {

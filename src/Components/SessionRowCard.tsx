@@ -14,6 +14,10 @@ import { IconCheck, IconEdit, IconMinus, IconTrash, IconX } from './icons';
 interface SessionRowCardProps {
   session: StudySession;
   onSubtract: (id: string, minutes: number) => Promise<{ deductedMs: number; remainingMs: number }>;
+  onAdjust?: (
+    id: string,
+    deltaMs: number,
+  ) => Promise<{ deltaMs: number; remainingMs: number }>;
   onEdit: (
     id: string,
     patch: { name?: string; subject?: string; note?: string; totalMs?: number },
@@ -21,17 +25,14 @@ interface SessionRowCardProps {
   onDelete: (id: string) => Promise<void>;
 }
 
-const SUBTRACT_PRESETS = [5, 15, 30, 60] as const;
+const ADJUST_PRESETS = [5, 15, 30, 60] as const;
 
-const SessionRowCard: React.FC<SessionRowCardProps> = ({
-  session,
-  onSubtract,
-  onEdit,
-  onDelete,
-}) => {
-  const [subMenuOpen, setSubMenuOpen] = useState(false);
-  const [isEditing, setIsEditing] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState(false);
+const SessionRowCard: React.FC<SessionRowCardProps> = React.memo(
+  ({ session, onSubtract, onAdjust, onEdit, onDelete }) => {
+    const [subMenuOpen, setSubMenuOpen] = useState(false);
+    const [adjustMode, setAdjustMode] = useState<'subtract' | 'add'>('subtract');
+    const [isEditing, setIsEditing] = useState(false);
+    const [confirmDelete, setConfirmDelete] = useState(false);
 
   const [editName, setEditName] = useState(session.name);
   const [editSubject, setEditSubject] = useState(session.subject || 'General');
@@ -73,9 +74,34 @@ const SessionRowCard: React.FC<SessionRowCardProps> = ({
     setIsEditing(true);
   };
 
-  const handleQuickSubtract = async (mins: number) => {
-    const res = await onSubtract(session.id, mins);
+  const handleQuickAdjust = async (mins: number) => {
     setSubMenuOpen(false);
+    if (adjustMode === 'add') {
+      const adjustFn = onAdjust ?? useStudyStore.getState().adjustSavedSessionByMs;
+      const res = await adjustFn(session.id, mins * 60_000);
+      if (res.deltaMs > 0) {
+        showToast(
+          `Added +${formatMinutesRounded(res.deltaMs)} · Total ${formatMs(res.remainingMs, true)}`,
+          'success',
+        );
+      }
+      return;
+    }
+
+    if (onAdjust) {
+      const res = await onAdjust(session.id, -mins * 60_000);
+      if (res.deltaMs < 0) {
+        showToast(
+          `Subtracted ${formatMinutesRounded(Math.abs(res.deltaMs))} · Remaining ${formatMs(res.remainingMs, true)}`,
+          'info',
+        );
+      } else {
+        showToast('Session duration is already 0m', 'info');
+      }
+      return;
+    }
+
+    const res = await onSubtract(session.id, mins);
     if (res.deductedMs > 0) {
       showToast(
         `Subtracted ${formatMinutesRounded(res.deductedMs)} · Remaining ${formatMs(res.remainingMs, true)}`,
@@ -142,12 +168,14 @@ const SessionRowCard: React.FC<SessionRowCardProps> = ({
                   session.createdAt,
                 )}
               </span>
-              {session.subtractedMs > 0 && (
+              {session.subtractedMs !== 0 && (
                 <span
-                  className="session-adjusted-pill mono"
+                  className={`session-adjusted-pill mono${session.subtractedMs < 0 ? ' added' : ''}`}
                   title={`Raw ${formatMs(session.rawMs, true)}`}
                 >
-                  −{formatMinutesRounded(session.subtractedMs)} adj
+                  {session.subtractedMs > 0
+                    ? `−${formatMinutesRounded(session.subtractedMs)} adj`
+                    : `+${formatMinutesRounded(Math.abs(session.subtractedMs))} added`}
                 </span>
               )}
               {session.note && (
@@ -168,7 +196,7 @@ const SessionRowCard: React.FC<SessionRowCardProps> = ({
                 <button
                   type="button"
                   className="icon-btn"
-                  title="Subtract forgotten time"
+                  title="Adjust session time (- / +)"
                   onClick={() => {
                     setConfirmDelete(false);
                     setSubMenuOpen((v) => !v);
@@ -178,15 +206,39 @@ const SessionRowCard: React.FC<SessionRowCardProps> = ({
                 </button>
                 {subMenuOpen && (
                   <div className="quick-sub-popover">
-                    <span className="quick-sub-label">Subtract</span>
-                    {SUBTRACT_PRESETS.map((mins) => (
+                    <div
+                      className="adjust-mode-toggle"
+                      role="group"
+                      aria-label="Adjustment mode"
+                    >
+                      <button
+                        type="button"
+                        className={`adjust-mode-btn ${adjustMode === 'subtract' ? 'active-sub' : ''}`}
+                        title="Subtract time"
+                        aria-label="Subtract mode"
+                        onClick={() => setAdjustMode('subtract')}
+                      >
+                        −
+                      </button>
+                      <button
+                        type="button"
+                        className={`adjust-mode-btn ${adjustMode === 'add' ? 'active-add' : ''}`}
+                        title="Add missed time"
+                        aria-label="Add mode"
+                        onClick={() => setAdjustMode('add')}
+                      >
+                        +
+                      </button>
+                    </div>
+                    {ADJUST_PRESETS.map((mins) => (
                       <button
                         key={mins}
                         type="button"
-                        className="quick-sub-chip mono"
-                        onClick={() => void handleQuickSubtract(mins)}
+                        disabled={adjustMode === 'subtract' && session.totalMs <= 0}
+                        className={`quick-sub-chip mono ${adjustMode === 'add' ? 'is-add' : ''}`}
+                        onClick={() => void handleQuickAdjust(mins)}
                       >
-                        -{mins}m
+                        {adjustMode === 'add' ? `+${mins}m` : `-${mins}m`}
                       </button>
                     ))}
                   </div>
@@ -305,6 +357,7 @@ const SessionRowCard: React.FC<SessionRowCardProps> = ({
       )}
     </article>
   );
-};
+  },
+);
 
 export default SessionRowCard;

@@ -151,7 +151,6 @@
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-popover);
-  backdrop-filter: blur(12px);
   max-width: calc(100vw - 32px);
   animation: toastSlideIn 180ms var(--ease-ui);
 }
@@ -445,38 +444,37 @@ textarea.input-field {
   overflow: hidden;
   pointer-events: none;
   z-index: 0;
+  contain: strict;
   transform: translateZ(0);
 }
 
 .aurora-orb {
   position: absolute;
   border-radius: 50%;
-  filter: blur(88px);
   transition:
     opacity 500ms var(--ease-ui),
     background 500ms var(--ease-ui),
     transform 700ms var(--ease-ui);
-  will-change: transform, opacity;
 }
 
 .aurora-orb.primary {
   top: 44%;
   left: 50%;
-  width: 560px;
-  height: 380px;
+  width: 680px;
+  height: 480px;
   transform: translate(-50%, -50%);
   opacity: 0.14;
-  background: radial-gradient(circle, var(--accent-primary) 0%, transparent 72%);
+  background: radial-gradient(circle, var(--accent-primary) 0%, transparent 66%);
 }
 
 .aurora-orb.secondary {
   top: 62%;
   left: 58%;
-  width: 420px;
-  height: 300px;
+  width: 520px;
+  height: 380px;
   transform: translate(-50%, -50%);
   opacity: 0.08;
-  background: radial-gradient(circle, #64748B 0%, transparent 70%);
+  background: radial-gradient(circle, #64748B 0%, transparent 66%);
 }
 
 .focus-canvas.state-running .aurora-orb.primary {
@@ -696,6 +694,7 @@ textarea.input-field {
   border: 1px solid rgba(16, 185, 129, 0.22);
   font-size: 11.5px;
   color: var(--text-secondary);
+  contain: layout style paint;
 }
 
 .voice-strip-heard {
@@ -729,15 +728,21 @@ textarea.input-field {
 }
 
 .voice-mic-meter.wide {
-  width: 100%;
+  flex: 1;
+  width: auto;
+  min-width: 100px;
   height: 8px;
 }
 
 .voice-mic-fill {
+  width: 100%;
   height: 100%;
   border-radius: 999px;
   background: linear-gradient(90deg, var(--accent-running), #34D399);
-  transition: width 90ms linear;
+  transform-origin: left center;
+  transform: scaleX(0.04);
+  transition: transform 90ms linear;
+  will-change: transform;
 }
 
 .voice-model-progress {
@@ -777,7 +782,6 @@ textarea.input-field {
   border-radius: var(--radius-pill);
   border: 1px solid var(--border-hairline);
   background: var(--glass-bg);
-  backdrop-filter: var(--glass-blur);
   font-size: 12px;
   color: var(--text-secondary);
 }
@@ -812,8 +816,6 @@ textarea.input-field {
   padding: 7px 10px;
   border-radius: var(--radius-card);
   background: var(--glass-bg);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
   border: 1px solid var(--border-hairline);
   box-shadow: var(--shadow-card);
   transition: border-color var(--duration-fast) var(--ease-ui);
@@ -919,8 +921,6 @@ textarea.input-field {
   padding: 10px;
   border-radius: var(--radius-card);
   background: var(--glass-bg-elevated);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
   box-shadow: var(--shadow-popover);
   z-index: 80;
 }
@@ -1152,6 +1152,7 @@ textarea.input-field {
   justify-content: center;
   margin: 4px 0;
   user-select: none;
+  contain: layout style paint;
 }
 
 .focus-dial-svg {
@@ -1259,6 +1260,12 @@ textarea.input-field {
   border: 1px solid rgba(244, 63, 94, 0.22);
 }
 
+.adjusted-pill.added {
+  color: var(--accent-running);
+  background: var(--accent-running-soft);
+  border-color: rgba(16, 185, 129, 0.28);
+}
+
 /* Primary Actions */
 .primary-actions {
   display: flex;
@@ -1287,7 +1294,7 @@ textarea.input-field {
   box-shadow: var(--shadow-card);
 }
 
-/* Forgotten Time Subtraction Dock */
+/* Time Adjustment Dock (- / +) */
 .subtract-dock {
   display: flex;
   align-items: center;
@@ -1297,10 +1304,48 @@ textarea.input-field {
   padding: 8px 14px;
   border-radius: var(--radius-pill);
   background: var(--glass-bg);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
   border: 1px solid var(--border-hairline);
   box-shadow: var(--shadow-card);
+}
+
+.adjust-mode-toggle {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  gap: 2px;
+}
+
+.adjust-mode-btn {
+  width: 24px;
+  height: 22px;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background var(--duration-fast) var(--ease-ui), color var(--duration-fast) var(--ease-ui);
+}
+
+.adjust-mode-btn:hover {
+  color: var(--text-primary);
+}
+
+.adjust-mode-btn.active-sub {
+  background: var(--accent-danger-soft);
+  color: var(--accent-danger);
+}
+
+.adjust-mode-btn.active-add {
+  background: var(--accent-running-soft);
+  color: var(--accent-running);
 }
 
 .subtract-dock-label {
@@ -1325,13 +1370,27 @@ textarea.input-field {
   color: var(--text-secondary);
   font-size: 12px;
   font-weight: 600;
-  transition: all var(--duration-fast) var(--ease-ui);
+  transition:
+    background var(--duration-fast) var(--ease-ui),
+    border-color var(--duration-fast) var(--ease-ui),
+    color var(--duration-fast) var(--ease-ui);
 }
 
-.sub-chip:hover {
+.sub-chip:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.sub-chip:hover:not(:disabled) {
   background: var(--accent-danger-soft);
   border-color: rgba(244, 63, 94, 0.28);
   color: var(--accent-danger);
+}
+
+.sub-chip.is-add:hover:not(:disabled) {
+  background: var(--accent-running-soft);
+  border-color: rgba(16, 185, 129, 0.32);
+  color: var(--accent-running);
 }
 
 .custom-sub-form {
@@ -1458,6 +1517,7 @@ textarea.input-field {
   gap: 8px;
   overflow-y: auto;
   padding-right: 2px;
+  contain: layout style;
 }
 
 /* ── Shared Session Row Card (Timeline Accent + Hover Actions) ───────────── */
@@ -1470,13 +1530,12 @@ textarea.input-field {
   padding: 11px 13px 11px 17px;
   border-radius: var(--radius-card);
   background: var(--glass-bg);
-  backdrop-filter: var(--glass-blur);
   border: 1px solid var(--border-hairline);
   box-shadow: 0 1px 0 var(--border-specular) inset;
+  contain: layout style paint;
   transition:
     border-color var(--duration-fast) var(--ease-ui),
-    background var(--duration-fast) var(--ease-ui),
-    transform var(--duration-fast) var(--ease-ui);
+    background var(--duration-fast) var(--ease-ui);
 }
 
 .session-row-card:hover {
@@ -1542,6 +1601,11 @@ textarea.input-field {
   border-radius: var(--radius-pill);
   font-size: 10.5px;
   font-weight: 600;
+}
+
+.session-adjusted-pill.added {
+  color: var(--accent-running);
+  background: var(--accent-running-soft);
 }
 
 .session-row-note {
@@ -1613,10 +1677,21 @@ textarea.input-field {
   font-weight: 600;
 }
 
-.quick-sub-chip:hover {
+.quick-sub-chip:hover:not(:disabled) {
   background: var(--accent-danger-soft);
   border-color: rgba(244, 63, 94, 0.3);
   color: var(--accent-danger);
+}
+
+.quick-sub-chip.is-add:hover:not(:disabled) {
+  background: var(--accent-running-soft);
+  border-color: rgba(16, 185, 129, 0.32);
+  color: var(--accent-running);
+}
+
+.quick-sub-chip:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
 }
 
 .inline-confirm-group {
@@ -2587,7 +2662,6 @@ textarea.input-field {
   position: fixed;
   inset: 0;
   background: var(--bg-overlay);
-  backdrop-filter: blur(6px);
   display: flex;
   align-items: center;
   justify-content: center;

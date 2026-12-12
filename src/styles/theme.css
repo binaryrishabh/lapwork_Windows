@@ -17,9 +17,8 @@
   --border-hairline: rgba(255, 255, 255, 0.08);
   --border-strong: rgba(255, 255, 255, 0.16);
   --border-specular: rgba(255, 255, 255, 0.085);
-  --glass-bg: rgba(18, 21, 27, 0.72);
-  --glass-bg-elevated: rgba(24, 28, 36, 0.82);
-  --glass-blur: blur(18px) saturate(135%);
+  --glass-bg: rgba(18, 21, 27, 0.94);
+  --glass-bg-elevated: rgba(24, 28, 36, 0.97);
 
   /* Chronograph Dial */
   --dial-face-top: rgba(255, 255, 255, 0.025);
@@ -105,9 +104,8 @@
   --border-hairline: #E5E7EB;
   --border-strong: #D1D5DB;
   --border-specular: rgba(255, 255, 255, 0.92);
-  --glass-bg: rgba(255, 255, 255, 0.78);
-  --glass-bg-elevated: rgba(255, 255, 255, 0.92);
-  --glass-blur: blur(18px) saturate(130%);
+  --glass-bg: rgba(255, 255, 255, 0.95);
+  --glass-bg-elevated: rgba(255, 255, 255, 0.98);
 
   --dial-face-top: rgba(255, 255, 255, 0.9);
   --dial-face-edge: rgba(241, 243, 246, 0.72);

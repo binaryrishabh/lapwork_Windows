@@ -90,6 +90,8 @@ export function buildVoskGrammar(
     'subtract',
     'remove',
     'deduct',
+    'plus',
+    'add',
     'status',
     'total',
     'today',
@@ -127,6 +129,8 @@ export function buildVoskGrammar(
     `${cleanWake} total`,
     `${cleanWake} minus`,
     `${cleanWake} subtract`,
+    `${cleanWake} plus`,
+    `${cleanWake} add`,
   ];
   for (const t of commandTokens) {
     addSanitizedGrammarText(tokens, t);
@@ -409,6 +413,8 @@ class VoskVoiceEngine {
   private active = false;
   private callbacks: VoskVoiceCallbacks | null = null;
   private lastLevelEmitMs = 0;
+  private lastEmittedLevel = -1;
+  private lastPartialText = '';
   private speechActive = false;
   private lastSpeechAtMs = 0;
 
@@ -435,6 +441,8 @@ class VoskVoiceEngine {
     this.callbacks = callbacks;
     this.speechActive = false;
     this.lastSpeechAtMs = 0;
+    this.lastEmittedLevel = -1;
+    this.lastPartialText = '';
     callbacks.onStatus?.('starting', 'en-IN');
 
     try {
@@ -476,6 +484,11 @@ class VoskVoiceEngine {
         ctx = new AudioContext();
       }
       this.audioContext = ctx;
+      ctx.onstatechange = () => {
+        if (this.active && ctx.state === 'suspended') {
+          void ctx.resume().catch(() => {});
+        }
+      };
       if (ctx.state === 'suspended') {
         await ctx.resume();
       }
@@ -502,13 +515,15 @@ class VoskVoiceEngine {
             ? msg.result.partial.trim()
             : '';
         const partial = stripVoskUnknownTokens(rawPartial);
-        if (partial) {
+        if (partial && partial !== this.lastPartialText) {
+          this.lastPartialText = partial;
           this.callbacks?.onPartial?.(partial);
         }
       });
 
       recognizer.on('result', (msg) => {
         if (!this.active || !('result' in msg) || !msg.result) return;
+        this.lastPartialText = '';
         const rawText =
           'text' in msg.result && typeof msg.result.text === 'string'
             ? msg.result.text.trim()
@@ -567,7 +582,10 @@ class VoskVoiceEngine {
         if (now - this.lastLevelEmitMs >= 95) {
           this.lastLevelEmitMs = now;
           const level = Math.min(100, Math.max(0, Math.round(rms * 320)));
-          this.callbacks?.onLevel?.(level);
+          if (level !== this.lastEmittedLevel) {
+            this.lastEmittedLevel = level;
+            this.callbacks?.onLevel?.(level);
+          }
         }
 
         if (rms >= SPEECH_RMS_THRESHOLD) {
@@ -657,6 +675,8 @@ class VoskVoiceEngine {
     this.active = false;
     this.speechActive = false;
     this.lastSpeechAtMs = 0;
+    this.lastEmittedLevel = -1;
+    this.lastPartialText = '';
     const cb = this.callbacks;
 
     if (this.processorNode) {

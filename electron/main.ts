@@ -8,6 +8,7 @@ import {
   screen,
   dialog,
   globalShortcut,
+  powerMonitor,
 } from "electron";
 import path from "path";
 import fs from "fs";
@@ -62,11 +63,7 @@ if (!gotTheLock) {
   app.quit();
 } else {
   app.on("second-instance", () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      if (!mainWindow.isVisible()) mainWindow.show();
-      mainWindow.focus();
-    }
+    restoreMainWindowState();
   });
 }
 
@@ -90,6 +87,8 @@ let db: any = null;
 let SQL: any = null;
 let isRunning = false;
 let isMinimizingFromMini = false;
+let wasMainWindowMaximized = false;
+let suppressMiniOnMinimize = false;
 let isInstallingUpdate = false;
 let isManualUpdateCheck = false;
 let isDownloadingUpdate = false;
@@ -382,6 +381,24 @@ function saveDatabase() {
   fs.renameSync(tempPath, dbPath);
 }
 
+function restoreMainWindowState() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (miniWindow && !miniWindow.isDestroyed()) {
+    miniWindow.close();
+  }
+  mainWindow.setSkipTaskbar(false);
+  if (!mainWindow.isVisible()) {
+    mainWindow.show();
+  }
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  if (wasMainWindowMaximized && !mainWindow.isMaximized()) {
+    mainWindow.maximize();
+  }
+  mainWindow.focus();
+}
+
 // ===== TRAY =====
 function createTray() {
   try {
@@ -398,10 +415,7 @@ function createTray() {
     tray.setToolTip("lapwork");
 
     tray.on("click", () => {
-      if (mainWindow) {
-        mainWindow.show();
-        mainWindow.focus();
-      }
+      restoreMainWindowState();
     });
   } catch (error) {
     console.error("Tray creation failed:", error);
@@ -427,10 +441,7 @@ function updateTrayMenu() {
     {
       label: "Show Window",
       click: () => {
-        if (mainWindow) {
-          mainWindow.show();
-          mainWindow.focus();
-        }
+        restoreMainWindowState();
       },
     },
     { type: "separator" },
@@ -447,8 +458,11 @@ function updateTrayMenu() {
 
 function mapSessionRow(s: Record<string, any>) {
   const totalMs = Number(s.total_ms ?? 0);
+  const subtractedMs = Number(s.subtracted_ms ?? 0);
   const rawMs =
-    Number(s.raw_ms ?? 0) > 0 || totalMs === 0 ? Number(s.raw_ms ?? 0) : totalMs;
+    Number(s.raw_ms ?? 0) > 0 || subtractedMs < 0 || totalMs === 0
+      ? Number(s.raw_ms ?? 0)
+      : totalMs;
   const session: Record<string, any> = {
     ...s,
     subject: typeof s.subject === "string" && s.subject ? s.subject : "General",
@@ -684,7 +698,7 @@ function setupIpcHandlers() {
         const subtractedMs = patch.subtractedMs ?? patch.subtracted_ms;
         if (subtractedMs !== undefined) {
           updates.push("subtracted_ms = ?");
-          params.push(Math.max(0, Math.round(Number(subtractedMs) || 0)));
+          params.push(Math.round(Number(subtractedMs) || 0));
         }
 
         updates.push("updated_at = ?");
@@ -924,19 +938,25 @@ function setupIpcHandlers() {
   );
 
   ipcMain.handle("restore-main-window", () => {
+    restoreMainWindowState();
+  });
+  ipcMain.handle("mini-minimize-to-taskbar", () => {
+    suppressMiniOnMinimize = true;
     if (miniWindow && !miniWindow.isDestroyed()) miniWindow.close();
     if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.show();
-      mainWindow.focus();
+      mainWindow.setSkipTaskbar(false);
+      if (!mainWindow.isVisible()) {
+        mainWindow.showInactive();
+      }
+      mainWindow.minimize();
     }
+    setTimeout(() => {
+      suppressMiniOnMinimize = false;
+    }, 250);
   });
   ipcMain.handle("restore-main-window-and-close", () => {
-    if (miniWindow && !miniWindow.isDestroyed()) miniWindow.close();
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.show();
-      mainWindow.focus();
-      safeSend(mainWindow, "before-close");
-    }
+    restoreMainWindowState();
+    safeSend(mainWindow, "before-close");
   });
 
   ipcMain.handle("resize-mini-window", (_event, w: number, h: number) => {
@@ -1341,13 +1361,38 @@ function createWindow() {
 
   mainWindow.once("ready-to-show", () => {
     if (!isHiddenVoiceLaunch) {
+      wasMainWindowMaximized = true;
       mainWindow?.maximize();
       mainWindow?.show();
     }
   });
 
+  mainWindow.on("maximize", () => {
+    wasMainWindowMaximized = true;
+  });
+
+  mainWindow.on("unmaximize", () => {
+    if (
+      !suppressMiniOnMinimize &&
+      mainWindow &&
+      !mainWindow.isDestroyed() &&
+      !mainWindow.isMinimized() &&
+      mainWindow.isVisible()
+    ) {
+      wasMainWindowMaximized = false;
+    }
+  });
+
+  mainWindow.on("restore", () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (wasMainWindowMaximized && !mainWindow.isMaximized()) {
+      mainWindow.maximize();
+    }
+  });
+
   mainWindow.on("minimize", () => {
-    if (isMinimizingFromMini) {
+    if (suppressMiniOnMinimize || isMinimizingFromMini) {
+      suppressMiniOnMinimize = false;
       isMinimizingFromMini = false;
       return;
     }
@@ -1408,6 +1453,16 @@ app.whenReady().then(async () => {
     } catch (err) {
       console.warn("[HOTKEY] Failed to register Ctrl+Shift+V:", err);
     }
+
+    let lastResumeSignalMs = 0;
+    const notifyPowerResume = () => {
+      const now = Date.now();
+      if (now - lastResumeSignalMs < 1500) return;
+      lastResumeSignalMs = now;
+      safeSend(mainWindow, "system:power-resume");
+    };
+    powerMonitor.on("resume", notifyPowerResume);
+    powerMonitor.on("unlock-screen", notifyPowerResume);
 
     if (app.isPackaged) {
       // --------------- AUTO-UPDATER (SILENT BACKGROUND) ---

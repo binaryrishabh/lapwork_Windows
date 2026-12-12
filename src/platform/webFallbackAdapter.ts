@@ -115,7 +115,7 @@ export const webFallbackAdapter: PlatformAdapter = {
       ...(patch.totalMs !== undefined ? { totalMs: Math.max(0, Math.round(patch.totalMs)) } : {}),
       ...(patch.rawMs !== undefined ? { rawMs: Math.max(0, Math.round(patch.rawMs)) } : {}),
       ...(patch.subtractedMs !== undefined
-        ? { subtractedMs: Math.max(0, Math.round(patch.subtractedMs)) }
+        ? { subtractedMs: Math.round(patch.subtractedMs) }
         : {}),
       updatedAt: nowIso,
       syncStatus: 'pending',

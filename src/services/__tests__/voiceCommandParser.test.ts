@@ -540,5 +540,58 @@ describe('Voice Command Parser & Executor', () => {
       'timer pause',
     );
     expect(stripVoskUnknownTokens('  [unk]   <unk>  ')).toBe('');
+    expect(list).toContain('plus');
+    expect(list).toContain('add');
+  });
+
+  test('9. Plus / add time voice commands parse and credit active/idle timers accurately', async () => {
+    expect(parseVoiceTranscript('Timer plus 10 minutes')).toEqual({
+      type: 'add',
+      minutes: 10,
+    });
+    expect(parseVoiceTranscript('Timer add 15')).toEqual({
+      type: 'add',
+      minutes: 15,
+    });
+    expect(parseVoiceTranscript('Timer add 15 minutes')).toEqual({
+      type: 'add',
+      minutes: 15,
+    });
+    expect(parseVoiceTranscript('Timer plus five')).toEqual({
+      type: 'add',
+      minutes: 5,
+    });
+    expect(parseVoiceTranscript('Timer +5 minutes')).toEqual({
+      type: 'add',
+      minutes: 5,
+    });
+    expect(parseVoiceTranscript('okay timer plus 20 minutes')).toEqual({
+      type: 'add',
+      minutes: 20,
+    });
+
+    resetTtsSuppression();
+    const idleRes = await executeVoiceCommand(
+      parseVoiceTranscript('Timer plus 10 minutes'),
+      useStudyStore.getState(),
+      { ttsEnabled: false, ignoreEchoSuppression: true },
+    );
+    expect(idleRes.executed).toBe(true);
+    expect(idleRes.feedbackText).toBe('Started session with 10 minutes added');
+    expect(useStudyStore.getState().activeTimer.status).toBe('running');
+    expect(useStudyStore.getState().activeTimer.subtractedMs).toBe(
+      -10 * 60_000,
+    );
+
+    const activeRes = await executeVoiceCommand(
+      parseVoiceTranscript('Timer add 5 minutes'),
+      useStudyStore.getState(),
+      { ttsEnabled: false, ignoreEchoSuppression: true },
+    );
+    expect(activeRes.executed).toBe(true);
+    expect(activeRes.feedbackText).toContain('Added 5 minutes');
+    expect(useStudyStore.getState().activeTimer.subtractedMs).toBe(
+      -15 * 60_000,
+    );
   });
 });

@@ -8,6 +8,7 @@ import {
   useStudyStore,
 } from './store/useStudyStore';
 import {
+  hasAndroidMicPermission,
   isAndroidNative,
   registerAndroidResumeListener,
   syncAndroidStatusBar,
@@ -100,14 +101,32 @@ function App() {
       if (api?.voiceGetModelStatus) {
         void st.refreshVoiceModelStatus().then(async (modelStatus) => {
           if (!active) return;
-          if (!api.appGetLaunchMode) return;
-          try {
-            const mode = await api.appGetLaunchMode();
-            if (active && mode?.hiddenVoice && modelStatus?.ready) {
-              await useStudyStore.getState().startVoiceListening();
+          let hiddenVoice = false;
+          if (api.appGetLaunchMode) {
+            try {
+              const mode = await api.appGetLaunchMode();
+              hiddenVoice = Boolean(mode?.hiddenVoice);
+            } catch {
+              // ignore
             }
-          } catch {
-            // ignore
+          }
+          const latest = useStudyStore.getState();
+          const shouldAutoListen =
+            Boolean(modelStatus?.ready) &&
+            (hiddenVoice || latest.settings.voice_auto_listen !== 'false');
+          if (active && shouldAutoListen && latest.voiceStatus === 'off') {
+            await latest.startVoiceListening();
+          }
+        });
+      } else if (isAndroidNative() && st.settings.voice_auto_listen !== 'false') {
+        void hasAndroidMicPermission().then(async (granted) => {
+          if (!active || !granted) return;
+          const latest = useStudyStore.getState();
+          if (
+            latest.voiceStatus === 'off' &&
+            latest.settings.voice_auto_listen !== 'false'
+          ) {
+            await latest.startVoiceListening();
           }
         });
       }
@@ -232,7 +251,56 @@ function App() {
       ) {
         void st.connectCloudSync();
       }
+      if (
+        st.settings.voice_auto_listen !== 'false' &&
+        st.voiceStatus === 'off'
+      ) {
+        window.setTimeout(() => {
+          void hasAndroidMicPermission().then((granted) => {
+            if (!granted) return;
+            const latest = useStudyStore.getState();
+            if (
+              latest.voiceStatus === 'off' &&
+              latest.settings.voice_auto_listen !== 'false'
+            ) {
+              void latest.startVoiceListening();
+            }
+          });
+        }, 250);
+      }
     });
+  }, []);
+
+  // Windows sleep / lid-close / unlock-screen voice recovery
+  useEffect(() => {
+    const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
+    if (!api?.onPowerResume) return;
+
+    let settleTimer: number | null = null;
+    const unsubscribe = api.onPowerResume(() => {
+      if (settleTimer !== null) {
+        window.clearTimeout(settleTimer);
+      }
+      settleTimer = window.setTimeout(() => {
+        settleTimer = null;
+        void (async () => {
+          const st = useStudyStore.getState();
+          if (st.settings.voice_auto_listen === 'false') return;
+          const status =
+            st.voiceModelStatus ?? (await st.refreshVoiceModelStatus());
+          if (status?.ready) {
+            await useStudyStore.getState().startVoiceListening();
+          }
+        })();
+      }, 1500);
+    });
+
+    return () => {
+      if (settleTimer !== null) {
+        window.clearTimeout(settleTimer);
+      }
+      unsubscribe();
+    };
   }, []);
 
   // Push timer snapshots to Electron main / mini-window on transitions and every 250ms while running

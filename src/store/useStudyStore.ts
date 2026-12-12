@@ -181,7 +181,7 @@ export function computeRawElapsedMs(
   timer: ActiveTimerState,
   nowMs: number = Date.now(),
 ): number {
-  return computeNetElapsedMs(timer, nowMs) + Math.max(0, timer.subtractedMs);
+  return Math.max(0, computeNetElapsedMs(timer, nowMs) + timer.subtractedMs);
 }
 
 export function createIdleTimerState(
@@ -219,6 +219,13 @@ export interface SubtractResult {
   remainingMs: number;
 }
 
+export interface AdjustResult {
+  deltaMs: number;
+  remainingMs: number;
+}
+
+const MAX_ADJUST_MS = 12 * 60 * 60_000;
+
 export interface StudyStoreState {
   activeTimer: ActiveTimerState;
   sessions: StudySession[];
@@ -255,6 +262,7 @@ export interface StudyStoreState {
   start: (lectureName?: string, subject?: string, nowMs?: number) => Promise<void>;
   pause: (nowMs?: number) => Promise<void>;
   resume: (nowMs?: number) => Promise<void>;
+  adjustActiveTimerByMs: (deltaMs: number, nowMs?: number) => Promise<AdjustResult>;
   subtractActiveTime: (minutes: number, nowMs?: number) => Promise<SubtractResult>;
   saveAndReset: (nowMs?: number) => Promise<StudySession | null>;
   saveAndStartNext: (
@@ -267,6 +275,7 @@ export interface StudyStoreState {
     id: string,
     patch: { name?: string; subject?: string; note?: string; totalMs?: number },
   ) => Promise<void>;
+  adjustSavedSessionByMs: (id: string, deltaMs: number) => Promise<AdjustResult>;
   subtractFromSavedSession: (
     id: string,
     minutes: number,
@@ -322,7 +331,7 @@ function buildSavedSession(
     startedAt: timer.sessionStartedAtIso || nowIso,
     endedAt: nowIso,
     rawMs,
-    subtractedMs: Math.round(Math.max(0, timer.subtractedMs)),
+    subtractedMs: Math.round(timer.subtractedMs),
     totalMs: netMs,
     note: timer.note || '',
     laps: [],
@@ -547,19 +556,55 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     pushTimerIfConnected(nextTimer);
   },
 
-  async subtractActiveTime(minutes: number, nowMs: number = Date.now()) {
+  async adjustActiveTimerByMs(deltaMs: number, nowMs: number = Date.now()) {
     const state = get();
     const timer = state.activeTimer;
+    if (!Number.isFinite(deltaMs) || deltaMs === 0) {
+      return { deltaMs: 0, remainingMs: computeNetElapsedMs(timer, nowMs) };
+    }
+
+    if (timer.status === 'idle') {
+      if (deltaMs <= 0) {
+        return { deltaMs: 0, remainingMs: 0 };
+      }
+      const addedMs = Math.min(MAX_ADJUST_MS, Math.round(deltaMs));
+      const resolvedSubject =
+        timer.subject && timer.subject !== 'General'
+          ? timer.subject
+          : state.settings.last_subject || 'General';
+      const nextTimer: ActiveTimerState = {
+        ...timer,
+        status: 'running',
+        sessionId: uuidv4(),
+        subject: resolvedSubject,
+        startedAtEpochMs: nowMs,
+        sessionStartedAtIso: new Date(nowMs).toISOString(),
+        accumulatedMs: addedMs,
+        subtractedMs: -addedMs,
+        version: timer.version + 1,
+        updatedAtEpochMs: nowMs,
+        updatedByDeviceId: state.deviceId,
+      };
+      set({ activeTimer: nextTimer });
+      await getPlatformAdapter().saveActiveTimerState(nextTimer);
+      pushTimerIfConnected(nextTimer);
+      return { deltaMs: addedMs, remainingMs: addedMs };
+    }
+
     const currentNet = computeNetElapsedMs(timer, nowMs);
-    const requestedMs = Math.max(0, minutes) * 60_000;
-    const deductedMs = Math.min(currentNet, requestedMs);
-    const remainingMs = currentNet - deductedMs;
+    const cappedDelta =
+      deltaMs >= 0
+        ? Math.min(MAX_ADJUST_MS, Math.round(deltaMs))
+        : -Math.min(currentNet, Math.round(Math.abs(deltaMs)));
+    const remainingMs = Math.max(0, currentNet + cappedDelta);
+    const actualDelta = remainingMs - currentNet;
+    const nextSubtractedMs = timer.subtractedMs - actualDelta;
 
     const nextTimer: ActiveTimerState = {
       ...timer,
       accumulatedMs: remainingMs,
       startedAtEpochMs: timer.status === 'running' ? nowMs : null,
-      subtractedMs: timer.subtractedMs + deductedMs,
+      subtractedMs: nextSubtractedMs,
       version: timer.version + 1,
       updatedAtEpochMs: nowMs,
       updatedByDeviceId: state.deviceId,
@@ -568,15 +613,31 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     set({ activeTimer: nextTimer });
     await getPlatformAdapter().saveActiveTimerState(nextTimer);
     pushTimerIfConnected(nextTimer);
-    return { deductedMs, remainingMs };
+    return { deltaMs: actualDelta, remainingMs };
+  },
+
+  async subtractActiveTime(minutes: number, nowMs: number = Date.now()) {
+    const requested = Math.max(0, Number(minutes) || 0);
+    if (requested <= 0 || get().activeTimer.status === 'idle') {
+      return {
+        deductedMs: 0,
+        remainingMs: computeNetElapsedMs(get().activeTimer, nowMs),
+      };
+    }
+    const res = await get().adjustActiveTimerByMs(-requested * 60_000, nowMs);
+    return {
+      deductedMs: Math.max(0, -res.deltaMs),
+      remainingMs: res.remainingMs,
+    };
   },
 
   async saveAndReset(nowMs: number = Date.now()) {
     const state = get();
     const timer = state.activeTimer;
+    const netMs = computeNetElapsedMs(timer, nowMs);
     const rawMs = computeRawElapsedMs(timer, nowMs);
 
-    if (rawMs < 1000) {
+    if (Math.max(netMs, rawMs) < 1000) {
       return null;
     }
 
@@ -615,12 +676,13 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     const state = get();
     const timer = state.activeTimer;
     const adapter = getPlatformAdapter();
+    const netMs = computeNetElapsedMs(timer, nowMs);
     const rawMs = computeRawElapsedMs(timer, nowMs);
 
     let savedSession: StudySession | null = null;
     let nextSessions = state.sessions;
 
-    if (rawMs >= 1000) {
+    if (Math.max(netMs, rawMs) >= 1000) {
       savedSession = buildSavedSession(timer, state.deviceId, nowMs);
       await adapter.saveSession(savedSession);
       nextSessions = [savedSession, ...state.sessions];
@@ -692,7 +754,9 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     if (patch.totalMs !== undefined) {
       const nextTotalMs = Math.max(0, Math.round(patch.totalMs));
       const baseRawMs =
-        existing.rawMs > 0 ? existing.rawMs : existing.totalMs + existing.subtractedMs;
+        existing.rawMs > 0 || existing.subtractedMs < 0
+          ? existing.rawMs
+          : existing.totalMs + existing.subtractedMs;
 
       if (nextTotalMs < existing.totalMs) {
         const diff = existing.totalMs - nextTotalMs;
@@ -702,7 +766,10 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
         updatePatch.rawMs = Math.max(baseRawMs, nextTotalMs + nextSubtractedMs);
       } else if (nextTotalMs > existing.totalMs) {
         const increase = nextTotalMs - existing.totalMs;
-        const restoredFromSubtracted = Math.min(existing.subtractedMs, increase);
+        const restoredFromSubtracted =
+          existing.subtractedMs > 0
+            ? Math.min(existing.subtractedMs, increase)
+            : 0;
         const nextSubtractedMs = existing.subtractedMs - restoredFromSubtracted;
         updatePatch.totalMs = nextTotalMs;
         updatePatch.subtractedMs = nextSubtractedMs;
@@ -747,19 +814,24 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     }
   },
 
-  async subtractFromSavedSession(id: string, minutes: number) {
+  async adjustSavedSessionByMs(id: string, deltaMs: number) {
     const state = get();
     const existing = state.sessions.find((s) => s.id === id);
-    if (!existing) {
-      return { deductedMs: 0, remainingMs: 0 };
+    if (!existing || !Number.isFinite(deltaMs) || deltaMs === 0) {
+      return { deltaMs: 0, remainingMs: existing ? existing.totalMs : 0 };
     }
 
-    const requestedMs = Math.max(0, minutes) * 60_000;
-    const deductedMs = Math.min(existing.totalMs, requestedMs);
-    const remainingMs = existing.totalMs - deductedMs;
-    const nextSubtractedMs = existing.subtractedMs + deductedMs;
+    const cappedDelta =
+      deltaMs >= 0
+        ? Math.min(MAX_ADJUST_MS, Math.round(deltaMs))
+        : -Math.min(existing.totalMs, Math.round(Math.abs(deltaMs)));
+    const remainingMs = Math.max(0, existing.totalMs + cappedDelta);
+    const actualDelta = remainingMs - existing.totalMs;
+    const nextSubtractedMs = existing.subtractedMs - actualDelta;
     const nextRawMs =
-      existing.rawMs > 0 ? existing.rawMs : existing.totalMs + existing.subtractedMs;
+      existing.rawMs > 0 || existing.subtractedMs < 0
+        ? existing.rawMs
+        : existing.totalMs + existing.subtractedMs;
     const nowIso = new Date().toISOString();
 
     const updatePatch: SessionUpdatePatch = {
@@ -803,7 +875,20 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       await get().queueSheetSyncForDate(dateKey);
     }
 
-    return { deductedMs, remainingMs };
+    return { deltaMs: actualDelta, remainingMs };
+  },
+
+  async subtractFromSavedSession(id: string, minutes: number) {
+    const requested = Math.max(0, Number(minutes) || 0);
+    if (requested <= 0) {
+      const existing = get().sessions.find((s) => s.id === id);
+      return { deductedMs: 0, remainingMs: existing ? existing.totalMs : 0 };
+    }
+    const res = await get().adjustSavedSessionByMs(id, -requested * 60_000);
+    return {
+      deductedMs: Math.max(0, -res.deltaMs),
+      remainingMs: res.remainingMs,
+    };
   },
 
   async deleteSavedSession(id: string) {
@@ -1443,9 +1528,15 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
             void get().refreshVoiceModelStatus();
           }
         } else if (ev.type === 'level') {
-          set({ voiceMicLevel: ev.level ?? 0 });
+          const nextLevel = ev.level ?? 0;
+          if (nextLevel !== get().voiceMicLevel) {
+            set({ voiceMicLevel: nextLevel });
+          }
         } else if (ev.type === 'partial') {
-          set({ voicePartialTranscript: ev.text ?? null });
+          const nextPartial = ev.text ?? null;
+          if (nextPartial !== get().voicePartialTranscript) {
+            set({ voicePartialTranscript: nextPartial });
+          }
         } else if (ev.type === 'status') {
           const nextStatus = ev.status || 'off';
           set({
@@ -1500,8 +1591,10 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
   async toggleVoiceListening() {
     const current = get().voiceStatus;
     if (current === 'listening' || current === 'starting') {
+      await get().setSetting('voice_auto_listen', 'false');
       await get().stopVoiceListening();
     } else {
+      await get().setSetting('voice_auto_listen', 'true');
       await get().startVoiceListening();
     }
   },

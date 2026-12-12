@@ -14,6 +14,10 @@ export interface AndroidVoiceEventPayload {
 }
 
 export interface LapworkVoicePluginInterface {
+  checkPermissions?: () => Promise<{
+    microphone?: string;
+    notifications?: string;
+  }>;
   startListening(options?: { wakeWord?: string }): Promise<void>;
   stopListening(): Promise<void>;
   speak(options: { text: string }): Promise<void>;
@@ -97,6 +101,16 @@ export function isAndroidNative(): boolean {
 
 export function getLapworkVoicePlugin(): LapworkVoicePluginInterface {
   return bridgeOverride?.plugin ?? nativeLapworkVoice;
+}
+
+export async function hasAndroidMicPermission(): Promise<boolean> {
+  if (!isAndroidNative()) return false;
+  try {
+    const perms = await getLapworkVoicePlugin().checkPermissions?.();
+    return perms?.microphone === 'granted';
+  } catch {
+    return false;
+  }
 }
 
 export function getLapworkUpdaterPlugin(): LapworkUpdaterPluginInterface {

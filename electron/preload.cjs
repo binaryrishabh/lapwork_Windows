@@ -53,6 +53,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.removeAllListeners("stopwatch-state-update"),
 
   restoreMainWindow: () => ipcRenderer.invoke("restore-main-window"),
+  minimizeMiniToTaskbar: () => ipcRenderer.invoke("mini-minimize-to-taskbar"),
   sendStopwatchCommand: (command) => ipcRenderer.send("mini-command", command),
   minimizeToTray: () => ipcRenderer.invoke("minimize-to-tray"),
   sendElapsedToMain: (elapsedMs) =>
@@ -127,4 +128,5 @@ contextBridge.exposeInMainWorld("electronAPI", {
   appSetWakeStartup: (enabled) =>
     ipcRenderer.invoke("app:set-wake-startup", enabled),
   appRevealFromVoice: () => ipcRenderer.invoke("app:reveal-from-voice"),
+  onPowerResume: (callback) => subscribeChannel("system:power-resume", callback),
 });

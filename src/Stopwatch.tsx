@@ -26,6 +26,7 @@ import { triggerAndroidHaptic } from './services/androidBridge';
 import FocusRing from './Components/FocusRing';
 import SubjectPicker from './Components/SubjectPicker';
 import SessionRowCard from './Components/SessionRowCard';
+import VoiceMicMeter from './Components/VoiceMicMeter';
 import { showToast } from './Components/Toast';
 import {
   IconBookOpen,
@@ -42,7 +43,7 @@ import {
   IconX,
 } from './Components/icons';
 
-const SUBTRACT_PRESETS = [5, 15, 30, 60] as const;
+const ADJUST_PRESETS = [5, 15, 30, 60] as const;
 
 function Stopwatch() {
   const navigate = useNavigate();
@@ -61,7 +62,6 @@ function Stopwatch() {
   const cloudSyncError = useStudyStore((s) => s.cloudSyncError);
   const lastCloudSyncAt = useStudyStore((s) => s.lastCloudSyncAt);
   const voiceStatus = useStudyStore((s) => s.voiceStatus);
-  const voiceMicLevel = useStudyStore((s) => s.voiceMicLevel);
   const voicePartialTranscript = useStudyStore((s) => s.voicePartialTranscript);
   const voiceModelProgress = useStudyStore((s) => s.voiceModelProgress);
   const lastVoiceTranscript = useStudyStore((s) => s.lastVoiceTranscript);
@@ -73,11 +73,14 @@ function Stopwatch() {
   const start = useStudyStore((s) => s.start);
   const pause = useStudyStore((s) => s.pause);
   const resume = useStudyStore((s) => s.resume);
-  const subtractActiveTime = useStudyStore((s) => s.subtractActiveTime);
+  const adjustActiveTimerByMs = useStudyStore((s) => s.adjustActiveTimerByMs);
   const saveAndReset = useStudyStore((s) => s.saveAndReset);
   const saveAndStartNext = useStudyStore((s) => s.saveAndStartNext);
   const resetTimer = useStudyStore((s) => s.resetTimer);
   const editSavedSession = useStudyStore((s) => s.editSavedSession);
+  const adjustSavedSessionByMs = useStudyStore(
+    (s) => s.adjustSavedSessionByMs,
+  );
   const subtractFromSavedSession = useStudyStore(
     (s) => s.subtractFromSavedSession,
   );
@@ -209,6 +212,7 @@ function Stopwatch() {
   ]);
 
   // Inline UI states
+  const [adjustMode, setAdjustMode] = useState<'subtract' | 'add'>('subtract');
   const [showCustomSub, setShowCustomSub] = useState(false);
   const [customMinutes, setCustomMinutes] = useState('');
   const [showNextPrompt, setShowNextPrompt] = useState(false);
@@ -248,8 +252,9 @@ function Stopwatch() {
 
   const netElapsedMs = computeNetElapsedMs(activeTimer, nowMs);
   const rawElapsedMs = computeRawElapsedMs(activeTimer, nowMs);
+  const hasSavableDuration = Math.max(netElapsedMs, rawElapsedMs) >= 1000;
   const canSaveOrDiscard =
-    activeTimer.status !== 'idle' || rawElapsedMs >= 1000;
+    activeTimer.status !== 'idle' || hasSavableDuration;
 
   const todayKey = currentDateKey || getLocalDateKey(new Date(nowMs));
   const savedTodayTotalMs = useMemo(
@@ -327,15 +332,23 @@ function Stopwatch() {
     }
   };
 
-  const handleSubtractActive = async (minutes: number) => {
+  const handleAdjustActive = async (minutes: number) => {
     if (!Number.isFinite(minutes) || minutes <= 0) return;
     void triggerAndroidHaptic('light');
-    const res = await subtractActiveTime(minutes);
+    const signedDeltaMs =
+      (adjustMode === 'add' ? 1 : -1) * Math.round(minutes * 60_000);
+    const res = await adjustActiveTimerByMs(signedDeltaMs);
     setShowCustomSub(false);
     setCustomMinutes('');
-    if (res.deductedMs > 0) {
+
+    if (res.deltaMs > 0) {
       showToast(
-        `Subtracted ${formatMinutesRounded(res.deductedMs)} · Net ${formatClock(res.remainingMs)}`,
+        `Added +${formatMinutesRounded(res.deltaMs)} · Total ${formatClock(res.remainingMs)}`,
+        'success',
+      );
+    } else if (res.deltaMs < 0) {
+      showToast(
+        `Subtracted ${formatMinutesRounded(Math.abs(res.deltaMs))} · Net ${formatClock(res.remainingMs)}`,
         'info',
       );
     } else {
@@ -350,7 +363,7 @@ function Stopwatch() {
       showToast('Enter a valid number of minutes', 'error');
       return;
     }
-    await handleSubtractActive(mins);
+    await handleAdjustActive(mins);
   };
 
   const handleDiscard = async () => {
@@ -659,16 +672,7 @@ function Stopwatch() {
           <div className="voice-command-strip">
             <div className="voice-strip-heard">
               <span className="voice-strip-badge">LIVE VOICE</span>
-              <span
-                className="voice-mic-meter"
-                aria-label={`Microphone input level ${voiceMicLevel}%`}
-                title={`Mic activity: ${voiceMicLevel}%`}
-              >
-                <span
-                  className="voice-mic-fill"
-                  style={{ width: `${Math.max(4, voiceMicLevel)}%` }}
-                />
-              </span>
+              <VoiceMicMeter />
               {voicePartialTranscript ? (
                 <span className="mono">
                   Heard: &ldquo;{voicePartialTranscript}&rdquo;
@@ -680,7 +684,7 @@ function Stopwatch() {
                 </span>
               ) : (
                 <span>
-                  Say &ldquo;{wakeLabel} start 7B&rdquo; · &ldquo;{wakeLabel} start coding&rdquo; · &ldquo;{wakeLabel} pause&rdquo; · &ldquo;{wakeLabel} minus 15 minutes&rdquo; · &ldquo;{wakeLabel} total&rdquo;
+                  Say &ldquo;{wakeLabel} start 7B&rdquo; · &ldquo;{wakeLabel} pause&rdquo; · &ldquo;{wakeLabel} plus 15 minutes&rdquo; · &ldquo;{wakeLabel} minus 15 minutes&rdquo; · &ldquo;{wakeLabel} total&rdquo;
                 </span>
               )}
             </div>
@@ -780,7 +784,7 @@ function Stopwatch() {
                   type="button"
                   className="btn btn-surface"
                   onClick={() => void handleSaveAndReset()}
-                  disabled={rawElapsedMs < 1000}
+                  disabled={!hasSavableDuration}
                   title="Save session & reset (Ctrl+S)"
                 >
                   <IconSave size={15} /> Save & Reset
@@ -790,7 +794,7 @@ function Stopwatch() {
                   type="button"
                   className={`btn btn-surface ${showNextPrompt ? 'active' : ''}`}
                   onClick={() => setShowNextPrompt((v) => !v)}
-                  disabled={rawElapsedMs < 1000}
+                  disabled={!hasSavableDuration}
                   title="Save current & start next session (Ctrl+Enter)"
                 >
                   <IconSkipForward size={15} /> Save & Start Next
@@ -860,27 +864,53 @@ function Stopwatch() {
             </form>
           )}
 
-          {/* Forgotten-Time Subtraction Dock */}
-          {activeTimer.status !== 'idle' && netElapsedMs > 0 && (
+          {/* Time Adjustment Dock (- / +) */}
+          {activeTimer.status !== 'idle' && (
             <div className="subtract-dock">
+              <div
+                className="adjust-mode-toggle"
+                role="group"
+                aria-label="Time adjustment mode"
+              >
+                <button
+                  type="button"
+                  className={`adjust-mode-btn ${adjustMode === 'subtract' ? 'active-sub' : ''}`}
+                  title="Subtract forgotten time"
+                  aria-label="Subtract mode"
+                  onClick={() => setAdjustMode('subtract')}
+                >
+                  −
+                </button>
+                <button
+                  type="button"
+                  className={`adjust-mode-btn ${adjustMode === 'add' ? 'active-add' : ''}`}
+                  title="Add missed time"
+                  aria-label="Add mode"
+                  onClick={() => setAdjustMode('add')}
+                >
+                  +
+                </button>
+              </div>
               <span className="subtract-dock-label">
-                Subtract forgotten time
+                {adjustMode === 'add' ? 'Add missed time' : 'Subtract time'}
               </span>
               <div className="subtract-dock-pills">
-                {SUBTRACT_PRESETS.map((mins) => (
+                {ADJUST_PRESETS.map((mins) => (
                   <button
                     key={mins}
                     type="button"
-                    className="sub-chip mono"
-                    onClick={() => void handleSubtractActive(mins)}
+                    disabled={adjustMode === 'subtract' && netElapsedMs <= 0}
+                    className={`sub-chip mono ${adjustMode === 'add' ? 'is-add' : ''}`}
+                    onClick={() => void handleAdjustActive(mins)}
                   >
-                    −{mins}m
+                    {adjustMode === 'add' ? `+${mins}m` : `−${mins}m`}
                   </button>
                 ))}
                 {!showCustomSub ? (
                   <button
                     type="button"
-                    className="sub-chip"
+                    disabled={adjustMode === 'subtract' && netElapsedMs <= 0}
+                    className={`sub-chip ${adjustMode === 'add' ? 'is-add' : ''}`}
                     onClick={() => setShowCustomSub(true)}
                   >
                     Custom
@@ -894,7 +924,7 @@ function Stopwatch() {
                       ref={customInputRef}
                       type="number"
                       min={1}
-                      max={600}
+                      max={720}
                       step={1}
                       placeholder="min"
                       value={customMinutes}
@@ -907,8 +937,11 @@ function Stopwatch() {
                         }
                       }}
                     />
-                    <button type="submit" className="btn btn-sm btn-danger">
-                      Apply
+                    <button
+                      type="submit"
+                      className={`btn btn-sm ${adjustMode === 'add' ? 'btn-running' : 'btn-danger'}`}
+                    >
+                      {adjustMode === 'add' ? 'Add' : 'Apply'}
                     </button>
                   </form>
                 )}
@@ -985,6 +1018,7 @@ function Stopwatch() {
                 key={session.id}
                 session={session}
                 onSubtract={subtractFromSavedSession}
+                onAdjust={adjustSavedSessionByMs}
                 onEdit={editSavedSession}
                 onDelete={deleteSavedSession}
               />

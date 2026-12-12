@@ -1,7 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { useTheme } from './hooks/useTheme';
 import { exportSetupBundle, parseSetupBundle } from './services/configBundle';
-import { isAndroidNative } from './services/androidBridge';
+import {
+  hasAndroidMicPermission,
+  isAndroidNative,
+} from './services/androidBridge';
 import { generateSyncRoomId, parseFirebaseConfig } from './services/syncConflict';
 import {
   checkForUpdates,
@@ -20,6 +23,7 @@ import {
 import { getLocalDateKey } from './types/study';
 import { formatMs } from './utils/formatTime';
 import { showToast } from './Components/Toast';
+import VoiceMicMeter from './Components/VoiceMicMeter';
 import {
   IconCheck,
   IconDatabase,
@@ -45,7 +49,6 @@ function Settings() {
   const lastCloudSyncAt = useStudyStore((s) => s.lastCloudSyncAt);
   const voiceStatus = useStudyStore((s) => s.voiceStatus);
   const voiceLocale = useStudyStore((s) => s.voiceLocale);
-  const voiceMicLevel = useStudyStore((s) => s.voiceMicLevel);
   const voicePartialTranscript = useStudyStore((s) => s.voicePartialTranscript);
   const voiceModelProgress = useStudyStore((s) => s.voiceModelProgress);
   const voiceModelStatus = useStudyStore((s) => s.voiceModelStatus);
@@ -90,6 +93,9 @@ function Settings() {
   >([]);
   const [wakeStartup, setWakeStartup] = useState(
     settings.voice_wake_on_startup === 'true',
+  );
+  const [alwaysListen, setAlwaysListen] = useState(
+    settings.voice_auto_listen !== 'false',
   );
   const [voskMode, setVoskMode] = useState<'focused' | 'open'>(
     settings.voice_vosk_mode === 'open' ? 'open' : 'focused',
@@ -154,6 +160,7 @@ function Settings() {
     if (settings.voice_wake_on_startup !== undefined) {
       setWakeStartup(settings.voice_wake_on_startup === 'true');
     }
+    setAlwaysListen(settings.voice_auto_listen !== 'false');
     setVoskMode(settings.voice_vosk_mode === 'open' ? 'open' : 'focused');
     setSheetsUrl(settings.sheets_webhook_url ?? '');
     setSheetsSecret(settings.sheets_webhook_secret ?? '');
@@ -298,6 +305,21 @@ function Settings() {
         : 'Wake-on-Voice startup disabled',
       'success',
     );
+  };
+
+  const handleToggleAlwaysListen = async (checked: boolean) => {
+    setAlwaysListen(checked);
+    await setSetting('voice_auto_listen', String(checked));
+    if (checked && voiceStatus === 'off') {
+      if (hasDesktopVosk && !voiceModelStatus?.ready) {
+        return;
+      }
+      if (isAndroidNative()) {
+        const granted = await hasAndroidMicPermission();
+        if (!granted) return;
+      }
+      await startVoiceListening();
+    }
   };
 
   const handleModelAction = async (redownload: boolean) => {
@@ -1083,6 +1105,22 @@ function Settings() {
                 />
               </label>
 
+              <label className="settings-toggle-row">
+                <div>
+                  <strong>Always Listen on App Open</strong>
+                  <span>
+                    Automatically starts hands-free voice control on launch and recovers after laptop sleep or unlock
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={alwaysListen}
+                  onChange={(e) =>
+                    void handleToggleAlwaysListen(e.target.checked)
+                  }
+                />
+              </label>
+
               {hasDesktopVosk && (
                 <label className="settings-toggle-row">
                   <div>
@@ -1111,13 +1149,7 @@ function Settings() {
                   {voiceStatus === 'listening' && (
                     <div className="voice-inline-meter-row">
                       <span>Mic</span>
-                      <span className="voice-mic-meter wide">
-                        <span
-                          className="voice-mic-fill"
-                          style={{ width: `${Math.max(4, voiceMicLevel)}%` }}
-                        />
-                      </span>
-                      <span>{voiceMicLevel}%</span>
+                      <VoiceMicMeter wide showPercent />
                     </div>
                   )}
                   {voiceError && (

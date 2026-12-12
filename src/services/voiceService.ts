@@ -62,6 +62,7 @@ export type VoiceCommandStoreSlice = Pick<
   | 'start'
   | 'pause'
   | 'resume'
+  | 'adjustActiveTimerByMs'
   | 'subtractActiveTime'
   | 'subtractFromSavedSession'
   | 'saveAndReset'
@@ -269,6 +270,38 @@ export async function executeVoiceCommand(
       break;
     }
 
+    case 'add': {
+      const wasIdle = store.activeTimer.status === 'idle';
+      const added = await store.adjustActiveTimerByMs(command.minutes * 60_000);
+      const addMins = Math.round(added.deltaMs / 60_000);
+      if (addMins > 0) {
+        if (wasIdle) {
+          result = {
+            executed: true,
+            feedbackText: `Started session with ${addMins} minutes added`,
+            toastMessage: `Started session with +${addMins}m (${formatMs(added.remainingMs, true)})`,
+            tone: 'success',
+          };
+        } else {
+          const netSpeech = formatDurationForSpeech(added.remainingMs);
+          result = {
+            executed: true,
+            feedbackText: `Added ${addMins} minutes. Total ${netSpeech}`,
+            toastMessage: `Added +${addMins}m · Total ${formatMs(added.remainingMs, true)}`,
+            tone: 'success',
+          };
+        }
+      } else {
+        result = {
+          executed: false,
+          feedbackText: 'Could not add time',
+          toastMessage: 'Could not add time',
+          tone: 'warning',
+        };
+      }
+      break;
+    }
+
     case 'save': {
       const saved = await store.saveAndReset();
       if (saved) {
@@ -336,7 +369,8 @@ export async function executeVoiceCommand(
     (command.type === 'start' ||
       command.type === 'next' ||
       command.type === 'resume' ||
-      command.type === 'subtract') &&
+      command.type === 'subtract' ||
+      command.type === 'add') &&
     typeof window !== 'undefined' &&
     typeof window.electronAPI?.appRevealFromVoice === 'function'
   ) {

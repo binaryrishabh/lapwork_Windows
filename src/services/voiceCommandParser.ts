@@ -3,6 +3,7 @@ export type VoiceCommand =
   | { type: 'pause' }
   | { type: 'resume' }
   | { type: 'subtract'; minutes: number }
+  | { type: 'add'; minutes: number }
   | { type: 'save' }
   | { type: 'next'; lectureName: string; subject?: string }
   | { type: 'total' }
@@ -135,8 +136,9 @@ function normalizeText(input: string): string {
   return (input || '')
     .toLowerCase()
     .replace(/[’']/g, "'")
-    // Convert Google ASR hyphenated negatives like "-5" / "- 15" into "minus 5" before stripping punctuation
+    // Convert Google ASR hyphenated negatives like "-5" / "- 15" into "minus 5" and "+5" into "plus 5" before stripping punctuation
     .replace(/(^|\s)[-–—−]\s*(\d+(?:\.\d+)?)\b/g, '$1minus $2')
+    .replace(/(^|\s)\+\s*(\d+(?:\.\d+)?)\b/g, '$1plus $2')
     .replace(/[.,!?;:"()[\]{}–—-]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -477,7 +479,7 @@ export function parseVoiceTranscript(
   // mentioning "timer" never false-triggers.
   if (remainder === null) {
     const commandVerbRe =
-      /^(?:start|begin|pause|hold|break|take|resume|continue|unpause|minus|subtract|remove|deduct|save|finish|done|stop|end|next|total|daily|today|todays|today's|status|check|current|what|show)\b/;
+      /^(?:start|begin|pause|hold|break|take|resume|continue|unpause|minus|subtract|remove|deduct|plus|add|save|finish|done|stop|end|next|total|daily|today|todays|today's|status|check|current|what|show)\b/;
     for (const w of wakeVariants) {
       const escapedWake = w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const boundaryRe = new RegExp(`(?:^|\\s)${escapedWake}\\s+(.+)$`);
@@ -583,6 +585,19 @@ export function parseVoiceTranscript(
         lectureName,
         ...(subject ? { subject } : {}),
       };
+    }
+  }
+
+  // Add missed time (forgot to start timer)
+  const addPrefixes = ['plus ', 'add '];
+  for (const prefix of addPrefixes) {
+    if (remainder.startsWith(prefix)) {
+      const arg = remainder.slice(prefix.length).trim();
+      const minutes = parseSpokenMinutes(arg);
+      if (minutes !== null) {
+        return { type: 'add', minutes };
+      }
+      return { type: 'ignored', reason: 'unrecognized', raw };
     }
   }
 

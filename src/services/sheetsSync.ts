@@ -107,9 +107,12 @@ export function buildDaySyncPayload(
 
   const serializedSessions: SheetSessionRow[] = daySessions.map((s) => {
     const netMs = Math.max(0, Number(s.totalMs || 0));
-    const subMs = Math.max(0, Number(s.subtractedMs || 0));
+    const subMs = Number(s.subtractedMs || 0);
+    const rawNum = Number(s.rawMs);
     const rawMs =
-      Number(s.rawMs || 0) > 0 ? Number(s.rawMs) : netMs + subMs;
+      Number.isFinite(rawNum) && (rawNum > 0 || subMs < 0)
+        ? Math.max(0, rawNum)
+        : Math.max(0, netMs + subMs);
     const subject = s.subject || 'General';
     const lectureName = s.name || 'Untitled Session';
     const netFormatted = formatMs(netMs, true);

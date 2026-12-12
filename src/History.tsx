@@ -17,6 +17,9 @@ function History() {
   const sessions = useStudyStore((s) => s.sessions);
   const settings = useStudyStore((s) => s.settings);
   const editSavedSession = useStudyStore((s) => s.editSavedSession);
+  const adjustSavedSessionByMs = useStudyStore(
+    (s) => s.adjustSavedSessionByMs,
+  );
   const subtractFromSavedSession = useStudyStore(
     (s) => s.subtractFromSavedSession,
   );
@@ -233,6 +236,7 @@ function History() {
                     key={session.id}
                     session={session}
                     onSubtract={subtractFromSavedSession}
+                    onAdjust={adjustSavedSessionByMs}
                     onEdit={editSavedSession}
                     onDelete={deleteSavedSession}
                   />

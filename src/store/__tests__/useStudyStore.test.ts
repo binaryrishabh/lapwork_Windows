@@ -404,4 +404,82 @@ describe('useStudyStore', () => {
     expect(formatGoalHours(10 * 3_600_000)).toBe('10h');
     expect(formatGoalHours(7.25 * 3_600_000)).toBe('7.3h');
   });
+
+  test('8. adjustActiveTimerByMs & adjustSavedSessionByMs support positive (+) and negative (-) adjustments cleanly', async () => {
+    const t0 = 1_700_000_000_000;
+
+    // 1) Add +10m while idle -> starts timer pre-credited with +10m net, 0m raw
+    const idleAdd = await useStudyStore
+      .getState()
+      .adjustActiveTimerByMs(10 * 60_000, t0);
+    expect(idleAdd).toEqual({
+      deltaMs: 10 * 60_000,
+      remainingMs: 10 * 60_000,
+    });
+    let timer = useStudyStore.getState().activeTimer;
+    expect(timer.status).toBe('running');
+    expect(computeNetElapsedMs(timer, t0)).toBe(10 * 60_000);
+    expect(computeRawElapsedMs(timer, t0)).toBe(0);
+    expect(timer.subtractedMs).toBe(-10 * 60_000);
+
+    // 2) Advance 20m -> 30m net, 20m raw, then add +5m -> 35m net, 20m raw
+    const t1 = t0 + 20 * 60_000;
+    const addMore = await useStudyStore
+      .getState()
+      .adjustActiveTimerByMs(5 * 60_000, t1);
+    expect(addMore).toEqual({
+      deltaMs: 5 * 60_000,
+      remainingMs: 35 * 60_000,
+    });
+    timer = useStudyStore.getState().activeTimer;
+    expect(timer.subtractedMs).toBe(-15 * 60_000);
+    expect(computeRawElapsedMs(timer, t1)).toBe(20 * 60_000);
+
+    // 3) Subtract 10m -> 25m net, 20m raw, -5m subtracted
+    const subSome = await useStudyStore
+      .getState()
+      .adjustActiveTimerByMs(-10 * 60_000, t1);
+    expect(subSome).toEqual({
+      deltaMs: -10 * 60_000,
+      remainingMs: 25 * 60_000,
+    });
+    const saved = await useStudyStore.getState().saveAndReset(t1);
+    expect(saved?.totalMs).toBe(25 * 60_000);
+    expect(saved?.rawMs).toBe(20 * 60_000);
+    expect(saved?.subtractedMs).toBe(-5 * 60_000);
+
+    // 4) Saved session +15m then -25m -> 40m then 15m (raw 20m preserved, sign flips cleanly)
+    const savedPlus = await useStudyStore
+      .getState()
+      .adjustSavedSessionByMs(saved!.id, 15 * 60_000);
+    expect(savedPlus).toEqual({
+      deltaMs: 15 * 60_000,
+      remainingMs: 40 * 60_000,
+    });
+    expect(
+      useStudyStore.getState().sessions.find((s) => s.id === saved!.id)
+        ?.subtractedMs,
+    ).toBe(-20 * 60_000);
+
+    const savedMinus = await useStudyStore
+      .getState()
+      .adjustSavedSessionByMs(saved!.id, -25 * 60_000);
+    expect(savedMinus).toEqual({
+      deltaMs: -25 * 60_000,
+      remainingMs: 15 * 60_000,
+    });
+    const finalSession = useStudyStore
+      .getState()
+      .sessions.find((s) => s.id === saved!.id);
+    expect(finalSession?.rawMs).toBe(20 * 60_000);
+    expect(finalSession?.subtractedMs).toBe(5 * 60_000);
+
+    // 5) Starting from idle with +15m and saving immediately (<1s raw, >=1s net) succeeds
+    await useStudyStore.getState().adjustActiveTimerByMs(15 * 60_000, t1);
+    const immediateSaved = await useStudyStore.getState().saveAndReset(t1 + 200);
+    expect(immediateSaved).not.toBeNull();
+    expect(immediateSaved?.totalMs).toBe(15 * 60_000 + 200);
+    expect(immediateSaved?.rawMs).toBe(200);
+    expect(immediateSaved?.subtractedMs).toBe(-15 * 60_000);
+  });
 });
