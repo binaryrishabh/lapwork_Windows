@@ -212,6 +212,44 @@ jobs:
       - name: Sync Capacitor Android
         run: bunx cap sync android
 
+      - name: Configure Google Maven Central mirror
+        shell: bash
+        run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/maven-central-mirror.gradle" << 'EOF'
+          def prioritizeMirror = { repos ->
+              if (repos.findByName('GoogleMavenCentralMirror') == null) {
+                  repos.maven {
+                      name = 'GoogleMavenCentralMirror'
+                      url = uri('https://maven-central.storage-download.googleapis.com/maven2/')
+                  }
+              }
+              def mirror = repos.findByName('GoogleMavenCentralMirror')
+              if (mirror != null) {
+                  repos.remove(mirror)
+                  repos.add(0, mirror)
+              }
+              if (repos.findByName('MavenRepo') == null) {
+                  repos.mavenCentral()
+              } else {
+                  def central = repos.findByName('MavenRepo')
+                  repos.remove(central)
+                  repos.add(central)
+              }
+          }
+
+          settingsEvaluated { settings ->
+              prioritizeMirror(settings.pluginManagement.repositories)
+          }
+
+          allprojects {
+              buildscript {
+                  prioritizeMirror(repositories)
+              }
+              prioritizeMirror(repositories)
+          }
+          EOF
+
       - name: Build Android APK and metadata
         shell: bash
         env:
