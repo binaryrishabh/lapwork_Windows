@@ -137,31 +137,80 @@
   min-height: 0;
 }
 
-/* ── Update Topbar ───────────────────────────────────────────────────────── */
-.update-topbar {
-  border-bottom: 1px solid var(--border-hairline);
-  background: var(--bg-card);
-  padding: 8px 20px;
+/* ── Non-Intrusive Update Ready Pill ─────────────────────────────────────── */
+.update-ready-pill {
+  position: fixed;
+  top: 16px;
+  right: 20px;
+  z-index: 95;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px 8px 12px;
+  border-radius: var(--radius-control);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-popover);
+  backdrop-filter: blur(12px);
+  max-width: calc(100vw - 32px);
+  animation: toastSlideIn 180ms var(--ease-ui);
 }
 
-.update-topbar-inner {
-  max-width: 1320px;
-  margin: 0 auto;
+.update-ready-icon {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: var(--accent-running-soft);
+  color: var(--accent-running);
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  justify-content: center;
+  flex-shrink: 0;
 }
 
-.update-topbar-text {
+.update-ready-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  margin-right: 2px;
+}
+
+.update-ready-title {
   font-size: 12.5px;
-  color: var(--text-secondary);
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
 }
 
-.update-topbar-actions {
-  display: flex;
+.update-ready-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.update-ready-cta {
+  flex-shrink: 0;
+}
+
+.update-ready-dismiss {
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
+  justify-content: center;
+  flex-shrink: 0;
+  transition:
+    background var(--duration-fast) var(--ease-ui),
+    color var(--duration-fast) var(--ease-ui);
+}
+
+.update-ready-dismiss:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
 }
 
 /* ── Buttons & Inputs ────────────────────────────────────────────────────── */
@@ -2324,5 +2373,15 @@ textarea.input-field {
     transform: translateX(-50%);
     width: calc(100% - 32px);
     max-width: 380px;
+  }
+
+  .update-ready-pill {
+    right: auto;
+    left: 50%;
+    top: calc(12px + env(safe-area-inset-top, 0px));
+    transform: translateX(-50%);
+    width: calc(100% - 24px);
+    max-width: 420px;
+    animation: none;
   }
 }

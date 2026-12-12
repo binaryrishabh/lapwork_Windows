@@ -9,15 +9,46 @@ permissions:
   contents: write
 
 jobs:
-  build-and-release:
+  check-release:
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check version tag on origin
+        id: check
+        shell: bash
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          TAG="v$VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          EXISTING=$(git ls-remote --tags origin "refs/tags/$TAG")
+          if [ "${{ github.event_name }}" = "push" ] && [ -n "$EXISTING" ]; then
+            echo "Tag $TAG already exists on origin; skipping release for non-version commit."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Proceeding with release for $TAG (${{ github.event_name }})."
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-windows:
+    needs: check-release
+    if: needs.check-release.outputs.should_release == 'true'
     runs-on: windows-latest
 
     steps:
-      - name: Checkout code
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v1
+        uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
 
@@ -27,98 +58,48 @@ jobs:
           node-version: "24"
 
       - name: Install dependencies
-        run: bun install
+        run: bun install --frozen-lockfile
 
-      - name: Get version from package.json
-        id: get_version
-        shell: bash
-        run: |
-          VERSION=$(node -p "require('./package.json').version")
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "tag=v$VERSION" >> $GITHUB_OUTPUT
+      - name: Run unit tests
+        run: bun test
 
-      - name: Build frontend separately
-        run: bun run build
+      - name: Build Electron main process
+        run: bun run build:electron
 
-      - name: Debug - Check app files in release
-        shell: bash
-        run: |
-          echo "=== Checking dist folder ==="
-          ls -la dist/ || echo "dist folder not found!"
-          echo "=== Checking if index.html exists in dist ==="
-          if [ -f "dist/index.html" ]; then
-            echo "✅ index.html found in dist!"
-          else
-            echo "❌ index.html NOT found in dist!"
-          fi
-          echo "=== Checking release folder ==="
-          ls -la release/ || echo "release folder not found!"
-          echo "=== Checking win-unpacked folder (if exists) ==="
-          if [ -d "release/win-unpacked" ]; then
-            echo "win-unpacked exists!"
-            find release/win-unpacked -name "index.html" 2>/dev/null || echo "No index.html in win-unpacked"
-          fi
-
-      - name: Build Electron app
+      - name: Package Windows installer
         run: bun run dist
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Check asar contents
+      - name: Prepare Windows release metadata
+        id: win_meta
         shell: bash
         run: |
-          cd release/win-unpacked/resources
-          npx asar list app.asar | grep "index.html" || echo "❌ index.html NOT in asar!"
-
-      - name: Debug - Check dist folder
-        shell: bash
-        run: |
-          echo "=== Checking dist folder ==="
-          ls -la dist/ || echo "dist folder not found!"
-          echo "=== Checking electron folder ==="
-          ls -la electron/ || echo "electron folder not found!"
-          echo "=== Checking if index.html exists ==="
-          find . -name "index.html" 2>/dev/null || echo "index.html not found!"
-
-      - name: Prepare release files
-        id: rename_file
-        shell: bash
-        run: |
-          VERSION="${{ steps.get_version.outputs.version }}"
-          
-          EXE_FILE=$(find release -maxdepth 1 -name "*.exe" ! -name "*.blockmap" | head -n 1)
-          
+          EXE_FILE=$(find release -maxdepth 1 -name "lapwork.Setup.*.exe" ! -name "*.blockmap" | head -n 1)
           if [ -z "$EXE_FILE" ]; then
-            echo "ERROR: No .exe file found!"
+            echo "ERROR: No Windows installer .exe found in release/"
+            ls -la release/ || true
             exit 1
           fi
-          
-          echo "Found installer: $EXE_FILE"
+          if [ ! -f "release/latest.yml" ]; then
+            echo "ERROR: release/latest.yml not found!"
+            exit 1
+          fi
+
           FILE_NAME=$(basename "$EXE_FILE")
-          
-          echo "file_name=$FILE_NAME" >> $GITHUB_OUTPUT
-          echo "file_path=$EXE_FILE" >> $GITHUB_OUTPUT
-          
           FILE_SIZE=$(stat -c%s "$EXE_FILE")
-          echo "size=$FILE_SIZE" >> $GITHUB_OUTPUT
-          
-          echo "✅ Release file: $FILE_NAME ($FILE_SIZE bytes)"
-          
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v1
+          echo "file_path=$EXE_FILE" >> "$GITHUB_OUTPUT"
+          echo "file_name=$FILE_NAME" >> "$GITHUB_OUTPUT"
+          echo "size=$FILE_SIZE" >> "$GITHUB_OUTPUT"
+          echo "Prepared Windows installer: $FILE_NAME ($FILE_SIZE bytes)"
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ steps.get_version.outputs.tag }}
-          name: "LapWork v${{ steps.get_version.outputs.version }}"
-          draft: false
-          prerelease: false
-          files: |
-            release/*.Setup.*.exe
-            release/*.Setup.*.exe.blockmap
+          name: windows-release-assets
+          path: |
+            release/lapwork.Setup.*.exe
+            release/*.blockmap
             release/latest.yml
-          generate_release_notes: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          if-no-files-found: error
 
       - name: Upload to Cloudflare R2
         shell: bash
@@ -127,21 +108,30 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
         run: |
-          # Create upload script
-          cat > upload-to-r2.mjs << 'EOF'
+          if [ -z "$R2_ACCESS_KEY_ID" ] || [ -z "$R2_SECRET_ACCESS_KEY" ] || [ -z "$R2_ENDPOINT" ]; then
+            echo "::warning::Cloudflare R2 secrets not configured; skipping R2 upload."
+            exit 0
+          fi
+
+          R2_DIR="$RUNNER_TEMP/r2-uploader"
+          mkdir -p "$R2_DIR"
+          cat > "$R2_DIR/package.json" << 'EOF'
+          {
+            "name": "lapwork-r2-uploader",
+            "private": true,
+            "type": "module",
+            "dependencies": {
+              "@aws-sdk/client-s3": "^3.0.0"
+            }
+          }
+          EOF
+
+          cat > "$R2_DIR/upload-to-r2.mjs" << 'EOF'
           import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
           import { readFileSync } from "fs";
 
-          const R2_ACCESS_KEY_ID = process.env.R2_ACCESS_KEY_ID;
-          const R2_SECRET_ACCESS_KEY = process.env.R2_SECRET_ACCESS_KEY;
-          const R2_ENDPOINT = process.env.R2_ENDPOINT;
-          const FILE_PATH = process.argv[2];
-          const FILE_NAME = process.argv[3];
-
-          if (!R2_ACCESS_KEY_ID || !R2_SECRET_ACCESS_KEY) {
-            console.error("Missing R2 credentials");
-            process.exit(1);
-          }
+          const { R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_ENDPOINT } = process.env;
+          const [FILE_PATH, FILE_NAME] = process.argv.slice(2);
 
           const s3Client = new S3Client({
             region: "auto",
@@ -152,31 +142,20 @@ jobs:
             },
           });
 
-          try {
-            const fileContent = readFileSync(FILE_PATH);
-            
-            const command = new PutObjectCommand({
+          const fileContent = readFileSync(FILE_PATH);
+          const response = await s3Client.send(
+            new PutObjectCommand({
               Bucket: "lapwork-releases",
               Key: FILE_NAME,
               Body: fileContent,
               ContentType: "application/octet-stream",
-            });
-
-            const response = await s3Client.send(command);
-            console.log(`✅ Uploaded ${FILE_NAME} to R2 successfully!`);
-            console.log(`   Size: ${fileContent.length} bytes`);
-            console.log(`   ETag: ${response.ETag}`);
-          } catch (error) {
-            console.error("❌ Upload failed:", error);
-            process.exit(1);
-          }
+            }),
+          );
+          console.log(`Uploaded ${FILE_NAME} to R2 (${fileContent.length} bytes, ETag: ${response.ETag})`);
           EOF
 
-          # Install AWS SDK
-          bun add @aws-sdk/client-s3
-
-          # Upload file
-          bun upload-to-r2.mjs "${{ steps.rename_file.outputs.file_path }}" "${{ steps.rename_file.outputs.file_name }}"
+          bun install --cwd "$R2_DIR"
+          bun "$R2_DIR/upload-to-r2.mjs" "${{ steps.win_meta.outputs.file_path }}" "${{ steps.win_meta.outputs.file_name }}"
 
       - name: Notify Website
         shell: bash
@@ -184,12 +163,16 @@ jobs:
           WEBHOOK_URL: ${{ secrets.WEBSITE_WEBHOOK_URL }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
         run: |
-          VERSION="${{ steps.get_version.outputs.tag }}"
-          FILE_NAME="${{ steps.rename_file.outputs.file_name }}"
-          FILE_SIZE="${{ steps.rename_file.outputs.size }}"
-          
+          if [ -z "$WEBHOOK_URL" ]; then
+            echo "WEBSITE_WEBHOOK_URL not configured; skipping website notification."
+            exit 0
+          fi
+
+          VERSION="${{ needs.check-release.outputs.tag }}"
+          FILE_NAME="${{ steps.win_meta.outputs.file_name }}"
+          FILE_SIZE="${{ steps.win_meta.outputs.size }}"
+
           echo "Attempting to notify website..."
-          
           curl -X POST "$WEBHOOK_URL" \
             -H "Content-Type: application/json" \
             -H "Authorization: Bearer $WEBHOOK_SECRET" \
@@ -199,5 +182,127 @@ jobs:
               \"size\": $FILE_SIZE,
               \"platform\": \"windows\"
             }" || echo "⚠️ Website notification failed (website might not be deployed yet)"
-          
+
           echo "Website notification step completed"
+
+  build-android:
+    needs: check-release
+    if: needs.check-release.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build web bundle
+        run: bun run build
+
+      - name: Sync Capacitor Android
+        run: bunx cap sync android
+
+      - name: Build Android APK and metadata
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          VERSION="${{ needs.check-release.outputs.version }}"
+          TAG="${{ needs.check-release.outputs.tag }}"
+          VERSION_CODE=$(grep -E "versionCode[[:space:]]+[0-9]+" android/app/build.gradle | head -n 1 | grep -oE "[0-9]+")
+          APK_NAME="lapwork-android-${VERSION}.apk"
+
+          mkdir -p android-dist
+
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            echo "Building signed release APK..."
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/lapwork-release.jks"
+            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/lapwork-release.jks"
+            (cd android && chmod +x gradlew && ./gradlew assembleRelease --no-daemon)
+            cp "android/app/build/outputs/apk/release/app-release.apk" "android-dist/$APK_NAME"
+            rm -f "$RUNNER_TEMP/lapwork-release.jks"
+            SIGNED="true"
+          else
+            echo "::notice::ANDROID_KEYSTORE_BASE64 (or signing password/alias secrets) not configured yet; building debug APK as $APK_NAME"
+            (cd android && chmod +x gradlew && ./gradlew assembleDebug --no-daemon)
+            cp "android/app/build/outputs/apk/debug/app-debug.apk" "android-dist/$APK_NAME"
+            SIGNED="false"
+          fi
+
+          PUBLISHED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          node -e '
+            const fs = require("fs");
+            const payload = {
+              version: process.argv[1],
+              versionCode: Number(process.argv[2]),
+              apkFileName: process.argv[3],
+              apkUrl: `https://github.com/binaryrishabh/lapwork_Windows/releases/download/${process.argv[4]}/${process.argv[3]}`,
+              signed: process.argv[5] === "true",
+              publishedAt: process.argv[6],
+            };
+            fs.writeFileSync("android-dist/android-latest.json", JSON.stringify(payload, null, 2) + "\n");
+          ' "$VERSION" "$VERSION_CODE" "$APK_NAME" "$TAG" "$SIGNED" "$PUBLISHED_AT"
+
+      - name: Upload Android release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release-assets
+          path: |
+            android-dist/lapwork-android-*.apk
+            android-dist/android-latest.json
+          if-no-files-found: error
+
+  publish-release:
+    needs: [check-release, build-windows, build-android]
+    if: needs.check-release.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release-assets
+          path: release-artifacts
+
+      - name: Download Android artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: android-release-assets
+          path: release-artifacts
+
+      - name: Verify release bundle contents
+        shell: bash
+        run: |
+          ls -lh release-artifacts
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.check-release.outputs.tag }}
+          name: "LapWork v${{ needs.check-release.outputs.version }}"
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            release-artifacts/lapwork.Setup.${{ needs.check-release.outputs.version }}.exe
+            release-artifacts/lapwork.Setup.${{ needs.check-release.outputs.version }}.exe.blockmap
+            release-artifacts/latest.yml
+            release-artifacts/lapwork-android-${{ needs.check-release.outputs.version }}.apk
+            release-artifacts/android-latest.json
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -13,6 +13,12 @@ import {
   syncAndroidStatusBar,
   updateAndroidTimerNotification,
 } from './services/androidBridge';
+import {
+  checkForUpdates,
+  installReadyUpdate,
+  subscribeUpdateEvents,
+  type UpdatePlatform,
+} from './services/updateService';
 import { formatClock, formatMinutesRounded } from './utils/formatTime';
 import Stopwatch from './Stopwatch';
 import History from './History';
@@ -26,16 +32,16 @@ import {
   IconBarChart,
   IconSettings,
   IconAlert,
+  IconDownload,
   IconSave,
   IconTrash,
   IconX,
 } from './Components/icons';
 import './App.css';
 
-interface UpdateBannerState {
-  status: 'available' | 'downloading' | 'ready';
-  version?: string;
-  percent?: number;
+interface ReadyUpdateBanner {
+  version: string;
+  platform: UpdatePlatform;
 }
 
 function App() {
@@ -59,9 +65,10 @@ function App() {
   const voiceError = useStudyStore((s) => s.voiceError);
 
   const [showCloseDialog, setShowCloseDialog] = useState(false);
-  const [updateBanner, setUpdateBanner] = useState<UpdateBannerState | null>(
-    null,
-  );
+  const [readyUpdate, setReadyUpdate] = useState<ReadyUpdateBanner | null>(null);
+  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<
+    string | null
+  >(null);
 
   const activeTimerRef = useRef(activeTimer);
   activeTimerRef.current = activeTimer;
@@ -243,28 +250,37 @@ function App() {
     };
   }, []);
 
-  // Auto-updater events
+  // Silent background auto-updater events (Windows + Android): show UI ONLY when ready
   useEffect(() => {
-    const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
-    if (!api) return;
+    const unsubscribe = subscribeUpdateEvents((snapshot) => {
+      if (snapshot.status === 'ready' && snapshot.version) {
+        setReadyUpdate({
+          version: snapshot.version,
+          platform: snapshot.platform,
+        });
+      }
+    });
 
-    api.onUpdateAvailable((data) => {
-      setUpdateBanner({ status: 'available', version: data.version });
-    });
-    api.onUpdateProgress((data) => {
-      setUpdateBanner((prev) =>
-        prev
-          ? { ...prev, status: 'downloading', percent: data.percent }
-          : { status: 'downloading', percent: data.percent },
-      );
-    });
-    api.onUpdateDownloaded((data) => {
-      setUpdateBanner({ status: 'ready', version: data.version });
-    });
-    api.onUpdateError((data) => {
-      showToast(`Update failed: ${data.message}`, 'error');
-      setUpdateBanner(null);
-    });
+    if (!isAndroidNative()) {
+      return unsubscribe;
+    }
+
+    const startupTimer = window.setTimeout(() => {
+      void checkForUpdates(false);
+    }, 5000);
+
+    const intervalId = window.setInterval(
+      () => {
+        void checkForUpdates(false);
+      },
+      4 * 60 * 60 * 1000,
+    );
+
+    return () => {
+      unsubscribe();
+      window.clearTimeout(startupTimer);
+      window.clearInterval(intervalId);
+    };
   }, []);
 
   // Electron before-close prompt
@@ -412,53 +428,44 @@ function App() {
 
       {/* Main Content Area */}
       <div className="app-viewport">
-        {updateBanner && (
-          <div className="update-topbar">
-            <div className="update-topbar-inner">
-              {updateBanner.status === 'available' && (
-                <>
-                  <span className="update-topbar-text">
-                    Update v{updateBanner.version} is available
-                  </span>
-                  <div className="update-topbar-actions">
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-accent"
-                      onClick={() => window.electronAPI?.downloadUpdate()}
-                    >
-                      Update Now
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-ghost"
-                      onClick={() => setUpdateBanner(null)}
-                    >
-                      Later
-                    </button>
-                  </div>
-                </>
-              )}
-              {updateBanner.status === 'downloading' && (
-                <span className="update-topbar-text mono">
-                  Downloading v{updateBanner.version}… {updateBanner.percent ?? 0}%
+        {readyUpdate && dismissedUpdateVersion !== readyUpdate.version && (
+          <aside className="update-ready-pill" role="status" aria-live="polite">
+            <div className="update-ready-icon" aria-hidden="true">
+              <IconDownload size={14} />
+            </div>
+            <div className="update-ready-copy">
+              <strong className="update-ready-title">
+                Lapwork v{readyUpdate.version} is ready
+              </strong>
+              {readyUpdate.platform === 'windows' && (
+                <span className="update-ready-sub">
+                  Installs automatically on quit
                 </span>
               )}
-              {updateBanner.status === 'ready' && (
-                <>
-                  <span className="update-topbar-text">
-                    v{updateBanner.version} ready to install
-                  </span>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-running"
-                    onClick={() => window.electronAPI?.installUpdateAndRestart()}
-                  >
-                    Restart & Install
-                  </button>
-                </>
-              )}
             </div>
-          </div>
+            <button
+              type="button"
+              className="btn btn-sm btn-running update-ready-cta"
+              onClick={async () => {
+                const res = await installReadyUpdate();
+                if (!res.ok && res.message) {
+                  showToast(res.message, 'info');
+                }
+              }}
+            >
+              {readyUpdate.platform === 'android'
+                ? 'Install Update'
+                : 'Restart to Update'}
+            </button>
+            <button
+              type="button"
+              className="update-ready-dismiss"
+              aria-label="Dismiss update notification"
+              onClick={() => setDismissedUpdateVersion(readyUpdate.version)}
+            >
+              <IconX size={13} />
+            </button>
+          </aside>
         )}
 
         <main className="app-main">

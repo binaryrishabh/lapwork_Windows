@@ -237,3 +237,11 @@ export const IconBookOpen: React.FC<IconProps> = ({ size = 16, className, style 
     <path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z" />
   </svg>
 );
+
+export const IconDownload: React.FC<IconProps> = ({ size = 15, className, style }) => (
+  <svg width={size} height={size} {...baseProps} className={className} style={style}>
+    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+    <polyline points="7 10 12 15 17 10" />
+    <line x1="12" y1="15" x2="12" y2="3" />
+  </svg>
+);

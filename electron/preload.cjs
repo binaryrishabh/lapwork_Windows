@@ -1,8 +1,14 @@
 // electron/preload.cjs
 const { contextBridge, ipcRenderer } = require("electron");
 
+function subscribeChannel(channel, callback) {
+  const listener = (_event, data) => callback(data);
+  ipcRenderer.on(channel, listener);
+  return () => ipcRenderer.removeListener(channel, listener);
+}
+
 contextBridge.exposeInMainWorld("electronAPI", {
-  getAppVersion: () => "1.0.0",
+  getAppVersion: () => ipcRenderer.invoke("app:get-version"),
   getPlatform: () => process.platform,
 
   onGlobalShortcut: (callback) =>
@@ -83,15 +89,20 @@ contextBridge.exposeInMainWorld("electronAPI", {
   setMiniMinSize: (width, height) =>
     ipcRenderer.invoke("set-mini-min-size", width, height),
 
+  checkForUpdates: () => ipcRenderer.invoke("check-for-updates"),
+  getUpdateState: () => ipcRenderer.invoke("get-update-state"),
+  onUpdateChecking: (callback) =>
+    subscribeChannel("update-checking", callback),
   onUpdateAvailable: (callback) =>
-    ipcRenderer.on("update-available", (_event, data) => callback(data)),
+    subscribeChannel("update-available", callback),
   onUpdateProgress: (callback) =>
-    ipcRenderer.on("update-progress", (_event, data) => callback(data)),
+    subscribeChannel("update-progress", callback),
   onUpdateDownloaded: (callback) =>
-    ipcRenderer.on("update-downloaded", (_event, data) => callback(data)),
+    subscribeChannel("update-downloaded", callback),
+  onUpdateNotAvailable: (callback) =>
+    subscribeChannel("update-not-available", callback),
+  onUpdateError: (callback) => subscribeChannel("update-error", callback),
   installUpdateAndRestart: () => ipcRenderer.send("install-update-and-restart"),
-  onUpdateError: (callback) =>
-    ipcRenderer.on("update-error", (_event, data) => callback(data)),
   downloadUpdate: () => ipcRenderer.send("download-update"),
 
   voiceStart: (options) => ipcRenderer.invoke("voice:start", options),

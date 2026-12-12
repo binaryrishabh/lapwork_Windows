@@ -10,6 +10,7 @@
     "start": "bun run build:electron && electron .",
     "dist": "bun run build:electron && bun run build && electron-builder --publish never",
     "build": "vite build",
+    "version:bump": "node scripts/bump-version.mjs",
     "android:sync": "bun run build && bunx cap sync android",
     "android:open": "bunx cap open android"
   },

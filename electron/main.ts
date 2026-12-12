@@ -81,7 +81,39 @@ let db: any = null;
 let SQL: any = null;
 let isRunning = false;
 let isMinimizingFromMini = false;
+let isInstallingUpdate = false;
+let isManualUpdateCheck = false;
+let currentUpdateStatus:
+  | "idle"
+  | "checking"
+  | "available"
+  | "downloading"
+  | "ready"
+  | "up-to-date"
+  | "error" = "idle";
+let downloadedUpdateInfo: { version: string; releaseNotes?: string } | null =
+  null;
+let updateStartupTimer: NodeJS.Timeout | null = null;
 let updateInterval: NodeJS.Timeout | null = null;
+
+function formatReleaseNotes(notes: unknown): string | undefined {
+  if (typeof notes === "string") {
+    const trimmed = notes.trim();
+    return trimmed || undefined;
+  }
+  if (Array.isArray(notes)) {
+    const joined = notes
+      .map((entry) =>
+        entry && typeof entry === "object" && "note" in entry
+          ? String((entry as { note?: unknown }).note ?? "").trim()
+          : "",
+      )
+      .filter(Boolean)
+      .join("\n");
+    return joined || undefined;
+  }
+  return undefined;
+}
 
 function safeSend(
   win: BrowserWindow | null | undefined,
@@ -924,17 +956,89 @@ function setupIpcHandlers() {
     return voiceEngine.getStatus();
   });
 
+  ipcMain.handle("app:get-version", () => app.getVersion());
+
+  ipcMain.handle("get-update-state", () => ({
+    status: currentUpdateStatus,
+    version: downloadedUpdateInfo?.version,
+    releaseNotes: downloadedUpdateInfo?.releaseNotes,
+  }));
+
+  ipcMain.handle("check-for-updates", async () => {
+    if (!app.isPackaged) {
+      return {
+        ok: false,
+        packaged: false,
+        message: "Auto-update checks run in installed builds only.",
+      };
+    }
+
+    if (downloadedUpdateInfo) {
+      safeSend(mainWindow, "update-downloaded", downloadedUpdateInfo);
+      return { ok: true, packaged: true };
+    }
+
+    isManualUpdateCheck = true;
+    try {
+      await autoUpdater.checkForUpdates();
+      return { ok: true, packaged: true };
+    } catch (err: any) {
+      const message = err?.message || String(err);
+      if (isManualUpdateCheck) {
+        isManualUpdateCheck = false;
+        currentUpdateStatus = downloadedUpdateInfo ? "ready" : "error";
+        safeSend(mainWindow, "update-error", { message });
+      }
+      return { ok: false, packaged: true, message };
+    }
+  });
+
   ipcMain.on("install-update-and-restart", () => {
-    autoUpdater.quitAndInstall(false, true);
+    if (isInstallingUpdate) return;
+    isInstallingUpdate = true;
+    app.isQuitting = true;
+
+    try {
+      saveDatabase();
+    } catch (err) {
+      writeCrashLog(`Pre-update DB save failed: ${err}`);
+    }
+
+    void voiceEngine.stop().catch(() => {});
+
+    try {
+      if (miniWindow && !miniWindow.isDestroyed()) {
+        miniWindow.destroy();
+        miniWindow = null;
+      }
+    } catch {}
+
+    try {
+      if (tray) {
+        tray.destroy();
+        tray = null;
+      }
+    } catch {}
+
+    setImmediate(() => {
+      autoUpdater.quitAndInstall(true, true);
+    });
   });
 
   ipcMain.on("download-update", () => {
+    if (downloadedUpdateInfo) {
+      safeSend(mainWindow, "update-downloaded", downloadedUpdateInfo);
+      return;
+    }
     autoUpdater.downloadUpdate().catch((err) => {
       console.warn("[UPDATER] Download failed:", err);
       writeCrashLog(`Download update failed: ${err}`);
-      safeSend(mainWindow, "update-error", {
-        message: err.message || String(err),
-      });
+      if (isManualUpdateCheck) {
+        isManualUpdateCheck = false;
+        safeSend(mainWindow, "update-error", {
+          message: err.message || String(err),
+        });
+      }
     });
   });
 }
@@ -1080,7 +1184,7 @@ function createWindow() {
   });
 
   mainWindow.on("close", (event) => {
-    if (!app.isQuitting) {
+    if (!app.isQuitting && !isInstallingUpdate) {
       event.preventDefault();
       safeSend(mainWindow, "before-close");
 
@@ -1134,56 +1238,107 @@ app.whenReady().then(async () => {
     }
 
     if (app.isPackaged) {
-      // --------------- AUTO-UPDATER ---------------------
-      autoUpdater.autoDownload = false;
-      autoUpdater.autoInstallOnAppQuit = false;
+      // --------------- AUTO-UPDATER (SILENT BACKGROUND) ---
+      autoUpdater.autoDownload = true;
+      autoUpdater.autoInstallOnAppQuit = true;
 
       autoUpdater.on("checking-for-update", () => {
         console.log("[UPDATER] Checking for updates...");
+        if (!downloadedUpdateInfo) {
+          currentUpdateStatus = "checking";
+        }
+        if (isManualUpdateCheck) {
+          safeSend(mainWindow, "update-checking", {});
+        }
       });
 
       autoUpdater.on("update-available", (info) => {
         console.log("[UPDATER] Update available:", info.version);
-        safeSend(mainWindow, "update-available", { version: info.version });
+        const releaseNotes = formatReleaseNotes(info.releaseNotes);
+        currentUpdateStatus = "available";
+        if (isManualUpdateCheck) {
+          safeSend(mainWindow, "update-available", {
+            version: info.version,
+            releaseNotes,
+          });
+        }
       });
 
       autoUpdater.on("download-progress", (progress) => {
-        safeSend(mainWindow, "update-progress", {
-          percent: Math.round(progress.percent),
-        });
+        currentUpdateStatus = "downloading";
+        if (isManualUpdateCheck) {
+          safeSend(mainWindow, "update-progress", {
+            percent: Math.round(progress.percent),
+          });
+        }
       });
 
       autoUpdater.on("update-downloaded", (info) => {
         console.log("[UPDATER] Update downloaded:", info.version);
-        safeSend(mainWindow, "update-downloaded", { version: info.version });
+        const payload = {
+          version: info.version,
+          releaseNotes: formatReleaseNotes(info.releaseNotes),
+        };
+        downloadedUpdateInfo = payload;
+        currentUpdateStatus = "ready";
+        isManualUpdateCheck = false;
+        safeSend(mainWindow, "update-downloaded", payload);
       });
 
       autoUpdater.on("update-not-available", () => {
         console.log("[UPDATER] Already on latest version.");
+        if (!downloadedUpdateInfo) {
+          currentUpdateStatus = "up-to-date";
+        }
+        const wasManual = isManualUpdateCheck;
+        isManualUpdateCheck = false;
+        if (wasManual) {
+          safeSend(mainWindow, "update-not-available", {
+            version: app.getVersion(),
+          });
+        }
       });
 
       autoUpdater.on("error", (err) => {
         console.warn("[UPDATER] Error:", err);
         writeCrashLog(`Updater error: ${err}`);
+        currentUpdateStatus = downloadedUpdateInfo ? "ready" : "error";
+        const wasManual = isManualUpdateCheck;
+        isManualUpdateCheck = false;
+        if (wasManual) {
+          safeSend(mainWindow, "update-error", {
+            message: err?.message || String(err),
+          });
+        }
       });
 
-      // Initial check on launch
+      // Initial background check 5s after window loads so startup remains instant
       if (mainWindow) {
         mainWindow.webContents.once("did-finish-load", () => {
-          autoUpdater.checkForUpdates().catch((err) => {
-            console.warn("Update check failed:", err);
-          });
+          updateStartupTimer = setTimeout(() => {
+            updateStartupTimer = null;
+            autoUpdater.checkForUpdates().catch((err) => {
+              console.warn("[UPDATER] Initial update check failed:", err);
+            });
+          }, 5000);
         });
       }
 
-      // Re-check every 3 hours (so ignored prompts come back)
+      // Silent periodic background check every 4 hours
       updateInterval = setInterval(
         () => {
+          if (
+            currentUpdateStatus === "checking" ||
+            currentUpdateStatus === "downloading" ||
+            currentUpdateStatus === "ready"
+          ) {
+            return;
+          }
           autoUpdater.checkForUpdates().catch((err) => {
-            console.warn("Update check failed:", err);
+            console.warn("[UPDATER] Periodic update check failed:", err);
           });
         },
-        3 * 60 * 60 * 1000,
+        4 * 60 * 60 * 1000,
       );
     }
   } catch (err) {
@@ -1196,6 +1351,10 @@ app.whenReady().then(async () => {
 app.on("before-quit", () => {
   app.isQuitting = true;
   void voiceEngine.stop();
+  if (updateStartupTimer) {
+    clearTimeout(updateStartupTimer);
+    updateStartupTimer = null;
+  }
   if (updateInterval) {
     clearInterval(updateInterval);
     updateInterval = null;
@@ -1214,6 +1373,7 @@ app.on("before-quit", () => {
     try {
       db.close();
     } catch {}
+    db = null;
   }
 });
 

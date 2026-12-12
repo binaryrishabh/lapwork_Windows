@@ -3,6 +3,14 @@ import { useTheme } from './hooks/useTheme';
 import { exportSetupBundle, parseSetupBundle } from './services/configBundle';
 import { generateSyncRoomId, parseFirebaseConfig } from './services/syncConflict';
 import {
+  checkForUpdates,
+  getAppVersion,
+  getUpdatePlatform,
+  installReadyUpdate,
+  subscribeUpdateEvents,
+  type UpdateSnapshot,
+} from './services/updateService';
+import {
   DEFAULT_WEEKDAY_GOAL_HOURS,
   DEFAULT_WEEKEND_GOAL_HOURS,
   useStudyStore,
@@ -13,6 +21,7 @@ import { showToast } from './Components/Toast';
 import {
   IconCheck,
   IconDatabase,
+  IconDownload,
   IconMic,
   IconMoon,
   IconSun,
@@ -71,6 +80,13 @@ function Settings() {
   const [setupPasteInput, setSetupPasteInput] = useState('');
   const [importingBundle, setImportingBundle] = useState(false);
 
+  // App Updates state
+  const [installedVersion, setInstalledVersion] = useState('3.0.0');
+  const [updateState, setUpdateState] = useState<UpdateSnapshot>({
+    status: 'idle',
+    platform: getUpdatePlatform(),
+  });
+
   // Google Sheets Sync state
   const [sheetsUrl, setSheetsUrl] = useState(
     settings.sheets_webhook_url ?? '',
@@ -117,6 +133,20 @@ function Settings() {
     setFirebaseRoomId(settings.firebase_room_id ?? '');
     setFirebaseConfig(settings.firebase_config_json ?? '');
   }, [settings]);
+
+  useEffect(() => {
+    let active = true;
+    void getAppVersion().then((v) => {
+      if (active) setInstalledVersion(v);
+    });
+    const unsubscribe = subscribeUpdateEvents((snapshot) => {
+      if (active) setUpdateState(snapshot);
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
 
   const totalStudyMs = sessions.reduce(
     (sum, s) => sum + (s.deletedAt ? 0 : Math.max(0, s.totalMs)),
@@ -935,6 +965,118 @@ function Settings() {
             </button>
           </div>
         </form>
+
+        {/* App Updates */}
+        <section className="surface-card settings-card settings-full-span">
+          <div className="settings-card-header">
+            <div>
+              <h2 className="card-heading">
+                <IconDownload size={16} /> App Updates
+              </h2>
+              <p className="card-subheading">
+                Silent background downloads from GitHub Releases
+              </p>
+            </div>
+            <span
+              className={`status-tag ${
+                updateState.status === 'ready' || updateState.status === 'up-to-date'
+                  ? 'configured'
+                  : updateState.status === 'error'
+                    ? 'error'
+                    : ''
+              }`}
+            >
+              {updateState.status === 'checking'
+                ? 'Checking…'
+                : updateState.status === 'downloading'
+                  ? `Downloading ${updateState.percent ?? 0}%`
+                  : updateState.status === 'ready'
+                    ? `v${updateState.version} Ready`
+                    : updateState.status === 'up-to-date'
+                      ? 'Up to date'
+                      : updateState.status === 'error'
+                        ? 'Check Failed'
+                        : `v${installedVersion}`}
+            </span>
+          </div>
+
+          <div className="data-summary-grid">
+            <div className="data-summary-cell">
+              <span>Installed Version</span>
+              <strong className="mono">v{installedVersion}</strong>
+            </div>
+            <div className="data-summary-cell">
+              <span>Platform</span>
+              <strong>
+                {updateState.platform === 'windows'
+                  ? 'Windows Desktop'
+                  : updateState.platform === 'android'
+                    ? 'Android'
+                    : 'Web'}
+              </strong>
+            </div>
+            <div className="data-summary-cell">
+              <span>Update Channel</span>
+              <strong>GitHub Releases</strong>
+            </div>
+          </div>
+
+          <div className="sheets-status-meta">
+            <span>
+              {updateState.status === 'checking'
+                ? 'Checking GitHub Releases for a newer version…'
+                : updateState.status === 'downloading'
+                  ? `Downloading v${updateState.version ?? ''} in background… ${updateState.percent ?? 0}%`
+                  : updateState.status === 'ready'
+                    ? updateState.platform === 'windows'
+                      ? `Lapwork v${updateState.version} is downloaded and ready (also installs automatically when you quit).`
+                      : `Lapwork v${updateState.version} APK is downloaded and ready to install.`
+                    : updateState.status === 'up-to-date'
+                      ? `You are on the latest version (v${installedVersion}).`
+                      : updateState.status === 'error'
+                        ? updateState.error || 'Could not check for updates.'
+                        : 'Updates download silently in the background with zero study interruption.'}
+            </span>
+          </div>
+
+          {updateState.status === 'error' && updateState.error && (
+            <div className="sheets-error-inline">{updateState.error}</div>
+          )}
+
+          <div className="settings-actions sheets-btn-row">
+            {updateState.status === 'ready' && (
+              <button
+                type="button"
+                className="btn btn-sm btn-running"
+                onClick={async () => {
+                  const res = await installReadyUpdate();
+                  if (!res.ok && res.message) {
+                    showToast(res.message, 'info');
+                  }
+                }}
+              >
+                {updateState.platform === 'android'
+                  ? 'Install Update'
+                  : 'Restart to Update'}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-sm btn-surface"
+              disabled={
+                updateState.status === 'checking' ||
+                updateState.status === 'downloading'
+              }
+              onClick={() => void checkForUpdates(true)}
+            >
+              {updateState.status === 'checking'
+                ? 'Checking…'
+                : updateState.status === 'downloading'
+                  ? `Downloading ${updateState.percent ?? 0}%…`
+                  : 'Check for Updates'}
+            </button>
+          </div>
+        </section>
 
         {/* Data Summary */}
         <section className="surface-card settings-card settings-full-span">

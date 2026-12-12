@@ -30,12 +30,47 @@ export interface LapworkVoicePluginInterface {
   ): Promise<PluginListenerHandle>;
 }
 
+export interface AndroidUpdateEventPayload {
+  status: 'checking' | 'downloading' | 'ready' | 'up-to-date' | 'error';
+  version?: string;
+  currentVersion?: string;
+  percent?: number;
+  apkPath?: string;
+  releaseNotes?: string;
+  message?: string;
+  manual?: boolean;
+}
+
+export interface LapworkUpdaterPluginInterface {
+  getAppVersion(): Promise<{ versionName: string; versionCode: number }>;
+  checkAndDownloadUpdate(options?: {
+    manual?: boolean;
+    feedUrl?: string;
+  }): Promise<{
+    status: string;
+    version?: string;
+    currentVersion?: string;
+    apkPath?: string;
+    message?: string;
+  }>;
+  installDownloadedUpdate(options?: {
+    apkPath?: string;
+  }): Promise<{ status: 'launching' | 'permission-required' }>;
+  addListener(
+    eventName: 'updateEvent',
+    listenerFunc: (event: AndroidUpdateEventPayload) => void,
+  ): Promise<PluginListenerHandle>;
+}
+
 const nativeLapworkVoice =
   registerPlugin<LapworkVoicePluginInterface>('LapworkVoice');
+const nativeLapworkUpdater =
+  registerPlugin<LapworkUpdaterPluginInterface>('LapworkUpdater');
 
 interface AndroidBridgeOverride {
   isAndroid?: boolean;
   plugin?: LapworkVoicePluginInterface;
+  updaterPlugin?: LapworkUpdaterPluginInterface;
 }
 
 let bridgeOverride: AndroidBridgeOverride | null = null;
@@ -61,6 +96,10 @@ export function isAndroidNative(): boolean {
 
 export function getLapworkVoicePlugin(): LapworkVoicePluginInterface {
   return bridgeOverride?.plugin ?? nativeLapworkVoice;
+}
+
+export function getLapworkUpdaterPlugin(): LapworkUpdaterPluginInterface {
+  return bridgeOverride?.updaterPlugin ?? nativeLapworkUpdater;
 }
 
 export async function syncAndroidStatusBar(

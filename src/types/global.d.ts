@@ -30,8 +30,28 @@ export interface VoiceEngineEventPayload {
   message?: string;
 }
 
+export interface UpdateInfoPayload {
+  version?: string;
+  releaseNotes?: string;
+  percent?: number;
+  message?: string;
+}
+
+export interface PersistedUpdateState {
+  status:
+    | 'idle'
+    | 'checking'
+    | 'available'
+    | 'downloading'
+    | 'ready'
+    | 'up-to-date'
+    | 'error';
+  version?: string;
+  releaseNotes?: string;
+}
+
 export interface ElectronAPI {
-  getAppVersion: () => string;
+  getAppVersion: () => Promise<string>;
   getPlatform: () => NodeJS.Platform;
 
   onGlobalShortcut: (callback: (key: string) => void) => void;
@@ -84,11 +104,15 @@ export interface ElectronAPI {
   setMiniMaxSize: (width: number, height: number) => Promise<void>;
   setMiniMinSize: (width: number, height: number) => Promise<void>;
 
-  onUpdateAvailable: (callback: (data: { version: string }) => void) => void;
-  onUpdateProgress: (callback: (data: { percent: number }) => void) => void;
-  onUpdateDownloaded: (callback: (data: { version: string }) => void) => void;
+  checkForUpdates: () => Promise<{ ok: boolean; packaged: boolean; message?: string }>;
+  getUpdateState: () => Promise<PersistedUpdateState>;
+  onUpdateChecking: (callback: (data: UpdateInfoPayload) => void) => () => void;
+  onUpdateAvailable: (callback: (data: { version: string; releaseNotes?: string }) => void) => () => void;
+  onUpdateProgress: (callback: (data: { percent: number; version?: string }) => void) => () => void;
+  onUpdateDownloaded: (callback: (data: { version: string; releaseNotes?: string }) => void) => () => void;
+  onUpdateNotAvailable: (callback: (data: { version?: string }) => void) => () => void;
+  onUpdateError: (callback: (data: { message: string }) => void) => () => void;
   installUpdateAndRestart: () => void;
-  onUpdateError: (callback: (data: { message: string }) => void) => void;
   downloadUpdate: () => void;
 
   voiceStart: (options?: { wakeWord?: string }) => Promise<{
@@ -108,6 +132,8 @@ export interface ElectronAPI {
   onVoiceToggleRequest: (callback: () => void) => void;
   removeVoiceToggleRequestListener: () => void;
 }
+
+declare const __APP_VERSION__: string | undefined;
 
 declare global {
   interface Window {
