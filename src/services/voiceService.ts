@@ -17,6 +17,7 @@ import type { VoiceCommand } from './voiceCommandParser';
 import {
   buildVoskGrammar,
   getVoskVoiceEngine,
+  type VoiceMicSensitivity,
   type VoskRecognitionMode,
 } from './voskVoiceEngine';
 
@@ -41,6 +42,7 @@ export interface VoiceController {
       extraTags?: string[];
       deviceId?: string;
       voskMode?: VoskRecognitionMode;
+      micSensitivity?: VoiceMicSensitivity;
       tags?: StudyTag[];
     },
   ) => Promise<void>;
@@ -68,6 +70,7 @@ export type VoiceCommandStoreSlice = Pick<
   | 'saveAndReset'
   | 'saveAndStartNext'
   | 'stopVoiceListening'
+  | 'sleepVoiceToStandby'
 >;
 
 export async function executeVoiceCommand(
@@ -152,6 +155,17 @@ export async function executeVoiceCommand(
         executed: true,
         feedbackText: '',
         toastMessage: 'Voice paused — click Voice to resume',
+        tone: 'info',
+      };
+      break;
+    }
+
+    case 'sleep_voice': {
+      await store.sleepVoiceToStandby();
+      result = {
+        executed: true,
+        feedbackText: '',
+        toastMessage: 'Voice returned to Standby',
         tone: 'info',
       };
       break;
@@ -538,6 +552,7 @@ class ElectronVoskSpeechController implements VoiceController {
       extraTags?: string[];
       deviceId?: string;
       voskMode?: VoskRecognitionMode;
+      micSensitivity?: VoiceMicSensitivity;
       tags?: StudyTag[];
     },
   ): Promise<void> {
@@ -593,6 +608,7 @@ class ElectronVoskSpeechController implements VoiceController {
           deviceId: options?.deviceId,
           mode: voskMode,
           grammarJson,
+          micSensitivity: options?.micSensitivity,
         },
         {
           onStatus: (status, locale) => {

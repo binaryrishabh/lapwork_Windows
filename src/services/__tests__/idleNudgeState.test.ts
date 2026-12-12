@@ -180,4 +180,80 @@ describe('Smart Idle Blink Nudge State Machine', () => {
     expect(afterSnooze.snoozed).toBe(false);
     expect(sm.getAccumulatedMs()).toBe(10_000);
   });
+
+  test('3. Fires cleanly in BOTH idle and paused states when Lapwork is hidden/minimized/unfocused and reports live diagnostics', () => {
+    const sm = new IdleNudgeStateMachine({
+      enabled: true,
+      firstMinutes: 5,
+      repeatMinutes: 10,
+    });
+
+    let now = 1_700_000_000_000;
+    // Paused timer while Lapwork is hidden in tray or behind another app (isMainWindowFocused=false)
+    for (let i = 0; i < 15; i++) {
+      now += 10_000;
+      sm.tick({
+        nowMs: now,
+        deltaMs: 10_000,
+        timerStatus: 'paused',
+        systemIdleSeconds: 4,
+        isMainWindowFocused: false,
+      });
+    }
+
+    const diagPaused = sm.getDiagnostics({
+      timerStatus: 'paused',
+      systemIdleSeconds: 4,
+      isMainWindowFocused: false,
+      nowMs: now,
+    });
+    expect(diagPaused).toEqual({
+      enabled: true,
+      firstMinutes: 5,
+      repeatMinutes: 10,
+      timerStatus: 'paused',
+      activeSecondsAccumulated: 150,
+      nextNudgeInSeconds: 150,
+      snoozedUntilMs: 0,
+      isSuppressedByFocus: false,
+      isSuppressedByAway: false,
+    });
+
+    // Remaining 2m30s in paused state triggers nudge
+    for (let i = 0; i < 14; i++) {
+      now += 10_000;
+      expect(
+        sm.tick({
+          nowMs: now,
+          deltaMs: 10_000,
+          timerStatus: 'paused',
+          systemIdleSeconds: 4,
+          isMainWindowFocused: false,
+        }).shouldNudge,
+      ).toBe(false);
+    }
+    now += 10_000;
+    expect(
+      sm.tick({
+        nowMs: now,
+        deltaMs: 10_000,
+        timerStatus: 'paused',
+        systemIdleSeconds: 4,
+        isMainWindowFocused: false,
+      }),
+    ).toEqual({
+      shouldNudge: true,
+      idleMinutes: 5,
+      snoozed: false,
+    });
+
+    // Running state suppresses countdown & clears nextNudgeInSeconds
+    const diagRunning = sm.getDiagnostics({
+      timerStatus: 'running',
+      systemIdleSeconds: 2,
+      isMainWindowFocused: false,
+      nowMs: now,
+    });
+    expect(diagRunning.nextNudgeInSeconds).toBeNull();
+  });
 });

@@ -18,6 +18,18 @@ export interface IdleNudgeTickResult {
   snoozed: boolean;
 }
 
+export interface IdleNudgeDiagnostics {
+  enabled: boolean;
+  firstMinutes: number;
+  repeatMinutes: number;
+  timerStatus: "idle" | "running" | "paused";
+  activeSecondsAccumulated: number;
+  nextNudgeInSeconds: number | null;
+  snoozedUntilMs: number;
+  isSuppressedByFocus: boolean;
+  isSuppressedByAway: boolean;
+}
+
 export const DEFAULT_IDLE_NUDGE_CONFIG: IdleNudgeConfig = {
   enabled: true,
   firstMinutes: 5,
@@ -72,6 +84,41 @@ export class IdleNudgeStateMachine {
 
   getAccumulatedMs(): number {
     return this.accumulatedActiveIdleMs;
+  }
+
+  getDiagnostics(input: {
+    timerStatus: "idle" | "running" | "paused";
+    systemIdleSeconds: number;
+    isMainWindowFocused: boolean;
+    nowMs?: number;
+  }): IdleNudgeDiagnostics {
+    const nowMs = input.nowMs ?? Date.now();
+    const snoozed = nowMs < this.snoozedUntilMs;
+    const isSuppressedByFocus = Boolean(input.isMainWindowFocused);
+    const isSuppressedByAway = input.systemIdleSeconds >= 60;
+    const thresholdMinutes = this.hasNudgedSinceLastStop
+      ? this.config.repeatMinutes
+      : this.config.firstMinutes;
+    const thresholdMs = thresholdMinutes * 60_000;
+    const nextNudgeInSeconds =
+      !this.config.enabled || input.timerStatus === "running" || snoozed
+        ? null
+        : Math.max(
+            0,
+            Math.ceil((thresholdMs - this.accumulatedActiveIdleMs) / 1000),
+          );
+
+    return {
+      enabled: this.config.enabled,
+      firstMinutes: this.config.firstMinutes,
+      repeatMinutes: this.config.repeatMinutes,
+      timerStatus: input.timerStatus,
+      activeSecondsAccumulated: Math.floor(this.accumulatedActiveIdleMs / 1000),
+      nextNudgeInSeconds,
+      snoozedUntilMs: this.snoozedUntilMs,
+      isSuppressedByFocus,
+      isSuppressedByAway,
+    };
   }
 
   snooze(durationMs: number = 60 * 60_000, nowMs: number = Date.now()): number {

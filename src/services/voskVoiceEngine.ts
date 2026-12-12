@@ -3,12 +3,28 @@ import type { StudyTag } from '../types/study';
 import { ALL_BUILTIN_TAGS } from '../utils/subjects';
 
 export type VoskRecognitionMode = 'focused' | 'open';
+export type VoiceMicSensitivity = 'normal' | 'high' | 'max';
 
 export interface VoskStartOptions {
   modelUrl: string;
   deviceId?: string;
   mode?: VoskRecognitionMode;
   grammarJson?: string;
+  micSensitivity?: VoiceMicSensitivity;
+}
+
+export function getSensitivityGain(
+  sensitivity?: VoiceMicSensitivity | string,
+): number {
+  switch (sensitivity) {
+    case 'normal':
+      return 1.4;
+    case 'max':
+      return 2.8;
+    case 'high':
+    default:
+      return 2.0;
+  }
 }
 
 export interface VoskVoiceCallbacks {
@@ -22,8 +38,18 @@ export interface VoskVoiceCallbacks {
   onError?: (message: string) => void;
 }
 
-const SPEECH_RMS_THRESHOLD = 0.012;
-const SILENCE_HANG_MS = 1400;
+export const SILENCE_HANG_MS = 650;
+export const NOISE_FLOOR_INIT = 0.0025;
+export const NOISE_FLOOR_MIN = 0.001;
+export const NOISE_FLOOR_MAX = 0.015;
+
+export function computeAdaptiveSpeechThreshold(noiseFloor: number): number {
+  const clamped = Math.min(
+    NOISE_FLOOR_MAX,
+    Math.max(NOISE_FLOOR_MIN, Number.isFinite(noiseFloor) ? noiseFloor : NOISE_FLOOR_INIT),
+  );
+  return Math.max(0.0032, clamped * 2.1);
+}
 
 export function stripVoskUnknownTokens(text: string): string {
   return text
@@ -127,6 +153,11 @@ export function buildVoskGrammar(
     'mute',
     'listening',
     'sleep',
+    'standby',
+    'go',
+    'to',
+    'go to sleep',
+    'stand by',
     'tray',
     'an',
     'a',
@@ -146,6 +177,8 @@ export function buildVoskGrammar(
     `${cleanWake} add`,
     `${cleanWake} open`,
     `${cleanWake} hide`,
+    `${cleanWake} sleep`,
+    `${cleanWake} standby`,
     `${cleanWake} mic off`,
   ];
   for (const t of commandTokens) {
@@ -422,6 +455,8 @@ class VoskVoiceEngine {
   private mediaStream: MediaStream | null = null;
   private audioContext: AudioContext | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
+  private micGainNode: GainNode | null = null;
+  private compressorNode: DynamicsCompressorNode | null = null;
   private processorNode: AudioNode | null = null;
   private zeroGainNode: GainNode | null = null;
   private workletBlobUrl: string | null = null;
@@ -433,6 +468,9 @@ class VoskVoiceEngine {
   private lastPartialText = '';
   private speechActive = false;
   private lastSpeechAtMs = 0;
+  private speechStartedAtMs = 0;
+  private utterancePeakRms = 0;
+  private noiseFloor = NOISE_FLOOR_INIT;
 
   isListening(): boolean {
     return this.active;
@@ -457,6 +495,9 @@ class VoskVoiceEngine {
     this.callbacks = callbacks;
     this.speechActive = false;
     this.lastSpeechAtMs = 0;
+    this.speechStartedAtMs = 0;
+    this.utterancePeakRms = 0;
+    this.noiseFloor = NOISE_FLOOR_INIT;
     this.lastEmittedLevel = -1;
     this.lastPartialText = '';
     callbacks.onStatus?.('starting', 'en-IN');
@@ -579,6 +620,29 @@ class VoskVoiceEngine {
       const source = ctx.createMediaStreamSource(stream);
       this.sourceNode = source;
 
+      // Boost soft conversational mic input safely through GainNode + gentle DynamicsCompressorNode limiter
+      const micGain = ctx.createGain();
+      micGain.gain.value = getSensitivityGain(options.micSensitivity);
+      this.micGainNode = micGain;
+
+      let captureInput: AudioNode = micGain;
+      if (typeof ctx.createDynamicsCompressor === 'function') {
+        try {
+          const compressor = ctx.createDynamicsCompressor();
+          compressor.threshold.value = -14;
+          compressor.knee.value = 12;
+          compressor.ratio.value = 6;
+          compressor.attack.value = 0.003;
+          compressor.release.value = 0.15;
+          micGain.connect(compressor);
+          this.compressorNode = compressor;
+          captureInput = compressor;
+        } catch {
+          this.compressorNode = null;
+        }
+      }
+      source.connect(micGain);
+
       // Silent gain sink keeps Chromium audio graph pulling frames without speaker feedback
       const silentGain = ctx.createGain();
       silentGain.gain.value = 0;
@@ -597,14 +661,41 @@ class VoskVoiceEngine {
 
         if (now - this.lastLevelEmitMs >= 95) {
           this.lastLevelEmitMs = now;
-          const level = Math.min(100, Math.max(0, Math.round(rms * 320)));
+          const level = Math.min(100, Math.max(0, Math.round(rms * 280)));
           if (level !== this.lastEmittedLevel) {
             this.lastEmittedLevel = level;
             this.callbacks?.onLevel?.(level);
           }
         }
 
-        if (rms >= SPEECH_RMS_THRESHOLD) {
+        const speechThreshold = computeAdaptiveSpeechThreshold(this.noiseFloor);
+        const lowEnergyHold =
+          this.speechActive &&
+          this.utterancePeakRms < 0.018 &&
+          now - this.speechStartedAtMs > 1800;
+
+        if (
+          rms <= 0.018 &&
+          (rms < speechThreshold || !this.speechActive || lowEnergyHold)
+        ) {
+          const alpha = rms < this.noiseFloor ? 0.06 : 0.025;
+          this.noiseFloor = Math.min(
+            NOISE_FLOOR_MAX,
+            Math.max(
+              NOISE_FLOOR_MIN,
+              this.noiseFloor * (1 - alpha) + rms * alpha,
+            ),
+          );
+        }
+
+        const activeThreshold = computeAdaptiveSpeechThreshold(this.noiseFloor);
+        if (rms >= activeThreshold) {
+          if (!this.speechActive) {
+            this.speechStartedAtMs = now;
+            this.utterancePeakRms = rms;
+          } else if (rms > this.utterancePeakRms) {
+            this.utterancePeakRms = rms;
+          }
           this.speechActive = true;
           this.lastSpeechAtMs = now;
           try {
@@ -624,6 +715,7 @@ class VoskVoiceEngine {
             }
           } else {
             this.speechActive = false;
+            this.utterancePeakRms = 0;
             try {
               this.recognizer.retrieveFinalResult();
             } catch {
@@ -651,7 +743,7 @@ class VoskVoiceEngine {
               processChunk(ev.data);
             }
           };
-          source.connect(workletNode);
+          captureInput.connect(workletNode);
           workletNode.connect(silentGain);
           silentGain.connect(ctx.destination);
           this.processorNode = workletNode;
@@ -670,7 +762,7 @@ class VoskVoiceEngine {
           const channel = ev.inputBuffer.getChannelData(0);
           processChunk(new Float32Array(channel));
         };
-        source.connect(scriptNode);
+        captureInput.connect(scriptNode);
         scriptNode.connect(silentGain);
         silentGain.connect(ctx.destination);
         this.processorNode = scriptNode;
@@ -691,6 +783,9 @@ class VoskVoiceEngine {
     this.active = false;
     this.speechActive = false;
     this.lastSpeechAtMs = 0;
+    this.speechStartedAtMs = 0;
+    this.utterancePeakRms = 0;
+    this.noiseFloor = NOISE_FLOOR_INIT;
     this.lastEmittedLevel = -1;
     this.lastPartialText = '';
     const cb = this.callbacks;
@@ -706,6 +801,20 @@ class VoskVoiceEngine {
         this.processorNode.disconnect();
       } catch {}
       this.processorNode = null;
+    }
+
+    if (this.compressorNode) {
+      try {
+        this.compressorNode.disconnect();
+      } catch {}
+      this.compressorNode = null;
+    }
+
+    if (this.micGainNode) {
+      try {
+        this.micGainNode.disconnect();
+      } catch {}
+      this.micGainNode = null;
     }
 
     if (this.sourceNode) {

@@ -55,6 +55,25 @@ export class IdleNudgeManager {
     };
   }
 
+  getDetailedStatus() {
+    let systemIdleSeconds = 0;
+    try {
+      systemIdleSeconds = powerMonitor.getSystemIdleTime();
+    } catch {
+      systemIdleSeconds = 0;
+    }
+    const diag = this.machine.getDiagnostics({
+      timerStatus: this.host.getTimerStatus(),
+      systemIdleSeconds,
+      isMainWindowFocused: this.host.isMainWindowFocused(),
+      nowMs: Date.now(),
+    });
+    return {
+      ...diag,
+      nudgeActive: this.nudgeActive,
+    };
+  }
+
   isOpenedByNudge(): boolean {
     return this.openedByNudge;
   }

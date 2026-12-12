@@ -3,6 +3,8 @@ import { setPlatformAdapter, type PlatformAdapter } from '../../platform';
 import {
   clearSheetsSyncDebounce,
   createIdleTimerState,
+  getVoiceAwakeDurationMs,
+  isCleanPartialWake,
   useStudyStore,
 } from '../../store/useStudyStore';
 import type {
@@ -21,7 +23,13 @@ import {
   parseVoiceTranscript,
 } from '../voiceCommandParser';
 import { executeVoiceCommand } from '../voiceService';
-import { buildVoskGrammar, stripVoskUnknownTokens } from '../voskVoiceEngine';
+import {
+  buildVoskGrammar,
+  computeAdaptiveSpeechThreshold,
+  getSensitivityGain,
+  SILENCE_HANG_MS,
+  stripVoskUnknownTokens,
+} from '../voskVoiceEngine';
 
 function createMemoryVoiceAdapter(deviceId = 'win-voice-test') {
   const sessions = new Map<string, StudySession>();
@@ -649,20 +657,45 @@ describe('Voice Command Parser & Executor', () => {
       type: 'mic_off',
     });
 
-    // 5) Vosk focused grammar contains new window/mic tokens
+    // 5) Vosk focused grammar contains window/mic/sleep/standby tokens & snappy hang-time
     const grammarList = JSON.parse(buildVoskGrammar('Timer')) as string[];
     expect(grammarList).toContain('open');
     expect(grammarList).toContain('hide');
     expect(grammarList).toContain('window');
     expect(grammarList).toContain('mic');
+    expect(grammarList).toContain('sleep');
+    expect(grammarList).toContain('standby');
+    expect(SILENCE_HANG_MS).toBe(650);
+    expect(getSensitivityGain('normal')).toBe(1.4);
+    expect(getSensitivityGain('high')).toBe(2.0);
+    expect(getSensitivityGain('max')).toBe(2.8);
+    expect(computeAdaptiveSpeechThreshold(0.001)).toBe(0.0032);
+    expect(
+      Math.abs(computeAdaptiveSpeechThreshold(0.004) - 0.0084),
+    ).toBeLessThan(1e-6);
 
-    // 6) End-to-end store transitions: Standby ignores chatter, "Timer" wakes -> bare command -> Standby -> "mic off" -> Off
+    expect(isCleanPartialWake('timer')).toBe(true);
+    expect(isCleanPartialWake('hey timer')).toBe(true);
+    expect(isCleanPartialWake('timer start 7b')).toBe(false);
+    expect(parseBareCommand('sleep')).toEqual({ type: 'sleep_voice' });
+    expect(parseBareCommand('standby')).toEqual({ type: 'sleep_voice' });
+    expect(parseVoiceTranscript('timer go to sleep')).toEqual({
+      type: 'sleep_voice',
+    });
+    expect(getVoiceAwakeDurationMs({})).toBe(60_000);
+    expect(getVoiceAwakeDurationMs({ voice_awake_seconds: '0' })).toBe(0);
+    expect(getVoiceAwakeDurationMs({ voice_awake_seconds: '180' })).toBe(180_000);
+
+    // 6) End-to-end store rolling Awake flow: Standby ignores chatter, "Timer" wakes -> multi-commands keep 'awake' -> "sleep" returns to 'standby' -> "mic off" stops cleanly
     await useStudyStore
       .getState()
       .setSetting('voice_tts_enabled', 'false');
     await useStudyStore
       .getState()
       .setSetting('voice_auto_listen', 'true');
+    await useStudyStore
+      .getState()
+      .setSetting('voice_awake_seconds', '60');
     useStudyStore.setState({
       voiceStatus: 'listening',
       voiceWakeStage: 'standby',
@@ -684,18 +717,74 @@ describe('Voice Command Parser & Executor', () => {
       'Listening for command…',
     );
 
-    // Bare command while Awake runs & immediately returns to Standby
+    // Multiple bare commands while Awake run seamlessly AND keep voiceWakeStage === 'awake' (rolling timeout)
     await useStudyStore.getState().processVoiceTranscript('start 7b');
     expect(useStudyStore.getState().activeTimer.status).toBe('running');
     expect(useStudyStore.getState().activeTimer.lectureName).toBe('Lec 7B');
+    expect(useStudyStore.getState().voiceWakeStage).toBe('awake');
+
+    await useStudyStore.getState().processVoiceTranscript('pause');
+    expect(useStudyStore.getState().activeTimer.status).toBe('paused');
+    expect(useStudyStore.getState().voiceWakeStage).toBe('awake');
+
+    await useStudyStore.getState().processVoiceTranscript('resume');
+    expect(useStudyStore.getState().activeTimer.status).toBe('running');
+    expect(useStudyStore.getState().voiceWakeStage).toBe('awake');
+
+    // "sleep" / "standby" returns immediately to Standby while keeping mic active
+    await useStudyStore.getState().processVoiceTranscript('sleep');
+    expect(useStudyStore.getState().voiceStatus).toBe('listening');
     expect(useStudyStore.getState().voiceWakeStage).toBe('standby');
 
-    // Second wake -> bare "mic off" stops listening WITHOUT corrupting voice_auto_listen
+    // Wake again, then bare "mic off" stops listening WITHOUT corrupting voice_auto_listen
     await useStudyStore.getState().processVoiceTranscript('hey timer');
     expect(useStudyStore.getState().voiceWakeStage).toBe('awake');
     await useStudyStore.getState().processVoiceTranscript('mic off');
     expect(useStudyStore.getState().voiceStatus).toBe('off');
     expect(useStudyStore.getState().voiceWakeStage).toBe('off');
     expect(useStudyStore.getState().settings.voice_auto_listen).toBe('true');
+
+    // Test rolling timer resets cleanly across sequential commands
+    const prevSetTimeout = globalThis.setTimeout;
+    const prevClearTimeout = globalThis.clearTimeout;
+    const scheduledCallbacks: Array<{ cb: () => void; ms: number; cleared: boolean }> = [];
+    (globalThis as any).setTimeout = (cb: () => void, ms: number) => {
+      const entry = { cb, ms, cleared: false };
+      scheduledCallbacks.push(entry);
+      return entry as unknown as ReturnType<typeof setTimeout>;
+    };
+    (globalThis as any).clearTimeout = (handle: unknown) => {
+      if (handle && typeof handle === 'object' && 'cleared' in handle) {
+        (handle as { cleared: boolean }).cleared = true;
+      }
+    };
+
+    try {
+      await useStudyStore.getState().setSetting('voice_awake_seconds', '30');
+      useStudyStore.setState({
+        voiceStatus: 'listening',
+        voiceWakeStage: 'standby',
+      });
+      await useStudyStore.getState().processVoiceTranscript('Timer');
+      expect(scheduledCallbacks.length).toBeGreaterThanOrEqual(1);
+      const firstHandle = scheduledCallbacks[scheduledCallbacks.length - 1];
+      expect(firstHandle.ms).toBe(30_000);
+      expect(firstHandle.cleared).toBe(false);
+
+      await useStudyStore.getState().processVoiceTranscript('pause');
+      expect(firstHandle.cleared).toBe(true);
+      const resetHandle = scheduledCallbacks[scheduledCallbacks.length - 1];
+      expect(resetHandle).not.toBe(firstHandle);
+      expect(resetHandle.ms).toBe(30_000);
+      expect(resetHandle.cleared).toBe(false);
+      expect(useStudyStore.getState().voiceWakeStage).toBe('awake');
+
+      await useStudyStore.getState().processVoiceTranscript('standby');
+      expect(resetHandle.cleared).toBe(true);
+      expect(useStudyStore.getState().voiceWakeStage).toBe('standby');
+    } finally {
+      globalThis.setTimeout = prevSetTimeout;
+      globalThis.clearTimeout = prevClearTimeout;
+    }
   });
 });

@@ -21,6 +21,7 @@ import {
   useStudyStore,
 } from './store/useStudyStore';
 import { getLocalDateKey } from './types/study';
+import type { IdleNudgeLiveStatusPayload } from './types/global';
 import { formatMs } from './utils/formatTime';
 import { showToast } from './Components/Toast';
 import VoiceMicMeter from './Components/VoiceMicMeter';
@@ -112,6 +113,20 @@ function Settings() {
   const [voskMode, setVoskMode] = useState<'focused' | 'open'>(
     settings.voice_vosk_mode === 'open' ? 'open' : 'focused',
   );
+  const [micSensitivity, setMicSensitivity] = useState<'normal' | 'high' | 'max'>(
+    settings.voice_mic_sensitivity === 'normal' ||
+      settings.voice_mic_sensitivity === 'max'
+      ? settings.voice_mic_sensitivity
+      : 'high',
+  );
+  const [awakeSeconds, setAwakeSeconds] = useState(
+    settings.voice_awake_seconds === '0' ||
+      settings.voice_awake_seconds === '30' ||
+      settings.voice_awake_seconds === '60' ||
+      settings.voice_awake_seconds === '180'
+      ? settings.voice_awake_seconds
+      : '60',
+  );
   const [modelBusy, setModelBusy] = useState(false);
   const [voiceTestPhrase, setVoiceTestPhrase] = useState(
     'Timer minus 60 minutes',
@@ -137,6 +152,8 @@ function Settings() {
     settings.idle_nudge_repeat_minutes ?? '10',
   );
   const [nudgeSnoozedUntilMs, setNudgeSnoozedUntilMs] = useState(0);
+  const [nudgeLiveStatus, setNudgeLiveStatus] =
+    useState<IdleNudgeLiveStatusPayload | null>(null);
   const [setupPasteInput, setSetupPasteInput] = useState('');
   const [importingBundle, setImportingBundle] = useState(false);
 
@@ -195,6 +212,20 @@ function Settings() {
     setAlwaysListen(settings.voice_auto_listen !== 'false');
     setCloseToTray(settings.close_to_tray !== 'false');
     setVoskMode(settings.voice_vosk_mode === 'open' ? 'open' : 'focused');
+    setMicSensitivity(
+      settings.voice_mic_sensitivity === 'normal' ||
+        settings.voice_mic_sensitivity === 'max'
+        ? settings.voice_mic_sensitivity
+        : 'high',
+    );
+    setAwakeSeconds(
+      settings.voice_awake_seconds === '0' ||
+        settings.voice_awake_seconds === '30' ||
+        settings.voice_awake_seconds === '60' ||
+        settings.voice_awake_seconds === '180'
+        ? settings.voice_awake_seconds
+        : '60',
+    );
     setPresenceEnabled(settings.presence_auto_pause_enabled === 'true');
     setPresenceGrace(settings.presence_grace_seconds ?? '45');
     setSelectedCameraId(settings.presence_camera_device_id ?? '');
@@ -287,21 +318,42 @@ function Settings() {
         .catch(() => {});
     }
 
+    let nudgePollTimer: number | null = null;
     if (hasDesktopAutomation) {
       void refreshPresenceModelStatus();
-      void window.electronAPI
-        ?.appGetIdleNudgeConfig?.()
-        .then((res) => {
-          if (!active || !res) return;
-          setNudgeEnabled(res.config.enabled);
-          setNudgeRepeatMins(String(res.config.repeatMinutes));
-          setNudgeSnoozedUntilMs(res.snoozedUntilMs || 0);
-        })
-        .catch(() => {});
+      const pollNudgeStatus = () => {
+        if (window.electronAPI?.appGetIdleNudgeStatus) {
+          void window.electronAPI
+            .appGetIdleNudgeStatus()
+            .then((res) => {
+              if (!active || !res) return;
+              setNudgeLiveStatus(res);
+              setNudgeEnabled(res.enabled);
+              setNudgeRepeatMins(String(res.repeatMinutes));
+              setNudgeSnoozedUntilMs(res.snoozedUntilMs || 0);
+            })
+            .catch(() => {});
+        } else {
+          void window.electronAPI
+            ?.appGetIdleNudgeConfig?.()
+            .then((res) => {
+              if (!active || !res) return;
+              setNudgeEnabled(res.config.enabled);
+              setNudgeRepeatMins(String(res.config.repeatMinutes));
+              setNudgeSnoozedUntilMs(res.snoozedUntilMs || 0);
+            })
+            .catch(() => {});
+        }
+      };
+      pollNudgeStatus();
+      nudgePollTimer = window.setInterval(pollNudgeStatus, 5000);
     }
 
     return () => {
       active = false;
+      if (nudgePollTimer !== null) {
+        window.clearInterval(nudgePollTimer);
+      }
       navigator.mediaDevices?.removeEventListener?.(
         'devicechange',
         loadMediaDevices,
@@ -337,6 +389,8 @@ function Settings() {
     await setSetting('voice_tts_enabled', String(ttsEnabled));
     await setSetting('voice_mic_device_id', selectedMicId);
     await setSetting('voice_vosk_mode', voskMode);
+    await setSetting('voice_mic_sensitivity', micSensitivity);
+    await setSetting('voice_awake_seconds', awakeSeconds);
     if (voiceStatus === 'listening') {
       await startVoiceListening();
     }
@@ -357,6 +411,21 @@ function Settings() {
     if (voiceStatus === 'listening') {
       await startVoiceListening();
     }
+  };
+
+  const handleMicSensitivityChange = async (
+    nextSens: 'normal' | 'high' | 'max',
+  ) => {
+    setMicSensitivity(nextSens);
+    await setSetting('voice_mic_sensitivity', nextSens);
+    if (voiceStatus === 'listening') {
+      await startVoiceListening();
+    }
+  };
+
+  const handleAwakeSecondsChange = async (nextVal: string) => {
+    setAwakeSeconds(nextVal);
+    await setSetting('voice_awake_seconds', nextVal);
   };
 
   const handleToggleWakeStartup = async (checked: boolean) => {
@@ -471,6 +540,17 @@ function Settings() {
     await setSetting('presence_camera_device_id', val);
   };
 
+  const refreshNudgeLiveStatus = async () => {
+    const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
+    if (api?.appGetIdleNudgeStatus) {
+      try {
+        const res = await api.appGetIdleNudgeStatus();
+        setNudgeLiveStatus(res);
+        setNudgeSnoozedUntilMs(res.snoozedUntilMs || 0);
+      } catch {}
+    }
+  };
+
   const handleToggleIdleNudge = async (checked: boolean) => {
     setNudgeEnabled(checked);
     await setSetting('idle_nudge_enabled', String(checked));
@@ -479,6 +559,7 @@ function Settings() {
       const res = await api.appSetIdleNudgeConfig({ enabled: checked });
       setNudgeSnoozedUntilMs(res.snoozedUntilMs || 0);
     }
+    await refreshNudgeLiveStatus();
     showToast(
       checked ? 'Smart Idle Blink Nudge enabled' : 'Smart Idle Blink Nudge paused',
       'success',
@@ -493,12 +574,14 @@ function Settings() {
     if (api?.appSetIdleNudgeConfig && Number.isFinite(num)) {
       await api.appSetIdleNudgeConfig({ repeatMinutes: num });
     }
+    await refreshNudgeLiveStatus();
   };
 
   const handleTestBlinkNow = async () => {
     const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
     if (!api?.testIdleNudgeNow) return;
     await api.testIdleNudgeNow();
+    await refreshNudgeLiveStatus();
     showToast('Previewing 10-second idle blink nudge (mini-window)', 'info');
   };
 
@@ -507,6 +590,7 @@ function Settings() {
     if (!api?.clearIdleNudgeSnooze) return;
     await api.clearIdleNudgeSnooze();
     setNudgeSnoozedUntilMs(0);
+    await refreshNudgeLiveStatus();
     showToast('Idle nudge snooze cleared', 'success');
   };
 
@@ -1195,26 +1279,66 @@ function Settings() {
               </label>
 
               {hasDesktopVosk && (
-                <label className="settings-field">
-                  <span>Voice Recognition Mode</span>
-                  <select
-                    className="input-field"
-                    value={voskMode}
-                    onChange={(e) =>
-                      void handleVoskModeChange(
-                        e.target.value === 'open' ? 'open' : 'focused',
-                      )
-                    }
-                  >
-                    <option value="focused">
-                      Focused Commands (High Accuracy · Default)
-                    </option>
-                    <option value="open">
-                      Open Dictation (Unconstrained Words)
-                    </option>
-                  </select>
-                </label>
+                <div className="settings-form-row two-col">
+                  <label className="settings-field">
+                    <span>Voice Recognition Mode</span>
+                    <select
+                      className="input-field"
+                      value={voskMode}
+                      onChange={(e) =>
+                        void handleVoskModeChange(
+                          e.target.value === 'open' ? 'open' : 'focused',
+                        )
+                      }
+                    >
+                      <option value="focused">
+                        Focused Commands (High Accuracy · Default)
+                      </option>
+                      <option value="open">
+                        Open Dictation (Unconstrained Words)
+                      </option>
+                    </select>
+                  </label>
+
+                  <label className="settings-field">
+                    <span>Mic Sensitivity (Soft Speech Boost)</span>
+                    <select
+                      className="input-field"
+                      value={micSensitivity}
+                      onChange={(e) =>
+                        void handleMicSensitivityChange(
+                          e.target.value === 'normal' ||
+                            e.target.value === 'max'
+                            ? e.target.value
+                            : 'high',
+                        )
+                      }
+                    >
+                      <option value="normal">Normal (1.4× Gain)</option>
+                      <option value="high">
+                        High (2.0× Gain · Recommended)
+                      </option>
+                      <option value="max">Max / Whisper (2.8× Gain)</option>
+                    </select>
+                  </label>
+                </div>
               )}
+
+              <label className="settings-field">
+                <span>Rolling Awake Window (After Wake Word)</span>
+                <select
+                  className="input-field"
+                  value={awakeSeconds}
+                  onChange={(e) =>
+                    void handleAwakeSecondsChange(e.target.value)
+                  }
+                >
+                  <option value="30">30 seconds (rolling)</option>
+                  <option value="60">60 seconds (rolling · Default)</option>
+                  <option value="180">3 minutes (rolling)</option>
+                  <option value="0">Stay awake until &ldquo;Sleep&rdquo;</option>
+                </select>
+              </label>
 
               {hasDesktopVosk && (
                 <div className="voice-model-row">
@@ -1590,6 +1714,38 @@ function Settings() {
                       </button>
                     )}
                   </div>
+                  {nudgeLiveStatus && (
+                    <div
+                      className="sheets-status-meta mono"
+                      style={{ marginTop: 6 }}
+                    >
+                      <span>
+                        {!nudgeLiveStatus.enabled
+                          ? 'Disabled'
+                          : nudgeLiveStatus.timerStatus === 'running'
+                            ? 'Paused · Timer is running'
+                            : nudgeLiveStatus.snoozedUntilMs > Date.now()
+                              ? `Snoozed until ${new Date(
+                                  nudgeLiveStatus.snoozedUntilMs,
+                                ).toLocaleTimeString([], {
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}`
+                              : nudgeLiveStatus.isSuppressedByAway
+                                ? 'Paused · Away from desk (≥60s OS idle)'
+                                : (() => {
+                                    const secs =
+                                      nudgeLiveStatus.nextNudgeInSeconds ?? 0;
+                                    const m = Math.floor(secs / 60);
+                                    const s = secs % 60;
+                                    const eta = m > 0 ? `${m}m ${s}s` : `${s}s`;
+                                    return nudgeLiveStatus.isSuppressedByFocus
+                                      ? `Standby · Next blink in ${eta} (when Lapwork is in background)`
+                                      : `Active · Next blink in ${eta} (timer ${nudgeLiveStatus.timerStatus}, Lapwork in background)`;
+                                  })()}
+                      </span>
+                    </div>
+                  )}
                 </div>
               </div>
             </div>

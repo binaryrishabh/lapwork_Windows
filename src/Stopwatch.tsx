@@ -549,7 +549,7 @@ function Stopwatch() {
   const voicePillLabel =
     voiceStatus === 'listening'
       ? isVoiceAwake
-        ? 'Awake · Speak command...'
+        ? 'Awake · Say any command (or "Sleep")'
         : `Standby · Say "${wakeLabel}"`
       : voiceStatus === 'starting'
         ? voiceModelProgress && voiceModelProgress.stage !== 'ready'
@@ -566,7 +566,7 @@ function Stopwatch() {
       ? `${voiceError || 'Voice engine error'} · Click to retry (Ctrl+Shift+V)`
       : voiceStatus === 'listening'
         ? isVoiceAwake
-          ? 'Awake — speak a bare command (start, pause, plus 10m, minus 5m, open, hide, mic off)'
+          ? 'Awake — speak any bare command (start, pause, plus 10m, minus 5m, open, hide, sleep, mic off)'
           : `Standby offline listening · Say "${wakeLabel}" to chime & wake · Click or Ctrl+Shift+V to pause mic`
         : 'Start offline hands-free voice control (Ctrl+Shift+V)';
 
@@ -730,7 +730,7 @@ function Stopwatch() {
                 </span>
               ) : isVoiceAwake ? (
                 <span>
-                  Speak command: &ldquo;start 7B&rdquo; · &ldquo;pause&rdquo; · &ldquo;plus 10 minutes&rdquo; · &ldquo;minus 5 minutes&rdquo; · &ldquo;open&rdquo; · &ldquo;hide&rdquo; · &ldquo;mic off&rdquo;
+                  Speak command: &ldquo;start 7B&rdquo; · &ldquo;pause&rdquo; · &ldquo;plus 10 minutes&rdquo; · &ldquo;minus 5 minutes&rdquo; · &ldquo;open&rdquo; · &ldquo;hide&rdquo; · &ldquo;sleep&rdquo; · &ldquo;mic off&rdquo;
                 </span>
               ) : lastVoiceTranscript ? (
                 <span className="mono">

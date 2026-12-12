@@ -33,6 +33,8 @@ function MiniStopwatch() {
 
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
+  const nudgeActiveRef = useRef(false);
+  nudgeActiveRef.current = Boolean(nudgeState?.active);
 
   useEffect(() => {
     const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
@@ -80,6 +82,13 @@ function MiniStopwatch() {
         setNudgeState(payload?.active ? payload : null);
       });
     }
+    if (api.getMiniNudgeState) {
+      void api.getMiniNudgeState().then((payload) => {
+        if (payload?.active) {
+          setNudgeState(payload);
+        }
+      });
+    }
 
     return () => {
       api.removeWindowBlurListener();
@@ -110,7 +119,7 @@ function MiniStopwatch() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code === 'Escape' && nudgeState?.active) {
+      if (e.code === 'Escape' && nudgeActiveRef.current) {
         e.preventDefault();
         void window.electronAPI?.dismissIdleNudge?.();
         return;

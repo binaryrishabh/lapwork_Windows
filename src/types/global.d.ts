@@ -68,6 +68,19 @@ export interface IdleNudgeStatusPayload {
   nudgeActive: boolean;
 }
 
+export interface IdleNudgeLiveStatusPayload {
+  enabled: boolean;
+  firstMinutes: number;
+  repeatMinutes: number;
+  timerStatus: 'idle' | 'running' | 'paused';
+  activeSecondsAccumulated: number;
+  nextNudgeInSeconds: number | null;
+  snoozedUntilMs: number;
+  isSuppressedByFocus: boolean;
+  isSuppressedByAway: boolean;
+  nudgeActive: boolean;
+}
+
 export interface MiniNudgeStatePayload {
   active: boolean;
   durationMs: number;
@@ -210,6 +223,8 @@ export interface ElectronAPI {
   appOpenMainFromPresencePause: () => Promise<{ ok: boolean }>;
 
   appGetIdleNudgeConfig: () => Promise<IdleNudgeStatusPayload>;
+  appGetIdleNudgeStatus: () => Promise<IdleNudgeLiveStatusPayload>;
+  getMiniNudgeState: () => Promise<MiniNudgeStatePayload>;
   appSetIdleNudgeConfig: (
     patch: Partial<IdleNudgeConfigPayload>,
   ) => Promise<IdleNudgeStatusPayload>;

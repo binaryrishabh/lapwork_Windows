@@ -10,6 +10,7 @@ export type VoiceCommand =
   | { type: 'total' }
   | { type: 'open_window' }
   | { type: 'hide_window' }
+  | { type: 'sleep_voice' }
   | { type: 'mic_off' }
   | { type: 'ignored'; reason: 'no-wake-word' | 'unrecognized'; raw: string };
 
@@ -501,7 +502,7 @@ export function parseVoiceTranscript(
   // mentioning "timer" never false-triggers.
   if (remainder === null) {
     const commandVerbRe =
-      /^(?:start|begin|pause|hold|break|take|resume|continue|unpause|minus|subtract|remove|deduct|plus|add|save|finish|done|stop|end|next|total|daily|today|todays|today's|status|check|current|what|show|open|maximize|hide|minimize|close|mic|mute|sleep|voice)\b/;
+      /^(?:start|begin|pause|hold|break|take|resume|continue|unpause|minus|subtract|remove|deduct|plus|add|save|finish|done|stop|end|next|total|daily|today|todays|today's|status|check|current|what|show|open|maximize|hide|minimize|close|mic|mute|sleep|standby|go\s+to\s+sleep|voice)\b/;
     for (const w of wakeVariants) {
       const escapedWake = w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const boundaryRe = new RegExp(`(?:^|\\s)${escapedWake}\\s+(.+)$`);
@@ -541,6 +542,17 @@ export function parseVoiceTranscript(
     )
   ) {
     return { type: 'mic_off' };
+  }
+
+  // Return Awake voice assistant back to Standby
+  if (
+    matchesRelaxedCommand(
+      remainder,
+      ['sleep', 'standby', 'go to sleep', 'stand by'],
+      ['sleep voice', 'go standby', 'go to standby', 'enter standby'],
+    )
+  ) {
+    return { type: 'sleep_voice' };
   }
 
   // Hide / minimize to tray

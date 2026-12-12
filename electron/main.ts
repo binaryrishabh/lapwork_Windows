@@ -202,6 +202,7 @@ const idleNudgeManager = new IdleNudgeManager({
       mainWindow &&
         !mainWindow.isDestroyed() &&
         mainWindow.isVisible() &&
+        !mainWindow.isMinimized() &&
         mainWindow.isFocused(),
     ),
   showNudgeMiniWindow: async (payload) => {
@@ -1183,6 +1184,14 @@ function setupIpcHandlers() {
     return idleNudgeManager.getStatus();
   });
 
+  ipcMain.handle("app:get-idle-nudge-status", () => {
+    return idleNudgeManager.getDetailedStatus();
+  });
+
+  ipcMain.handle("idle-nudge-get-mini-state", () => {
+    return latestNudgePayload;
+  });
+
   ipcMain.handle(
     "app:set-idle-nudge-config",
     (
@@ -1344,8 +1353,10 @@ function setupIpcHandlers() {
     if (mainWindow && !mainWindow.isDestroyed()) {
       wasMainWindowMaximized = true;
       mainWindow.setSkipTaskbar(false);
-      if (!mainWindow.isVisible()) mainWindow.show();
-      if (mainWindow.isMinimized()) mainWindow.restore();
+      if (mainWindow.isMinimized()) {
+        mainWindow.restore();
+      }
+      mainWindow.show();
       mainWindow.maximize();
       mainWindow.focus();
     }
@@ -1565,6 +1576,7 @@ async function createMiniWindow(options?: { focus?: boolean }) {
       win.focus();
     } else {
       win.showInactive();
+      win.setAlwaysOnTop(true, "floating");
     }
     safeSend(mainWindow, "get-stopwatch-state");
     if (latestNudgePayload.active) {

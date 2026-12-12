@@ -171,7 +171,7 @@ async function loadPoseLandmarker(
         modelAssetPath: modelUrl,
         delegate: 'CPU',
       },
-      runningMode: 'VIDEO',
+      runningMode: 'IMAGE',
       numPoses: 1,
       minPoseDetectionConfidence: 0.4,
       minPosePresenceConfidence: 0.4,
@@ -245,18 +245,181 @@ function classifyCameraError(err: unknown): {
   };
 }
 
+type ImageCaptureLike = {
+  grabFrame: () => Promise<ImageBitmap>;
+};
+
+type ImageCaptureCtor = new (track: MediaStreamTrack) => ImageCaptureLike;
+
+export function getSamplePixelSignature(data: Uint8ClampedArray): string {
+  if (!data || data.length === 0) return '';
+  const step = Math.max(4, Math.floor(data.length / 64));
+  let hash = 2166136261;
+  for (let i = 0; i < data.length; i += step) {
+    hash ^= data[i];
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${data.length}:${hash >>> 0}`;
+}
+
+export interface LiveFrameGrabOptions {
+  imageCapture?: ImageCaptureLike | null;
+  videoEl?: Pick<
+    HTMLVideoElement,
+    'readyState' | 'videoWidth' | 'videoHeight' | 'currentTime'
+  > | null;
+  ensureSurface?: (
+    width: number,
+    height: number,
+  ) => { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } | null;
+  detect: (
+    image: TexImageSource,
+  ) => { landmarks?: ReadonlyArray<ReadonlyArray<PoseLandmarkPoint>> } | null;
+  isDocumentHidden?: boolean;
+  lastFallbackVideoTime?: number;
+  lastFallbackPixelSig?: string;
+}
+
+export interface LiveFrameGrabResult {
+  present: boolean | null;
+  source: 'image-capture' | 'video-fallback' | 'skipped-frozen' | 'none';
+  fallbackVideoTime: number;
+  fallbackPixelSig: string;
+}
+
+export async function captureLivePresenceSample(
+  opts: LiveFrameGrabOptions,
+): Promise<LiveFrameGrabResult> {
+  let bitmap: ImageBitmap | null = null;
+  let present: boolean | null = null;
+  let source: LiveFrameGrabResult['source'] = 'none';
+  let fallbackVideoTime = opts.lastFallbackVideoTime ?? -1;
+  let fallbackPixelSig = opts.lastFallbackPixelSig ?? '';
+
+  try {
+    if (opts.imageCapture) {
+      try {
+        bitmap = await opts.imageCapture.grabFrame();
+        const surface = opts.ensureSurface?.(
+          bitmap.width || 320,
+          bitmap.height || 240,
+        );
+        if (surface) {
+          surface.ctx.drawImage(
+            bitmap,
+            0,
+            0,
+            surface.canvas.width,
+            surface.canvas.height,
+          );
+          const imgData = surface.ctx.getImageData(
+            0,
+            0,
+            surface.canvas.width,
+            surface.canvas.height,
+          );
+          const res = opts.detect(imgData);
+          present = hasUpperBodyPresence(res?.landmarks);
+        } else {
+          const res = opts.detect(bitmap);
+          present = hasUpperBodyPresence(res?.landmarks);
+        }
+        source = 'image-capture';
+      } catch {
+        present = null;
+      }
+    }
+
+    if (present === null && opts.videoEl && opts.videoEl.readyState >= 2) {
+      const w = opts.videoEl.videoWidth || 320;
+      const h = opts.videoEl.videoHeight || 240;
+      const surface = opts.ensureSurface?.(w, h);
+      if (surface) {
+        surface.ctx.drawImage(opts.videoEl as HTMLVideoElement, 0, 0, w, h);
+        const imgData = surface.ctx.getImageData(0, 0, w, h);
+        const curTime = opts.videoEl.currentTime;
+        const pixelSig = getSamplePixelSignature(imgData.data);
+        const isHiddenFrozen =
+          Boolean(opts.isDocumentHidden) &&
+          fallbackPixelSig !== '' &&
+          pixelSig === fallbackPixelSig &&
+          curTime === fallbackVideoTime;
+        fallbackVideoTime = curTime;
+        fallbackPixelSig = pixelSig;
+
+        if (isHiddenFrozen) {
+          return {
+            present: null,
+            source: 'skipped-frozen',
+            fallbackVideoTime,
+            fallbackPixelSig,
+          };
+        }
+        const res = opts.detect(imgData);
+        present = hasUpperBodyPresence(res?.landmarks);
+        source = 'video-fallback';
+      } else {
+        const res = opts.detect(opts.videoEl as HTMLVideoElement);
+        present = hasUpperBodyPresence(res?.landmarks);
+        source = 'video-fallback';
+      }
+    }
+  } finally {
+    if (bitmap) {
+      try {
+        bitmap.close();
+      } catch {}
+    }
+  }
+
+  return {
+    present,
+    source,
+    fallbackVideoTime,
+    fallbackPixelSig,
+  };
+}
+
 class PresenceMonitorService {
   private mediaStream: MediaStream | null = null;
   private videoEl: HTMLVideoElement | null = null;
+  private captureCanvas: HTMLCanvasElement | null = null;
+  private captureCtx: CanvasRenderingContext2D | null = null;
+  private imageCapture: ImageCaptureLike | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private sampling = false;
   private active = false;
   private startSeq = 0;
-  private lastVideoTimestampMs = 0;
+  private lastFallbackVideoTime = -1;
+  private lastFallbackPixelSig = '';
   private callbacks: PresenceMonitorCallbacks | null = null;
   private tracker = new PresenceTracker();
 
   isRunning(): boolean {
     return this.active;
+  }
+
+  private ensureCanvasContext(
+    width: number,
+    height: number,
+  ): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } | null {
+    if (typeof document === 'undefined') return null;
+    if (!this.captureCanvas) {
+      this.captureCanvas = document.createElement('canvas');
+    }
+    const w = Math.max(1, Math.round(width));
+    const h = Math.max(1, Math.round(height));
+    if (this.captureCanvas.width !== w || this.captureCanvas.height !== h) {
+      this.captureCanvas.width = w;
+      this.captureCanvas.height = h;
+    }
+    if (!this.captureCtx) {
+      this.captureCtx = this.captureCanvas.getContext('2d', {
+        willReadFrequently: true,
+      });
+    }
+    if (!this.captureCtx) return null;
+    return { canvas: this.captureCanvas, ctx: this.captureCtx };
   }
 
   async start(
@@ -283,7 +446,9 @@ class PresenceMonitorService {
 
     this.callbacks = callbacks;
     this.tracker = new PresenceTracker({ graceMs: graceSeconds * 1000 });
-    this.lastVideoTimestampMs = 0;
+    this.lastFallbackVideoTime = -1;
+    this.lastFallbackPixelSig = '';
+    this.sampling = false;
     callbacks.onStatus?.('starting');
 
     try {
@@ -318,7 +483,9 @@ class PresenceMonitorService {
 
       this.mediaStream = stream;
 
-      for (const track of stream.getVideoTracks()) {
+      const videoTracks = stream.getVideoTracks();
+      const primaryTrack = videoTracks[0] ?? null;
+      for (const track of videoTracks) {
         track.addEventListener('ended', () => {
           if (!this.active || seq !== this.startSeq) return;
           const cb = this.callbacks;
@@ -328,6 +495,22 @@ class PresenceMonitorService {
         });
       }
 
+      // Primary: direct hardware ImageCapture.grabFrame() keeps delivering fresh frames even when mainWindow is hidden to System Tray
+      this.imageCapture = null;
+      const CaptureCtor =
+        typeof globalThis !== 'undefined'
+          ? ((globalThis as unknown as { ImageCapture?: ImageCaptureCtor }).ImageCapture ??
+              null)
+          : null;
+      if (CaptureCtor && primaryTrack) {
+        try {
+          this.imageCapture = new CaptureCtor(primaryTrack);
+        } catch {
+          this.imageCapture = null;
+        }
+      }
+
+      // Attach <video> fallback cleanly (and keep stream active across drivers)
       const video = document.createElement('video');
       video.playsInline = true;
       video.muted = true;
@@ -344,7 +527,11 @@ class PresenceMonitorService {
         };
         const onErr = () => {
           window.clearTimeout(timer);
-          reject(new Error('Failed to initialize camera video element.'));
+          if (this.imageCapture) {
+            resolve();
+          } else {
+            reject(new Error('Failed to initialize camera video element.'));
+          }
         };
         video.addEventListener('loadeddata', onReady, { once: true });
         video.addEventListener('error', onErr, { once: true });
@@ -359,47 +546,57 @@ class PresenceMonitorService {
       this.active = true;
       this.callbacks?.onStatus?.('watching');
 
-      const sampleFrame = () => {
-        if (
-          !this.active ||
-          seq !== this.startSeq ||
-          !this.videoEl ||
-          this.videoEl.readyState < 2
-        ) {
+      const sampleFrame = async () => {
+        if (!this.active || seq !== this.startSeq || this.sampling) {
           return;
         }
+        this.sampling = true;
 
-        const rawNow = Math.round(
-          typeof performance !== 'undefined' ? performance.now() : Date.now(),
-        );
-        const monotonicTs = Math.max(this.lastVideoTimestampMs + 1, rawNow);
-        this.lastVideoTimestampMs = monotonicTs;
-
-        let present = true;
         try {
-          const result = landmarker.detectForVideo(this.videoEl, monotonicTs);
-          present = hasUpperBodyPresence(result?.landmarks);
+          const grabbed = await captureLivePresenceSample({
+            imageCapture: this.imageCapture,
+            videoEl: this.videoEl,
+            ensureSurface: (w, h) => this.ensureCanvasContext(w, h),
+            detect: (img) => landmarker.detect(img),
+            isDocumentHidden:
+              typeof document !== 'undefined' ? document.hidden : false,
+            lastFallbackVideoTime: this.lastFallbackVideoTime,
+            lastFallbackPixelSig: this.lastFallbackPixelSig,
+          });
+          this.lastFallbackVideoTime = grabbed.fallbackVideoTime;
+          this.lastFallbackPixelSig = grabbed.fallbackPixelSig;
+
+          if (
+            grabbed.present === null ||
+            !this.active ||
+            seq !== this.startSeq
+          ) {
+            return;
+          }
+
+          const update = this.tracker.update(grabbed.present, Date.now());
+          this.callbacks?.onPresenceSample?.(
+            update.present,
+            Math.round(update.absentMs / 1000),
+          );
+
+          if (update.shouldAutoPause) {
+            const cb = this.callbacks;
+            void this.stop({ silentStatus: true }).then(() => {
+              cb?.onStatus?.('paused_away');
+              cb?.onAutoPause?.(graceSeconds);
+            });
+          }
         } catch {
           // Single-frame inference hiccup should not false-pause
-          return;
-        }
-
-        const update = this.tracker.update(present, Date.now());
-        this.callbacks?.onPresenceSample?.(
-          update.present,
-          Math.round(update.absentMs / 1000),
-        );
-
-        if (update.shouldAutoPause) {
-          const cb = this.callbacks;
-          void this.stop({ silentStatus: true }).then(() => {
-            cb?.onStatus?.('paused_away');
-            cb?.onAutoPause?.(graceSeconds);
-          });
+        } finally {
+          this.sampling = false;
         }
       };
 
-      this.pollTimer = setInterval(sampleFrame, PRESENCE_POLL_INTERVAL_MS);
+      this.pollTimer = setInterval(() => {
+        void sampleFrame();
+      }, PRESENCE_POLL_INTERVAL_MS);
     } catch (err) {
       if (seq !== this.startSeq) return;
       const classified = classifyCameraError(err);
@@ -412,12 +609,19 @@ class PresenceMonitorService {
   async stop(options?: { silentStatus?: boolean }): Promise<void> {
     this.startSeq++;
     this.active = false;
+    this.sampling = false;
     const cb = this.callbacks;
 
     if (this.pollTimer !== null) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
+
+    this.imageCapture = null;
+    this.captureCtx = null;
+    this.captureCanvas = null;
+    this.lastFallbackVideoTime = -1;
+    this.lastFallbackPixelSig = '';
 
     if (this.videoEl) {
       try {

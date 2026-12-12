@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  captureLivePresenceSample,
   hasUpperBodyPresence,
   PresenceTracker,
   type PoseLandmarkPoint,
@@ -88,5 +89,100 @@ describe('Camera Presence Detection & Grace Tracker', () => {
       shouldAutoPause: false,
     });
     expect(tracker.isTriggered()).toBe(false);
+  });
+
+  test('3. captureLivePresenceSample grabs live frames via ImageCapture when hidden, closes ImageBitmap, and skips frozen fallback <video>', async () => {
+    let closeCount = 0;
+    let frameIndex = 0;
+    const seatedPose = buildEmptyPose();
+    seatedPose[11] = { x: 0.5, y: 0.7, visibility: 0.8 };
+    const absentPose = buildEmptyPose();
+
+    const fakeImageCapture = {
+      grabFrame: async () => {
+        frameIndex++;
+        return {
+          width: 320,
+          height: 240,
+          close: () => {
+            closeCount++;
+          },
+        } as unknown as ImageBitmap;
+      },
+    };
+
+    const tracker = new PresenceTracker({ graceMs: 45_000 });
+    const t0 = 1_700_000_000_000;
+
+    // Frame 1: user seated while mainWindow is hidden in System Tray (isDocumentHidden = true)
+    const sample1 = await captureLivePresenceSample({
+      imageCapture: fakeImageCapture,
+      isDocumentHidden: true,
+      detect: () => ({ landmarks: [seatedPose] }),
+    });
+    expect(sample1.source).toBe('image-capture');
+    expect(sample1.present).toBe(true);
+    expect(closeCount).toBe(1);
+    expect(tracker.update(sample1.present!, t0).shouldAutoPause).toBe(false);
+
+    // Frames 2..17 (45s absent while window remains hidden): fresh frames keep detecting absence cleanly
+    let autoPaused = false;
+    for (let sec = 3; sec <= 48; sec += 3) {
+      const awaySample = await captureLivePresenceSample({
+        imageCapture: fakeImageCapture,
+        isDocumentHidden: true,
+        detect: () => ({ landmarks: [absentPose] }),
+      });
+      expect(awaySample.source).toBe('image-capture');
+      expect(awaySample.present).toBe(false);
+      if (tracker.update(awaySample.present!, t0 + sec * 1000).shouldAutoPause) {
+        autoPaused = true;
+      }
+    }
+    expect(frameIndex).toBe(17);
+    expect(closeCount).toBe(17);
+    expect(autoPaused).toBe(true);
+
+    // Fallback check: when ImageCapture is absent and hidden <video> freezes with identical timestamp + pixels, skip frozen frame
+    const frozenImgData = {
+      data: new Uint8ClampedArray(320 * 240 * 4).fill(42),
+    } as unknown as ImageData;
+    const fakeSurface = {
+      canvas: { width: 320, height: 240 } as HTMLCanvasElement,
+      ctx: {
+        drawImage: () => {},
+        getImageData: () => frozenImgData,
+      } as unknown as CanvasRenderingContext2D,
+    };
+    const fakeVideo = {
+      readyState: 4,
+      videoWidth: 320,
+      videoHeight: 240,
+      currentTime: 12.5,
+    };
+
+    const fb1 = await captureLivePresenceSample({
+      imageCapture: null,
+      videoEl: fakeVideo,
+      ensureSurface: () => fakeSurface,
+      detect: () => ({ landmarks: [seatedPose] }),
+      isDocumentHidden: true,
+      lastFallbackVideoTime: -1,
+      lastFallbackPixelSig: '',
+    });
+    expect(fb1.source).toBe('video-fallback');
+    expect(fb1.present).toBe(true);
+
+    const fb2 = await captureLivePresenceSample({
+      imageCapture: null,
+      videoEl: fakeVideo,
+      ensureSurface: () => fakeSurface,
+      detect: () => ({ landmarks: [seatedPose] }),
+      isDocumentHidden: true,
+      lastFallbackVideoTime: fb1.fallbackVideoTime,
+      lastFallbackPixelSig: fb1.fallbackPixelSig,
+    });
+    expect(fb2.source).toBe('skipped-frozen');
+    expect(fb2.present).toBeNull();
   });
 });

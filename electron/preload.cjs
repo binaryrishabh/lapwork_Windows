@@ -133,6 +133,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.invoke("app:open-main-from-presence-pause"),
 
   appGetIdleNudgeConfig: () => ipcRenderer.invoke("app:get-idle-nudge-config"),
+  appGetIdleNudgeStatus: () => ipcRenderer.invoke("app:get-idle-nudge-status"),
+  getMiniNudgeState: () => ipcRenderer.invoke("idle-nudge-get-mini-state"),
   appSetIdleNudgeConfig: (patch) =>
     ipcRenderer.invoke("app:set-idle-nudge-config", patch),
   snoozeIdleNudge: (minutes) =>
