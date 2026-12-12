@@ -1,6 +1,6 @@
 {
   "name": "lapwork",
-  "version": "3.3.1",
+  "version": "3.4.0",
   "description": "lapwork - personal productivity tracker",
   "main": "electron/main.js",
   "type": "commonjs",
@@ -59,12 +59,14 @@
       "dist/**/*",
       "electron/**/*",
       "package.json",
-      "build/icon.ico"
+      "build/icon.ico",
+      "build/icon.png",
+      "build/tray-icon.png"
     ],
     "win": {
       "target": "nsis",
       "forceCodeSigning": false,
-      "signAndEditExecutable": false,
+      "signAndEditExecutable": true,
       "icon": "build/icon.ico",
       "artifactName": "lapwork.Setup.${version}.exe"
     },
@@ -73,7 +75,8 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "installerIcon": "build/icon.ico",
-      "uninstallerIcon": "build/icon.ico"
+      "uninstallerIcon": "build/icon.ico",
+      "installerHeaderIcon": "build/icon.ico"
     },
     "publish": {
       "provider": "github",
@@ -81,6 +84,18 @@
       "repo": "lapwork_Windows"
     },
     "extraResources": [
+      {
+        "from": "build/icon.ico",
+        "to": "icon.ico"
+      },
+      {
+        "from": "build/icon.png",
+        "to": "icon.png"
+      },
+      {
+        "from": "build/tray-icon.png",
+        "to": "tray-icon.png"
+      },
       {
         "from": "node_modules/sql.js/dist/sql-wasm.wasm",
         "to": "sql-wasm.wasm"

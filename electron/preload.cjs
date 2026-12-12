@@ -140,7 +140,12 @@ contextBridge.exposeInMainWorld("electronAPI", {
   snoozeIdleNudge: (minutes) =>
     ipcRenderer.invoke("idle-nudge-snooze", minutes),
   clearIdleNudgeSnooze: () => ipcRenderer.invoke("idle-nudge-clear-snooze"),
-  dismissIdleNudge: () => ipcRenderer.invoke("idle-nudge-dismiss"),
+  dismissIdleNudge: (reason) =>
+    ipcRenderer.invoke("idle-nudge-dismiss", reason),
+  setIdleNudgeInteracting: (interacting) =>
+    ipcRenderer.invoke("idle-nudge-set-interacting", interacting),
+  resizeMiniForSnooze: (expanded) =>
+    ipcRenderer.invoke("mini-resize-for-snooze", expanded),
   testIdleNudgeNow: () => ipcRenderer.invoke("idle-nudge-test"),
   onMiniNudgeState: (callback) =>
     subscribeChannel("mini-nudge-state", callback),

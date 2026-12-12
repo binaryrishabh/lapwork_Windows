@@ -256,4 +256,91 @@ describe('Smart Idle Blink Nudge State Machine', () => {
     });
     expect(diagRunning.nextNudgeInSeconds).toBeNull();
   });
+
+  test('4. Ignored dismiss schedules faster 3m follow-up vs acknowledged full repeatMinutes, and enforces strict 120m (2h) snooze cap', () => {
+    const sm = new IdleNudgeStateMachine({
+      enabled: true,
+      firstMinutes: 5,
+      repeatMinutes: 10,
+    });
+
+    let now = 1_700_000_000_000;
+    // First 5m nudge fires
+    for (let i = 0; i < 30; i++) {
+      now += 10_000;
+      sm.tick({
+        nowMs: now,
+        deltaMs: 10_000,
+        timerStatus: 'idle',
+        systemIdleSeconds: 2,
+        isMainWindowFocused: false,
+      });
+    }
+
+    // Dismiss as 'ignored' (user kept typing/clicking elsewhere after 2.5s grace) -> schedules 3m follow-up
+    sm.onDismiss('ignored');
+    expect(
+      sm.getDiagnostics({
+        timerStatus: 'idle',
+        systemIdleSeconds: 2,
+        isMainWindowFocused: false,
+        nowMs: now,
+      }).nextNudgeInSeconds,
+    ).toBe(180);
+
+    for (let i = 0; i < 17; i++) {
+      now += 10_000;
+      expect(
+        sm.tick({
+          nowMs: now,
+          deltaMs: 10_000,
+          timerStatus: 'idle',
+          systemIdleSeconds: 2,
+          isMainWindowFocused: false,
+        }).shouldNudge,
+      ).toBe(false);
+    }
+    now += 10_000;
+    const quickFollowUp = sm.tick({
+      nowMs: now,
+      deltaMs: 10_000,
+      timerStatus: 'idle',
+      systemIdleSeconds: 2,
+      isMainWindowFocused: false,
+    });
+    expect(quickFollowUp.shouldNudge).toBe(true);
+
+    // Dismiss as 'acknowledged' (user tapped mini-window or X) -> schedules full repeatMinutes (10m)
+    sm.onDismiss('acknowledged');
+    expect(
+      sm.getDiagnostics({
+        timerStatus: 'idle',
+        systemIdleSeconds: 2,
+        isMainWindowFocused: false,
+        nowMs: now,
+      }).nextNudgeInSeconds,
+    ).toBe(600);
+
+    // Snooze strictly caps above 120m down to max 120m (2 hours)
+    const until = sm.snooze(300 * 60_000, now);
+    expect(until - now).toBe(120 * 60_000);
+    expect(
+      sm.tick({
+        nowMs: now + 119 * 60_000,
+        deltaMs: 10_000,
+        timerStatus: 'idle',
+        systemIdleSeconds: 2,
+        isMainWindowFocused: false,
+      }).snoozed,
+    ).toBe(true);
+    expect(
+      sm.tick({
+        nowMs: now + 120 * 60_000 + 10_000,
+        deltaMs: 10_000,
+        timerStatus: 'idle',
+        systemIdleSeconds: 2,
+        isMainWindowFocused: false,
+      }).snoozed,
+    ).toBe(false);
+  });
 });

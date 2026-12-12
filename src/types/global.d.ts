@@ -230,7 +230,11 @@ export interface ElectronAPI {
   ) => Promise<IdleNudgeStatusPayload>;
   snoozeIdleNudge: (minutes?: number) => Promise<{ snoozedUntilMs: number }>;
   clearIdleNudgeSnooze: () => Promise<{ snoozedUntilMs: number }>;
-  dismissIdleNudge: () => Promise<{ ok: boolean }>;
+  dismissIdleNudge: (
+    reason?: 'acknowledged' | 'ignored',
+  ) => Promise<{ ok: boolean }>;
+  setIdleNudgeInteracting: (interacting: boolean) => Promise<{ ok: boolean }>;
+  resizeMiniForSnooze: (expanded: boolean) => Promise<{ ok: boolean }>;
   testIdleNudgeNow: () => Promise<{ ok: boolean }>;
   onMiniNudgeState: (
     callback: (payload: MiniNudgeStatePayload) => void,

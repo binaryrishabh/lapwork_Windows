@@ -455,7 +455,7 @@ function Stopwatch() {
 
   const handleSyncPillClick = async () => {
     if (sheetsSyncStatus === 'unconfigured') {
-      navigate('/settings');
+      navigate('/settings?tab=sync');
       return;
     }
     if (sheetsSyncStatus === 'syncing') return;
@@ -472,32 +472,10 @@ function Stopwatch() {
     }
   };
 
-  const syncPillVariant =
-    sheetsSyncStatus === 'unconfigured'
-      ? 'unconfigured'
-      : sheetsSyncStatus === 'syncing'
-        ? 'syncing'
-        : sheetsSyncStatus === 'error' || pendingSheetDates.length > 0
-          ? 'pending'
-          : sheetsSyncStatus === 'synced'
-            ? 'synced'
-            : 'idle';
-
-  const syncPillLabel =
-    syncPillVariant === 'unconfigured'
-      ? 'Local Only'
-      : syncPillVariant === 'syncing'
-        ? 'Syncing Sheets…'
-        : syncPillVariant === 'pending'
-          ? `Sync Pending (${Math.max(1, pendingSheetDates.length)})`
-          : syncPillVariant === 'synced'
-            ? 'Sheets Synced'
-            : 'Sheets Ready';
-
   const syncPillTitle =
-    syncPillVariant === 'unconfigured'
+    sheetsSyncStatus === 'unconfigured'
       ? 'Click to configure Google Sheets sync in Settings'
-      : syncPillVariant === 'pending'
+      : sheetsSyncStatus === 'error' || pendingSheetDates.length > 0
         ? `${lastSheetsSyncError ? lastSheetsSyncError + ' · ' : ''}Click to retry now`
         : lastSheetsSyncAt
           ? `Last synced: ${new Date(lastSheetsSyncAt).toLocaleString('en-IN')} · Click to sync today`
@@ -505,7 +483,7 @@ function Stopwatch() {
 
   const handleCloudPillClick = async () => {
     if (cloudSyncStatus === 'error' || cloudSyncStatus === 'unconfigured') {
-      navigate('/settings');
+      navigate('/settings?tab=sync');
       return;
     }
     if (cloudSyncStatus === 'connecting') return;
@@ -516,22 +494,6 @@ function Stopwatch() {
       showToast(res.error || 'Cloud sync failed', 'error');
     }
   };
-
-  const cloudPillLabel =
-    cloudSyncStatus === 'connected'
-      ? 'Live Sync'
-      : cloudSyncStatus === 'connecting'
-        ? 'Connecting…'
-        : cloudSyncStatus === 'offline'
-          ? 'Sync Offline'
-          : 'Sync Error';
-
-  const cloudPillVariant =
-    cloudSyncStatus === 'connected'
-      ? 'synced'
-      : cloudSyncStatus === 'connecting'
-        ? 'syncing'
-        : 'pending';
 
   const cloudPillTitle =
     cloudSyncStatus === 'error'
@@ -570,6 +532,70 @@ function Stopwatch() {
           : `Standby offline listening · Say "${wakeLabel}" to chime & wake · Click or Ctrl+Shift+V to pause mic`
         : 'Start offline hands-free voice control (Ctrl+Shift+V)';
 
+  const syncStatusChip = (() => {
+    if (cloudSyncStatus === 'error') {
+      return {
+        variant: 'pending' as const,
+        label: 'Sync Error',
+        title: `${cloudSyncError || 'Cloud sync error'} · Click to inspect Settings`,
+        onClick: () => navigate('/settings?tab=sync'),
+      };
+    }
+    if (cloudSyncStatus === 'connecting' || sheetsSyncStatus === 'syncing') {
+      return {
+        variant: 'syncing' as const,
+        label: 'Syncing…',
+        title: 'Synchronizing study logs',
+        onClick: () => {},
+      };
+    }
+    if (sheetsSyncStatus === 'error' || pendingSheetDates.length > 0) {
+      return {
+        variant: 'pending' as const,
+        label: `Pending (${Math.max(1, pendingSheetDates.length)})`,
+        title: syncPillTitle,
+        onClick: () => void handleSyncPillClick(),
+      };
+    }
+    if (cloudSyncStatus === 'connected') {
+      return {
+        variant: 'synced' as const,
+        label: 'Synced',
+        title: cloudPillTitle,
+        onClick: () => void handleCloudPillClick(),
+      };
+    }
+    if (sheetsSyncStatus === 'synced') {
+      return {
+        variant: 'synced' as const,
+        label: 'Synced',
+        title: syncPillTitle,
+        onClick: () => void handleSyncPillClick(),
+      };
+    }
+    if (sheetsSyncStatus !== 'unconfigured') {
+      return {
+        variant: 'idle' as const,
+        label: 'Sync',
+        title: syncPillTitle,
+        onClick: () => void handleSyncPillClick(),
+      };
+    }
+    return {
+      variant: 'unconfigured' as const,
+      label: 'Local',
+      title: 'Local SQLite mode · Click to configure Sync & Data in Settings',
+      onClick: () => navigate('/settings?tab=sync'),
+    };
+  })();
+
+  const showCamGuardPill =
+    settings.presence_auto_pause_enabled === 'true' &&
+    activeTimer.status === 'running' &&
+    (presenceStatus === 'watching' ||
+      presenceStatus === 'camera_busy' ||
+      presenceStatus === 'error');
+
   return (
     <div
       className={`focus-layout ${
@@ -597,7 +623,7 @@ function Stopwatch() {
           <span className="aurora-orb secondary" />
         </div>
 
-        {/* Top Status Strip */}
+        {/* Quiet Top Status Strip */}
         <header className="focus-topbar">
           <div className="focus-topbar-left">
             <span className={`state-pill state-${activeTimer.status}`}>
@@ -605,26 +631,14 @@ function Stopwatch() {
               {stateLabel}
             </span>
 
-            {cloudSyncStatus !== 'unconfigured' && (
-              <button
-                type="button"
-                className={`meta-pill meta-pill-btn sync-pill variant-${cloudPillVariant}`}
-                onClick={() => void handleCloudPillClick()}
-                title={cloudPillTitle}
-              >
-                <span className={`sync-dot ${cloudPillVariant}`} />
-                {cloudPillLabel}
-              </button>
-            )}
-
             <button
               type="button"
-              className={`meta-pill meta-pill-btn sync-pill variant-${syncPillVariant}`}
-              onClick={() => void handleSyncPillClick()}
-              title={syncPillTitle}
+              className={`meta-pill meta-pill-btn sync-pill variant-${syncStatusChip.variant}`}
+              onClick={syncStatusChip.onClick}
+              title={syncStatusChip.title}
             >
-              <span className={`sync-dot ${syncPillVariant}`} />
-              {syncPillLabel}
+              <span className={`sync-dot ${syncStatusChip.variant}`} />
+              {syncStatusChip.label}
             </button>
 
             <button
@@ -648,27 +662,26 @@ function Stopwatch() {
               {voicePillLabel}
             </button>
 
-            {settings.presence_auto_pause_enabled === 'true' &&
-              activeTimer.status === 'running' && (
-                <span
-                  className={`meta-pill cam-guard-pill ${
-                    presenceStatus === 'camera_busy' ||
-                    presenceStatus === 'error'
-                      ? 'busy'
-                      : 'watching'
-                  }`}
-                  title={
-                    presenceError ||
-                    'Offline camera presence guard active while running'
-                  }
-                >
-                  <span className="cam-guard-dot" />
-                  {presenceStatus === 'camera_busy' ||
+            {showCamGuardPill && (
+              <span
+                className={`meta-pill cam-guard-pill ${
+                  presenceStatus === 'camera_busy' ||
                   presenceStatus === 'error'
-                    ? 'Cam Busy'
-                    : 'Cam Guard'}
-                </span>
-              )}
+                    ? 'busy'
+                    : 'watching'
+                }`}
+                title={
+                  presenceError ||
+                  'Offline camera presence guard active while running'
+                }
+              >
+                <span className="cam-guard-dot" />
+                {presenceStatus === 'camera_busy' ||
+                presenceStatus === 'error'
+                  ? 'Cam Busy'
+                  : 'Cam Guard'}
+              </span>
+            )}
           </div>
 
           <div className="focus-topbar-right">
@@ -796,7 +809,7 @@ function Stopwatch() {
             <input
               type="text"
               className="lecture-title-input"
-              placeholder="What are you focusing on? (e.g. Deep Work, Lec 7B, System Design)"
+              placeholder="What are you focusing on?"
               value={lectureInput}
               onChange={(e) => {
                 const v = e.target.value;

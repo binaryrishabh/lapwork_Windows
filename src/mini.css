@@ -323,6 +323,55 @@ html, body, #mini-root {
   color: #34D399;
 }
 
+.mini-pill.nudge-active.snooze-open {
+  animation: none;
+  cursor: default;
+  border-color: rgba(245, 158, 11, 0.56);
+  gap: 8px;
+}
+
+.mini-snooze-presets {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.mini-snooze-custom-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mini-snooze-input {
+  width: 54px;
+  height: 28px;
+  padding: 0 7px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.06);
+  color: #F8FAFC;
+  font-size: 11.5px;
+  outline: none;
+}
+
+.mini-snooze-input:focus {
+  border-color: rgba(245, 158, 11, 0.7);
+}
+
+.mini-snooze-hint {
+  flex: 1;
+  font-size: 10.5px;
+  color: #94A3B8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mini-snooze-hint.warn {
+  color: #FB7185;
+  font-weight: 600;
+}
+
 .mini-action-btn.nudge-start:hover {
   background: rgba(16, 185, 129, 0.3);
   border-color: rgba(16, 185, 129, 0.72);

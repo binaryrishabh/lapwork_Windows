@@ -36,6 +36,10 @@ export const DEFAULT_IDLE_NUDGE_CONFIG: IdleNudgeConfig = {
   repeatMinutes: 10,
 };
 
+export const IGNORED_REPEAT_MINUTES = 3;
+export const MAX_SNOOZE_MINUTES = 120;
+export type IdleNudgeDismissReason = "acknowledged" | "ignored";
+
 export function sanitizeIdleNudgeConfig(
   partial: Partial<IdleNudgeConfig>,
   current: IdleNudgeConfig = DEFAULT_IDLE_NUDGE_CONFIG,
@@ -60,6 +64,7 @@ export class IdleNudgeStateMachine {
   private config: IdleNudgeConfig;
   private accumulatedActiveIdleMs = 0;
   private hasNudgedSinceLastStop = false;
+  private useIgnoredFollowUp = false;
   private snoozedUntilMs = 0;
 
   constructor(initialConfig?: Partial<IdleNudgeConfig>) {
@@ -67,6 +72,15 @@ export class IdleNudgeStateMachine {
       initialConfig ?? {},
       DEFAULT_IDLE_NUDGE_CONFIG,
     );
+  }
+
+  private getCurrentThresholdMinutes(): number {
+    if (!this.hasNudgedSinceLastStop) {
+      return this.config.firstMinutes;
+    }
+    return this.useIgnoredFollowUp
+      ? IGNORED_REPEAT_MINUTES
+      : this.config.repeatMinutes;
   }
 
   getConfig(): IdleNudgeConfig {
@@ -96,9 +110,7 @@ export class IdleNudgeStateMachine {
     const snoozed = nowMs < this.snoozedUntilMs;
     const isSuppressedByFocus = Boolean(input.isMainWindowFocused);
     const isSuppressedByAway = input.systemIdleSeconds >= 60;
-    const thresholdMinutes = this.hasNudgedSinceLastStop
-      ? this.config.repeatMinutes
-      : this.config.firstMinutes;
+    const thresholdMinutes = this.getCurrentThresholdMinutes();
     const thresholdMs = thresholdMinutes * 60_000;
     const nextNudgeInSeconds =
       !this.config.enabled || input.timerStatus === "running" || snoozed
@@ -122,24 +134,36 @@ export class IdleNudgeStateMachine {
   }
 
   snooze(durationMs: number = 60 * 60_000, nowMs: number = Date.now()): number {
-    this.snoozedUntilMs = nowMs + Math.max(60_000, Math.round(durationMs));
+    const maxSnoozeMs = MAX_SNOOZE_MINUTES * 60_000;
+    const clampedMs = Math.min(
+      maxSnoozeMs,
+      Math.max(
+        60_000,
+        Math.round(Number.isFinite(durationMs) ? durationMs : 60 * 60_000),
+      ),
+    );
+    this.snoozedUntilMs = nowMs + clampedMs;
     this.accumulatedActiveIdleMs = 0;
+    this.useIgnoredFollowUp = false;
     return this.snoozedUntilMs;
   }
 
   clearSnooze(): void {
     this.snoozedUntilMs = 0;
     this.accumulatedActiveIdleMs = 0;
+    this.useIgnoredFollowUp = false;
   }
 
   onTimerStarted(): void {
     this.accumulatedActiveIdleMs = 0;
     this.hasNudgedSinceLastStop = false;
+    this.useIgnoredFollowUp = false;
   }
 
-  onDismiss(): void {
+  onDismiss(reason: IdleNudgeDismissReason = "acknowledged"): void {
     this.accumulatedActiveIdleMs = 0;
     this.hasNudgedSinceLastStop = true;
+    this.useIgnoredFollowUp = reason === "ignored";
   }
 
   tick(input: IdleNudgeTickInput): IdleNudgeTickResult {
@@ -179,9 +203,7 @@ export class IdleNudgeStateMachine {
     const safeDelta = Math.max(0, Math.min(input.deltaMs, 60_000));
     this.accumulatedActiveIdleMs += safeDelta;
 
-    const thresholdMinutes = this.hasNudgedSinceLastStop
-      ? this.config.repeatMinutes
-      : this.config.firstMinutes;
+    const thresholdMinutes = this.getCurrentThresholdMinutes();
     const thresholdMs = thresholdMinutes * 60_000;
 
     if (this.accumulatedActiveIdleMs >= thresholdMs) {
@@ -191,6 +213,7 @@ export class IdleNudgeStateMachine {
       );
       this.accumulatedActiveIdleMs = 0;
       this.hasNudgedSinceLastStop = true;
+      this.useIgnoredFollowUp = false;
       return {
         shouldNudge: true,
         idleMinutes,

@@ -68,6 +68,10 @@ process.on("unhandledRejection", (reason) => {
 
 app.disableHardwareAcceleration();
 
+if (process.platform === "win32") {
+  app.setAppUserModelId("com.lapwork.app");
+}
+
 const gotTheLock = app.requestSingleInstanceLock();
 
 if (!gotTheLock) {
@@ -205,6 +209,23 @@ const idleNudgeManager = new IdleNudgeManager({
         !mainWindow.isMinimized() &&
         mainWindow.isFocused(),
     ),
+  isCursorOverMiniWindow: () => {
+    if (!miniWindow || miniWindow.isDestroyed() || !miniWindow.isVisible()) {
+      return false;
+    }
+    try {
+      const b = miniWindow.getBounds();
+      const pt = screen.getCursorScreenPoint();
+      return (
+        pt.x >= b.x &&
+        pt.x <= b.x + b.width &&
+        pt.y >= b.y &&
+        pt.y <= b.y + b.height
+      );
+    } catch {
+      return false;
+    }
+  },
   showNudgeMiniWindow: async (payload) => {
     latestNudgePayload = payload;
     const alreadyOpen = Boolean(
@@ -232,30 +253,63 @@ const idleNudgeManager = new IdleNudgeManager({
   },
   sendNudgePayload: (payload) => {
     latestNudgePayload = payload;
+    if (!payload.active && miniWindow && !miniWindow.isDestroyed()) {
+      try {
+        const b = miniWindow.getBounds();
+        if (b.height > 120) {
+          const delta = b.height - 112;
+          miniWindow.setBounds({
+            x: b.x,
+            y: b.y + delta,
+            width: b.width,
+            height: 112,
+          });
+        }
+      } catch {}
+    }
     safeSend(miniWindow, "mini-nudge-state", payload);
   },
 });
 
-function getIconPath(): string {
-  const ext = process.platform === "win32" ? "ico" : "png";
-  const iconName = `icon.${ext}`;
+function resolveAppIconPath(kind: "window" | "tray" = "window"): string {
+  const names =
+    process.platform === "win32"
+      ? kind === "tray"
+        ? ["tray-icon.png", "icon.ico", "icon.png"]
+        : ["icon.ico", "icon.png"]
+      : ["icon.png"];
 
-  if (app.isPackaged) {
-    // Check multiple locations
-    const locations = [
-      path.join(process.resourcesPath, iconName),
-      path.join(process.resourcesPath, "app.asar.unpacked", "build", iconName),
-      path.join(path.dirname(app.getPath("exe")), "resources", iconName),
-    ];
-    for (const loc of locations) {
-      if (fs.existsSync(loc)) return loc;
+  const dirs = app.isPackaged
+    ? [
+        process.resourcesPath,
+        path.join(process.resourcesPath, "app.asar.unpacked", "build"),
+        path.join(app.getAppPath(), "build"),
+        path.join(path.dirname(app.getPath("exe")), "resources"),
+      ]
+    : [path.join(app.getAppPath(), "build")];
+
+  for (const dir of dirs) {
+    for (const fileName of names) {
+      const candidate = path.join(dir, fileName);
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
     }
-    // Fallback to resources root
-    return path.join(process.resourcesPath, iconName);
   }
 
-  // Use app.getAppPath() instead of __dirname to prevent Bun bundler hardcoding bugs
-  return path.join(app.getAppPath(), "build", iconName);
+  return path.join(dirs[0], names[0]);
+}
+
+function loadAppIcon(kind: "window" | "tray" = "window") {
+  try {
+    const iconPath = resolveAppIconPath(kind);
+    if (!fs.existsSync(iconPath)) return undefined;
+    const img = nativeImage.createFromPath(iconPath);
+    if (!img.isEmpty()) return img;
+  } catch {
+    // ignore invalid icon path
+  }
+  return undefined;
 }
 
 // ===== DATABASE FUNCTIONS =====
@@ -488,12 +542,13 @@ function restoreMainWindowState() {
 // ===== TRAY =====
 function createTray() {
   try {
-    const iconPath = getIconPath();
-    if (!fs.existsSync(iconPath)) return;
+    const rawIcon = loadAppIcon("tray") || loadAppIcon("window");
+    if (!rawIcon || rawIcon.isEmpty()) return;
 
-    const icon = nativeImage
-      .createFromPath(iconPath)
-      .resize({ width: 16, height: 16 });
+    const icon =
+      process.platform === "win32"
+        ? rawIcon
+        : rawIcon.resize({ width: 16, height: 16 });
     if (icon.isEmpty()) return;
 
     tray = new Tray(icon);
@@ -1229,9 +1284,39 @@ function setupIpcHandlers() {
     return idleNudgeManager.clearSnooze();
   });
 
-  ipcMain.handle("idle-nudge-dismiss", () => {
-    idleNudgeManager.dismiss();
-    return { ok: true };
+  ipcMain.handle(
+    "idle-nudge-dismiss",
+    (_event, reason?: "acknowledged" | "ignored") => {
+      idleNudgeManager.dismiss(reason === "ignored" ? "ignored" : "acknowledged");
+      return { ok: true };
+    },
+  );
+
+  ipcMain.handle(
+    "idle-nudge-set-interacting",
+    (_event, interacting: boolean) => {
+      idleNudgeManager.setInteracting(Boolean(interacting));
+      return { ok: true };
+    },
+  );
+
+  ipcMain.handle("mini-resize-for-snooze", (_event, expanded: boolean) => {
+    try {
+      if (!miniWindow || miniWindow.isDestroyed()) return { ok: false };
+      const targetHeight = expanded ? 182 : 112;
+      const b = miniWindow.getBounds();
+      if (b.height === targetHeight) return { ok: true };
+      const delta = targetHeight - b.height;
+      miniWindow.setBounds({
+        x: b.x,
+        y: Math.max(0, b.y - delta),
+        width: b.width,
+        height: targetHeight,
+      });
+      return { ok: true };
+    } catch {
+      return { ok: false };
+    }
   });
 
   ipcMain.handle("idle-nudge-test", async () => {
@@ -1526,13 +1611,14 @@ async function createMiniWindow(options?: { focus?: boolean }) {
     return;
   }
 
+  const miniIcon = loadAppIcon("window");
   const win = new BrowserWindow({
     width: 320,
     height: 112,
     minWidth: 270,
     minHeight: 96,
     maxWidth: 420,
-    maxHeight: 160,
+    maxHeight: 210,
     frame: false,
     alwaysOnTop: true,
     skipTaskbar: true,
@@ -1541,7 +1627,7 @@ async function createMiniWindow(options?: { focus?: boolean }) {
     backgroundColor: "#00000000",
     show: false,
     roundedCorners: true,
-    icon: getIconPath(),
+    ...(miniIcon ? { icon: miniIcon } : {}),
     webPreferences: {
       preload: path.join(app.getAppPath(), "electron", "preload.cjs"),
       contextIsolation: true,
@@ -1600,6 +1686,7 @@ async function createMiniWindow(options?: { focus?: boolean }) {
 
 // ===== MAIN WINDOW =====
 function createWindow() {
+  const winIcon = loadAppIcon("window");
   mainWindow = new BrowserWindow({
     width: 1200,
     height: 800,
@@ -1607,8 +1694,9 @@ function createWindow() {
     minHeight: 600,
     title: "lapwork",
     show: false,
-    backgroundColor: "#0f0f0f",
-    icon: getIconPath(),
+    autoHideMenuBar: true,
+    backgroundColor: "#0B0E14",
+    ...(winIcon ? { icon: winIcon } : {}),
     webPreferences: {
       preload: path.join(app.getAppPath(), "electron", "preload.cjs"),
       contextIsolation: true,
@@ -1619,6 +1707,10 @@ function createWindow() {
       allowRunningInsecureContent: false,
     },
   });
+  mainWindow.setMenuBarVisibility(false);
+  if (winIcon && process.platform === "win32") {
+    mainWindow.setIcon(winIcon);
+  }
 
   attachRenderGuards(mainWindow);
 
@@ -1716,8 +1808,8 @@ app.whenReady().then(async () => {
     if (process.platform === "win32") {
       app.setAppUserModelId("com.lapwork.app");
     } else if (process.platform === "darwin") {
-      const icon = nativeImage.createFromPath(getIconPath());
-      if (!icon.isEmpty() && app.dock) app.dock.setIcon(icon);
+      const icon = loadAppIcon("window");
+      if (icon && !icon.isEmpty() && app.dock) app.dock.setIcon(icon);
     }
 
     try {

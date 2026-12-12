@@ -4,44 +4,45 @@
    ========================================================================== */
 
 :root {
-  /* Surfaces — Obsidian Focus (Default Dark) */
-  --bg-canvas: #0B0D10;
-  --bg-card: #12151B;
-  --bg-surface: #181C24;
-  --bg-elevated: #1D222C;
-  --bg-hover: rgba(255, 255, 255, 0.055);
-  --bg-active: rgba(255, 255, 255, 0.085);
-  --bg-overlay: rgba(5, 7, 10, 0.72);
+  /* Surfaces — Quiet Precision Studio (Obsidian-Slate Dark) */
+  --bg-canvas: #0B0E14;
+  --bg-rail: #090C11;
+  --bg-card: #121722;
+  --bg-surface: #171D2B;
+  --bg-elevated: #1C2333;
+  --bg-hover: rgba(255, 255, 255, 0.05);
+  --bg-active: rgba(255, 255, 255, 0.08);
+  --bg-overlay: rgba(5, 8, 13, 0.74);
 
-  /* Hairlines & Glass Surfaces */
-  --border-hairline: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.16);
-  --border-specular: rgba(255, 255, 255, 0.085);
-  --glass-bg: rgba(18, 21, 27, 0.94);
-  --glass-bg-elevated: rgba(24, 28, 36, 0.97);
+  /* Hairlines & Surfaces */
+  --border-hairline: rgba(255, 255, 255, 0.07);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --border-specular: rgba(255, 255, 255, 0.065);
+  --glass-bg: rgba(18, 23, 34, 0.96);
+  --glass-bg-elevated: rgba(23, 29, 43, 0.98);
 
   /* Chronograph Dial */
-  --dial-face-top: rgba(255, 255, 255, 0.025);
-  --dial-face-edge: rgba(0, 0, 0, 0.22);
+  --dial-face-top: rgba(255, 255, 255, 0.022);
+  --dial-face-edge: rgba(0, 0, 0, 0.26);
   --dial-track: rgba(255, 255, 255, 0.065);
   --dial-tick: rgba(255, 255, 255, 0.14);
   --dial-tick-major: rgba(255, 255, 255, 0.34);
 
   /* Text */
-  --text-primary: #F3F5F8;
-  --text-secondary: #B4BDC9;
-  --text-muted: #8B95A5;
+  --text-primary: #F3F6FA;
+  --text-secondary: #B4BED0;
+  --text-muted: #7E8A9E;
 
   /* State Accents */
   --accent-idle: #94A3B8;
-  --accent-idle-soft: rgba(148, 163, 184, 0.14);
+  --accent-idle-soft: rgba(148, 163, 184, 0.12);
   --accent-running: #10B981;
   --accent-running-hover: #059669;
-  --accent-running-soft: rgba(16, 185, 129, 0.14);
+  --accent-running-soft: rgba(16, 185, 129, 0.13);
   --accent-paused: #F59E0B;
-  --accent-paused-soft: rgba(245, 158, 11, 0.14);
+  --accent-paused-soft: rgba(245, 158, 11, 0.13);
   --accent-danger: #F43F5E;
-  --accent-danger-soft: rgba(244, 63, 94, 0.14);
+  --accent-danger-soft: rgba(244, 63, 94, 0.13);
   --accent-primary: #6366F1;
   --accent-primary-hover: #4F46E5;
   --accent-primary-soft: rgba(99, 102, 241, 0.14);
@@ -65,8 +66,8 @@
   --radius-pill: 999px;
 
   /* Shadows */
-  --shadow-card: 0 1px 0 var(--border-specular) inset, 0 12px 32px rgba(0, 0, 0, 0.34);
-  --shadow-popover: 0 1px 0 var(--border-specular) inset, 0 22px 48px rgba(0, 0, 0, 0.58), 0 0 0 1px var(--border-strong);
+  --shadow-card: 0 1px 0 var(--border-specular) inset, 0 8px 24px rgba(0, 0, 0, 0.26);
+  --shadow-popover: 0 1px 0 var(--border-specular) inset, 0 18px 40px rgba(0, 0, 0, 0.48), 0 0 0 1px var(--border-strong);
 
   /* Motion */
   --ease-ui: cubic-bezier(0.2, 0.8, 0.2, 1);
@@ -91,31 +92,32 @@
   --subj-general-fg: #CBD5E1; --subj-general-bg: rgba(148, 163, 184, 0.14);
 }
 
-/* ── Warm Paper (Light Mode) ─────────────────────────────────────────────── */
+/* ── Crisp Daylight (Light Mode) ─────────────────────────────────────────── */
 :root[data-theme="light"] {
-  --bg-canvas: #F7F8FA;
+  --bg-canvas: #F7F8FB;
+  --bg-rail: #F1F3F8;
   --bg-card: #FFFFFF;
-  --bg-surface: #F1F3F6;
+  --bg-surface: #EFF2F7;
   --bg-elevated: #FFFFFF;
-  --bg-hover: rgba(17, 24, 39, 0.04);
-  --bg-active: rgba(17, 24, 39, 0.075);
-  --bg-overlay: rgba(17, 24, 39, 0.38);
+  --bg-hover: rgba(15, 23, 42, 0.045);
+  --bg-active: rgba(15, 23, 42, 0.075);
+  --bg-overlay: rgba(15, 23, 42, 0.36);
 
-  --border-hairline: #E5E7EB;
-  --border-strong: #D1D5DB;
-  --border-specular: rgba(255, 255, 255, 0.92);
-  --glass-bg: rgba(255, 255, 255, 0.95);
-  --glass-bg-elevated: rgba(255, 255, 255, 0.98);
+  --border-hairline: rgba(15, 23, 42, 0.085);
+  --border-strong: rgba(15, 23, 42, 0.16);
+  --border-specular: rgba(255, 255, 255, 0.94);
+  --glass-bg: rgba(255, 255, 255, 0.97);
+  --glass-bg-elevated: rgba(255, 255, 255, 0.99);
 
-  --dial-face-top: rgba(255, 255, 255, 0.9);
-  --dial-face-edge: rgba(241, 243, 246, 0.72);
-  --dial-track: rgba(17, 24, 39, 0.07);
-  --dial-tick: rgba(17, 24, 39, 0.13);
-  --dial-tick-major: rgba(17, 24, 39, 0.32);
+  --dial-face-top: rgba(255, 255, 255, 0.94);
+  --dial-face-edge: rgba(239, 242, 247, 0.8);
+  --dial-track: rgba(15, 23, 42, 0.07);
+  --dial-tick: rgba(15, 23, 42, 0.13);
+  --dial-tick-major: rgba(15, 23, 42, 0.32);
 
-  --text-primary: #111827;
-  --text-secondary: #4B5563;
-  --text-muted: #6B7280;
+  --text-primary: #0F172A;
+  --text-secondary: #475569;
+  --text-muted: #64748B;
 
   --accent-idle: #64748B;
   --accent-idle-soft: rgba(100, 116, 139, 0.10);

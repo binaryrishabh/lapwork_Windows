@@ -48,7 +48,7 @@ export function computeAdaptiveSpeechThreshold(noiseFloor: number): number {
     NOISE_FLOOR_MAX,
     Math.max(NOISE_FLOOR_MIN, Number.isFinite(noiseFloor) ? noiseFloor : NOISE_FLOOR_INIT),
   );
-  return Math.max(0.0032, clamped * 2.1);
+  return Math.max(0.0026, clamped * 1.85);
 }
 
 export function stripVoskUnknownTokens(text: string): string {
@@ -471,6 +471,8 @@ class VoskVoiceEngine {
   private speechStartedAtMs = 0;
   private utterancePeakRms = 0;
   private noiseFloor = NOISE_FLOOR_INIT;
+  private preRollChunks: Float32Array[] = [];
+  private preRollTotalSamples = 0;
 
   isListening(): boolean {
     return this.active;
@@ -498,6 +500,8 @@ class VoskVoiceEngine {
     this.speechStartedAtMs = 0;
     this.utterancePeakRms = 0;
     this.noiseFloor = NOISE_FLOOR_INIT;
+    this.preRollChunks = [];
+    this.preRollTotalSamples = 0;
     this.lastEmittedLevel = -1;
     this.lastPartialText = '';
     callbacks.onStatus?.('starting', 'en-IN');
@@ -693,6 +697,17 @@ class VoskVoiceEngine {
           if (!this.speechActive) {
             this.speechStartedAtMs = now;
             this.utterancePeakRms = rms;
+            if (this.preRollChunks.length > 0) {
+              for (const preChunk of this.preRollChunks) {
+                try {
+                  this.recognizer.acceptWaveformFloat(preChunk, sampleRate);
+                } catch {
+                  // Ignore pre-roll failure during teardown races
+                }
+              }
+              this.preRollChunks = [];
+              this.preRollTotalSamples = 0;
+            }
           } else if (rms > this.utterancePeakRms) {
             this.utterancePeakRms = rms;
           }
@@ -716,10 +731,27 @@ class VoskVoiceEngine {
           } else {
             this.speechActive = false;
             this.utterancePeakRms = 0;
+            this.preRollChunks = [];
+            this.preRollTotalSamples = 0;
             try {
               this.recognizer.retrieveFinalResult();
             } catch {
               // Ignore retrieveFinalResult failure during teardown races
+            }
+          }
+        } else {
+          // Maintain ~250ms pre-roll ring buffer while gate is closed so leading consonants are never clipped
+          this.preRollChunks.push(samples);
+          this.preRollTotalSamples += samples.length;
+          const minPreRollSamples = Math.round(sampleRate * 0.25);
+          while (
+            this.preRollChunks.length > 1 &&
+            this.preRollTotalSamples - this.preRollChunks[0].length >=
+              minPreRollSamples
+          ) {
+            const dropped = this.preRollChunks.shift();
+            if (dropped) {
+              this.preRollTotalSamples -= dropped.length;
             }
           }
         }
@@ -786,6 +818,8 @@ class VoskVoiceEngine {
     this.speechStartedAtMs = 0;
     this.utterancePeakRms = 0;
     this.noiseFloor = NOISE_FLOOR_INIT;
+    this.preRollChunks = [];
+    this.preRollTotalSamples = 0;
     this.lastEmittedLevel = -1;
     this.lastPartialText = '';
     const cb = this.callbacks;

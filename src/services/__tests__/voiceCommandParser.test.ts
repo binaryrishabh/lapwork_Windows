@@ -669,9 +669,9 @@ describe('Voice Command Parser & Executor', () => {
     expect(getSensitivityGain('normal')).toBe(1.4);
     expect(getSensitivityGain('high')).toBe(2.0);
     expect(getSensitivityGain('max')).toBe(2.8);
-    expect(computeAdaptiveSpeechThreshold(0.001)).toBe(0.0032);
+    expect(computeAdaptiveSpeechThreshold(0.001)).toBe(0.0026);
     expect(
-      Math.abs(computeAdaptiveSpeechThreshold(0.004) - 0.0084),
+      Math.abs(computeAdaptiveSpeechThreshold(0.004) - 0.0074),
     ).toBeLessThan(1e-6);
 
     expect(isCleanPartialWake('timer')).toBe(true);

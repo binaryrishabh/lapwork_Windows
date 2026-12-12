@@ -30,11 +30,15 @@ function MiniStopwatch() {
   const [nudgeState, setNudgeState] = useState<MiniNudgeStatePayload | null>(
     null,
   );
+  const [snoozePickerOpen, setSnoozePickerOpen] = useState(false);
+  const [customSnoozeMins, setCustomSnoozeMins] = useState('45');
 
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
   const nudgeActiveRef = useRef(false);
   nudgeActiveRef.current = Boolean(nudgeState?.active);
+  const snoozeOpenRef = useRef(false);
+  snoozeOpenRef.current = snoozePickerOpen;
 
   useEffect(() => {
     const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
@@ -79,7 +83,12 @@ function MiniStopwatch() {
     let unsubNudge: (() => void) | undefined;
     if (api.onMiniNudgeState) {
       unsubNudge = api.onMiniNudgeState((payload) => {
-        setNudgeState(payload?.active ? payload : null);
+        const active = Boolean(payload?.active);
+        setNudgeState(active ? payload : null);
+        if (!active) {
+          setSnoozePickerOpen(false);
+          void api.resizeMiniForSnooze?.(false);
+        }
       });
     }
     if (api.getMiniNudgeState) {
@@ -121,7 +130,13 @@ function MiniStopwatch() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.code === 'Escape' && nudgeActiveRef.current) {
         e.preventDefault();
-        void window.electronAPI?.dismissIdleNudge?.();
+        if (snoozeOpenRef.current) {
+          setSnoozePickerOpen(false);
+          void window.electronAPI?.resizeMiniForSnooze?.(false);
+          void window.electronAPI?.setIdleNudgeInteracting?.(false);
+        } else {
+          void window.electronAPI?.dismissIdleNudge?.('acknowledged');
+        }
         return;
       }
       if (e.code === 'Space') {
@@ -148,7 +163,118 @@ function MiniStopwatch() {
     (voiceListening || snapshot.voiceWakeStage === 'standby');
   const isNudgeActive = Boolean(nudgeState?.active);
 
+  const parsedCustomSnooze = Number(customSnoozeMins);
+  const isCustomSnoozeValid =
+    Number.isFinite(parsedCustomSnooze) &&
+    parsedCustomSnooze >= 1 &&
+    parsedCustomSnooze <= 120;
+  const isOverMaxSnooze =
+    Number.isFinite(parsedCustomSnooze) && parsedCustomSnooze > 120;
+
+  const openSnoozePicker = () => {
+    setSnoozePickerOpen(true);
+    void window.electronAPI?.setIdleNudgeInteracting?.(true);
+    void window.electronAPI?.resizeMiniForSnooze?.(true);
+  };
+
+  const cancelSnoozePicker = () => {
+    setSnoozePickerOpen(false);
+    void window.electronAPI?.resizeMiniForSnooze?.(false);
+    void window.electronAPI?.setIdleNudgeInteracting?.(false);
+  };
+
+  const applySnoozeMinutes = (mins: number) => {
+    const safeMins = Math.min(120, Math.max(1, Math.round(mins)));
+    setSnoozePickerOpen(false);
+    void window.electronAPI?.resizeMiniForSnooze?.(false);
+    void window.electronAPI?.snoozeIdleNudge?.(safeMins);
+  };
+
   if (isNudgeActive && nudgeState) {
+    if (snoozePickerOpen) {
+      return (
+        <div
+          className="mini-pill nudge-active snooze-open"
+          role="dialog"
+          aria-label="Snooze idle nudge"
+        >
+          <div className="mini-nudge-top">
+            <div className="mini-nudge-title-group">
+              <span className="mini-nudge-dot" />
+              <span className="mini-nudge-title">Snooze idle reminder</span>
+            </div>
+            <button
+              type="button"
+              className="mini-win-btn"
+              title="Cancel snooze"
+              aria-label="Cancel snooze"
+              onClick={cancelSnoozePicker}
+            >
+              <IconX size={12} />
+            </button>
+          </div>
+
+          <div className="mini-snooze-presets">
+            {[
+              [15, '15m'],
+              [30, '30m'],
+              [60, '1h'],
+              [120, '2h'],
+            ].map(([mins, label]) => (
+              <button
+                key={mins}
+                type="button"
+                className="mini-action-btn nudge-snooze"
+                onClick={() => applySnoozeMinutes(Number(mins))}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <form
+            className="mini-snooze-custom-row"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!isCustomSnoozeValid) return;
+              applySnoozeMinutes(parsedCustomSnooze);
+            }}
+          >
+            <input
+              type="number"
+              min={1}
+              max={120}
+              step={1}
+              className="mini-snooze-input mono"
+              value={customSnoozeMins}
+              onChange={(e) => setCustomSnoozeMins(e.target.value)}
+              placeholder="min"
+              aria-label="Custom snooze minutes (1 to 120)"
+            />
+            <span className={`mini-snooze-hint ${isOverMaxSnooze ? 'warn' : ''}`}>
+              {isOverMaxSnooze ? 'Max 2 hours (120 min)' : 'min (max 120)'}
+            </span>
+            <div className="mini-nudge-actions">
+              <button
+                type="button"
+                className="mini-action-btn"
+                onClick={cancelSnoozePicker}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="mini-action-btn nudge-start"
+                disabled={!isCustomSnoozeValid}
+              >
+                Set
+              </button>
+            </div>
+          </form>
+        </div>
+      );
+    }
+
     return (
       <div
         className="mini-pill nudge-active"
@@ -156,7 +282,7 @@ function MiniStopwatch() {
         aria-label="Timer idle nudge"
         onClick={(e) => {
           if (!(e.target as HTMLElement).closest('button')) {
-            void window.electronAPI?.dismissIdleNudge?.();
+            void window.electronAPI?.dismissIdleNudge?.('acknowledged');
           }
         }}
       >
@@ -172,7 +298,9 @@ function MiniStopwatch() {
             className="mini-win-btn"
             title="Dismiss nudge"
             aria-label="Dismiss"
-            onClick={() => void window.electronAPI?.dismissIdleNudge?.()}
+            onClick={() =>
+              void window.electronAPI?.dismissIdleNudge?.('acknowledged')
+            }
           >
             <IconX size={12} />
           </button>
@@ -186,10 +314,10 @@ function MiniStopwatch() {
             <button
               type="button"
               className="mini-action-btn nudge-snooze"
-              title="Snooze idle nudges for 1 hour"
-              onClick={() => void window.electronAPI?.snoozeIdleNudge?.(60)}
+              title="Choose snooze duration (up to 2 hours)"
+              onClick={openSnoozePicker}
             >
-              Snooze 1h
+              Snooze
             </button>
             <button
               type="button"
@@ -197,7 +325,7 @@ function MiniStopwatch() {
               title="Start focus timer now"
               onClick={() => {
                 window.electronAPI?.sendStopwatchCommand('start');
-                void window.electronAPI?.dismissIdleNudge?.();
+                void window.electronAPI?.dismissIdleNudge?.('acknowledged');
               }}
             >
               <IconPlay size={12} />
