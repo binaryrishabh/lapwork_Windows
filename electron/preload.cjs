@@ -93,4 +93,15 @@ contextBridge.exposeInMainWorld("electronAPI", {
   onUpdateError: (callback) =>
     ipcRenderer.on("update-error", (_event, data) => callback(data)),
   downloadUpdate: () => ipcRenderer.send("download-update"),
+
+  voiceStart: (options) => ipcRenderer.invoke("voice:start", options),
+  voiceStop: () => ipcRenderer.invoke("voice:stop"),
+  voiceStatus: () => ipcRenderer.invoke("voice:status"),
+  onVoiceEvent: (callback) =>
+    ipcRenderer.on("voice:event", (_event, data) => callback(data)),
+  removeVoiceEventListener: () => ipcRenderer.removeAllListeners("voice:event"),
+  onVoiceToggleRequest: (callback) =>
+    ipcRenderer.on("voice:toggle-request", () => callback()),
+  removeVoiceToggleRequestListener: () =>
+    ipcRenderer.removeAllListeners("voice:toggle-request"),
 });

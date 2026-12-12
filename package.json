@@ -73,6 +73,10 @@
       {
         "from": "node_modules/sql.js/dist/sql-wasm.wasm",
         "to": "sql-wasm.wasm"
+      },
+      {
+        "from": "electron/voice/windows-speech.ps1",
+        "to": "windows-speech.ps1"
       }
     ],
     "asarUnpack": [

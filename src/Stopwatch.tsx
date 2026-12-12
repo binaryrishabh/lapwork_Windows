@@ -54,6 +54,10 @@ function Stopwatch() {
   const cloudSyncStatus = useStudyStore((s) => s.cloudSyncStatus);
   const cloudSyncError = useStudyStore((s) => s.cloudSyncError);
   const lastCloudSyncAt = useStudyStore((s) => s.lastCloudSyncAt);
+  const voiceStatus = useStudyStore((s) => s.voiceStatus);
+  const lastVoiceTranscript = useStudyStore((s) => s.lastVoiceTranscript);
+  const lastVoiceAction = useStudyStore((s) => s.lastVoiceAction);
+  const voiceError = useStudyStore((s) => s.voiceError);
 
   const setLectureMeta = useStudyStore((s) => s.setLectureMeta);
   const setSetting = useStudyStore((s) => s.setSetting);
@@ -74,6 +78,7 @@ function Stopwatch() {
     (s) => s.flushPendingSheetSyncs,
   );
   const syncNowWithCloud = useStudyStore((s) => s.syncNowWithCloud);
+  const toggleVoiceListening = useStudyStore((s) => s.toggleVoiceListening);
 
   // Smooth rAF wall-clock tick for zero-drift display
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -469,6 +474,26 @@ function Stopwatch() {
         ? `Live Firestore sync · Last: ${new Date(lastCloudSyncAt).toLocaleString('en-IN')} · Click to sync now`
         : 'Live Firestore sync · Click to sync now';
 
+  const voiceWakeWord = (settings.voice_wake_word || 'timer').trim() || 'timer';
+  const wakeLabel =
+    voiceWakeWord.charAt(0).toUpperCase() + voiceWakeWord.slice(1);
+
+  const voicePillLabel =
+    voiceStatus === 'listening'
+      ? `Listening ("${wakeLabel} ...")`
+      : voiceStatus === 'starting'
+        ? 'Starting Voice…'
+        : voiceStatus === 'error'
+          ? 'Voice Error'
+          : 'Voice: Off';
+
+  const voicePillTitle =
+    voiceStatus === 'error'
+      ? `${voiceError || 'Voice engine error'} · Click to retry (Ctrl+Shift+V)`
+      : voiceStatus === 'listening'
+        ? `Listening offline with wake word "${wakeLabel}" · Click or press Ctrl+Shift+V to stop`
+        : 'Start offline hands-free voice control (Ctrl+Shift+V)';
+
   return (
     <div className="focus-layout">
       {/* Left 62% — Focus Canvas */}
@@ -507,17 +532,13 @@ function Stopwatch() {
 
             <button
               type="button"
-              className="meta-pill meta-pill-btn"
-              onClick={() =>
-                showToast(
-                  `Voice wake word "${settings.voice_wake_word || 'timer'}" ready for Step 5`,
-                  'info',
-                )
-              }
-              title="Voice commands (wired in Step 5)"
+              className={`meta-pill meta-pill-btn voice-pill status-${voiceStatus}`}
+              onClick={() => void toggleVoiceListening()}
+              title={voicePillTitle}
             >
+              {voiceStatus === 'listening' && <span className="voice-live-dot" />}
               <IconMic size={13} />
-              Voice: Off
+              {voicePillLabel}
             </button>
           </div>
 
@@ -526,6 +547,24 @@ function Stopwatch() {
             <strong>{formatMs(liveTodayTotalMs, true)}</strong>
           </div>
         </header>
+
+        {voiceStatus === 'listening' && (
+          <div className="voice-command-strip">
+            <div className="voice-strip-heard">
+              <span className="voice-strip-badge">LIVE VOICE</span>
+              {lastVoiceTranscript ? (
+                <span className="mono">
+                  “{lastVoiceTranscript}”
+                  {lastVoiceAction ? ` → ${lastVoiceAction}` : ''}
+                </span>
+              ) : (
+                <span>
+                  Say &ldquo;{wakeLabel} start 7B&rdquo; · &ldquo;{wakeLabel} pause&rdquo; · &ldquo;{wakeLabel} minus 60 minutes&rdquo; · &ldquo;{wakeLabel} next 7C&rdquo; · &ldquo;{wakeLabel} total&rdquo;
+                </span>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Hero Center Stage */}
         <div className="focus-center">

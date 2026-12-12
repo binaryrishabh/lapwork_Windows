@@ -31,6 +31,12 @@ function Settings() {
   const cloudSyncStatus = useStudyStore((s) => s.cloudSyncStatus);
   const cloudSyncError = useStudyStore((s) => s.cloudSyncError);
   const lastCloudSyncAt = useStudyStore((s) => s.lastCloudSyncAt);
+  const voiceStatus = useStudyStore((s) => s.voiceStatus);
+  const voiceLocale = useStudyStore((s) => s.voiceLocale);
+  const lastVoiceTranscript = useStudyStore((s) => s.lastVoiceTranscript);
+  const lastVoiceConfidence = useStudyStore((s) => s.lastVoiceConfidence);
+  const lastVoiceAction = useStudyStore((s) => s.lastVoiceAction);
+  const voiceError = useStudyStore((s) => s.voiceError);
 
   const setSetting = useStudyStore((s) => s.setSetting);
   const testSheetsConnection = useStudyStore((s) => s.testSheetsConnection);
@@ -41,6 +47,9 @@ function Settings() {
   const syncNowWithCloud = useStudyStore((s) => s.syncNowWithCloud);
   const pullFullCloudHistory = useStudyStore((s) => s.pullFullCloudHistory);
   const testCloudSyncConnection = useStudyStore((s) => s.testCloudSyncConnection);
+  const startVoiceListening = useStudyStore((s) => s.startVoiceListening);
+  const toggleVoiceListening = useStudyStore((s) => s.toggleVoiceListening);
+  const processVoiceTranscript = useStudyStore((s) => s.processVoiceTranscript);
 
   const [weekdayGoal, setWeekdayGoal] = useState(
     settings.weekday_goal_hours ?? String(DEFAULT_WEEKDAY_GOAL_HOURS),
@@ -52,8 +61,12 @@ function Settings() {
     settings.voice_wake_word ?? 'timer',
   );
   const [ttsEnabled, setTtsEnabled] = useState(
-    settings.voice_tts_enabled === 'true',
+    settings.voice_tts_enabled !== 'false',
   );
+  const [voiceTestPhrase, setVoiceTestPhrase] = useState(
+    'Timer minus 60 minutes',
+  );
+  const [voiceTestOutput, setVoiceTestOutput] = useState<string | null>(null);
 
   // Google Sheets Sync state
   const [sheetsUrl, setSheetsUrl] = useState(
@@ -93,7 +106,7 @@ function Settings() {
       settings.weekend_goal_hours ?? String(DEFAULT_WEEKEND_GOAL_HOURS),
     );
     setWakeWord(settings.voice_wake_word ?? 'timer');
-    setTtsEnabled(settings.voice_tts_enabled === 'true');
+    setTtsEnabled(settings.voice_tts_enabled !== 'false');
     setSheetsUrl(settings.sheets_webhook_url ?? '');
     setSheetsSecret(settings.sheets_webhook_secret ?? '');
     setSheetsAutoSync(settings.sheets_auto_sync !== 'false');
@@ -126,9 +139,28 @@ function Settings() {
 
   const saveVoiceConfig = async (e: React.FormEvent) => {
     e.preventDefault();
-    await setSetting('voice_wake_word', wakeWord.trim() || 'timer');
+    const cleanWake = wakeWord.trim() || 'timer';
+    await setSetting('voice_wake_word', cleanWake);
     await setSetting('voice_tts_enabled', String(ttsEnabled));
+    if (voiceStatus === 'listening') {
+      await startVoiceListening();
+    }
     showToast('Voice settings saved', 'success');
+  };
+
+  const handleRunVoiceTestPhrase = async () => {
+    const phrase = voiceTestPhrase.trim();
+    if (!phrase) return;
+    const { command, result } = await processVoiceTranscript(phrase, {
+      ignoreEchoSuppression: true,
+    });
+    if (command.type === 'ignored') {
+      setVoiceTestOutput(`Ignored (${command.reason})`);
+    } else {
+      setVoiceTestOutput(
+        `Parsed: ${command.type} -> ${result.toastMessage || result.feedbackText || 'OK'}`,
+      );
+    }
   };
 
   const persistSheetsInputs = async () => {
@@ -687,13 +719,29 @@ function Settings() {
               <div>
                 <h2 className="card-heading">
                   <IconMic size={16} style={{ color: 'var(--accent-primary)' }} />{' '}
-                  Voice Control (Step 5 Ready)
+                  Hands-Free Voice Control
                 </h2>
                 <p className="card-subheading">
-                  Configure wake word and spoken confirmation behavior
+                  Offline Windows Speech sidecar · Global hotkey Ctrl+Shift+V
                 </p>
               </div>
-              <span className="status-tag">Preview</span>
+              <span
+                className={`status-tag ${
+                  voiceStatus === 'listening'
+                    ? 'configured'
+                    : voiceStatus === 'error'
+                      ? 'error'
+                      : ''
+                }`}
+              >
+                {voiceStatus === 'listening'
+                  ? `Listening (${voiceLocale || 'en'})`
+                  : voiceStatus === 'starting'
+                    ? 'Starting…'
+                    : voiceStatus === 'error'
+                      ? 'Error'
+                      : 'Off'}
+              </span>
             </div>
 
             <div className="settings-form-row">
@@ -710,19 +758,78 @@ function Settings() {
 
               <label className="settings-toggle-row">
                 <div>
-                  <strong>Spoken TTS Readout</strong>
-                  <span>Confirm voice actions aloud</span>
+                  <strong>Spoken TTS Confirmations</strong>
+                  <span>Read back executed commands and daily totals aloud</span>
                 </div>
                 <input
                   type="checkbox"
                   checked={ttsEnabled}
-                  onChange={(e) => setTtsEnabled(e.target.checked)}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setTtsEnabled(checked);
+                    void setSetting('voice_tts_enabled', String(checked));
+                  }}
                 />
               </label>
+
+              <div className="settings-field">
+                <span>Voice Command Tester</span>
+                <div className="secret-input-wrap">
+                  <input
+                    type="text"
+                    className="input-field mono"
+                    value={voiceTestPhrase}
+                    onChange={(e) => setVoiceTestPhrase(e.target.value)}
+                    placeholder="Timer minus 60 minutes"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleRunVoiceTestPhrase();
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-surface"
+                    onClick={() => void handleRunVoiceTestPhrase()}
+                  >
+                    Test Phrase
+                  </button>
+                </div>
+              </div>
             </div>
 
-            <div className="settings-actions">
-              <button type="submit" className="btn btn-sm btn-surface">
+            {(voiceTestOutput || lastVoiceTranscript || voiceError) && (
+              <div className="voice-tester-output mono">
+                {voiceError && (
+                  <div className="sheets-error-inline">{voiceError}</div>
+                )}
+                {lastVoiceTranscript && (
+                  <div>
+                    Heard: “{lastVoiceTranscript}”
+                    {lastVoiceConfidence !== null
+                      ? ` (${Math.round(lastVoiceConfidence * 100)}%)`
+                      : ''}
+                    {lastVoiceAction ? ` · ${lastVoiceAction}` : ''}
+                  </div>
+                )}
+                {voiceTestOutput && <div>{voiceTestOutput}</div>}
+              </div>
+            )}
+
+            <div className="settings-actions sheets-btn-row">
+              <button
+                type="button"
+                className={`btn btn-sm ${
+                  voiceStatus === 'listening' ? 'btn-danger' : 'btn-surface'
+                }`}
+                onClick={() => void toggleVoiceListening()}
+              >
+                {voiceStatus === 'listening' || voiceStatus === 'starting'
+                  ? 'Stop Listening'
+                  : 'Start Listening'}
+              </button>
+              <button type="submit" className="btn btn-sm btn-running">
                 Save Voice Config
               </button>
             </div>

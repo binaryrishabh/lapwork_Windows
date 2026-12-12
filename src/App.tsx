@@ -47,6 +47,10 @@ function App() {
   );
   const connectCloudSync = useStudyStore((s) => s.connectCloudSync);
   const disconnectCloudSync = useStudyStore((s) => s.disconnectCloudSync);
+  const toggleVoiceListening = useStudyStore((s) => s.toggleVoiceListening);
+  const stopVoiceListening = useStudyStore((s) => s.stopVoiceListening);
+  const lastVoiceToast = useStudyStore((s) => s.lastVoiceToast);
+  const voiceError = useStudyStore((s) => s.voiceError);
 
   const [showCloseDialog, setShowCloseDialog] = useState(false);
   const [updateBanner, setUpdateBanner] = useState<UpdateBannerState | null>(
@@ -81,8 +85,36 @@ function App() {
     return () => {
       active = false;
       void disconnectCloudSync();
+      void stopVoiceListening();
     };
-  }, [hydrate, connectCloudSync, disconnectCloudSync]);
+  }, [hydrate, connectCloudSync, disconnectCloudSync, stopVoiceListening]);
+
+  // Global Ctrl+Shift+V voice toggle shortcut from Electron main
+  useEffect(() => {
+    const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
+    if (!api?.onVoiceToggleRequest) return;
+
+    api.onVoiceToggleRequest(() => {
+      void toggleVoiceListening();
+    });
+
+    return () => {
+      api.removeVoiceToggleRequestListener();
+    };
+  }, [toggleVoiceListening]);
+
+  // Surface executed voice action & voice errors cleanly as toasts
+  useEffect(() => {
+    if (!lastVoiceToast) return;
+    const toastType =
+      lastVoiceToast.tone === 'warning' ? 'error' : lastVoiceToast.tone;
+    showToast(lastVoiceToast.message, toastType);
+  }, [lastVoiceToast]);
+
+  useEffect(() => {
+    if (!voiceError) return;
+    showToast(voiceError, 'error');
+  }, [voiceError]);
 
   // Retry pending Google Sheets syncs on network reconnect & every 5 minutes when pending
   useEffect(() => {

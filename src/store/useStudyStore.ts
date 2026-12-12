@@ -18,6 +18,16 @@ import {
   shouldAcceptRemoteTimer,
 } from '../services/syncConflict';
 import {
+  parseVoiceTranscript,
+  type VoiceCommand,
+} from '../services/voiceCommandParser';
+import {
+  executeVoiceCommand,
+  getVoiceController,
+  type VoiceExecutionResult,
+  type VoiceStatus,
+} from '../services/voiceService';
+import {
   getLocalDateKey,
   type ActiveTimerState,
   type SessionUpdatePatch,
@@ -44,6 +54,14 @@ export interface CloudActionResult {
   error?: string;
   count?: number;
 }
+
+export interface VoiceToastNotice {
+  id: number;
+  message: string;
+  tone: 'success' | 'info' | 'warning';
+}
+
+let voiceToastCounter = 0;
 
 const PENDING_DATES_SETTING_KEY = 'sheets_pending_dates';
 const LAST_SYNC_SETTING_KEY = 'sheets_last_sync_at';
@@ -197,6 +215,14 @@ export interface StudyStoreState {
   cloudSyncError: string | null;
   lastCloudSyncAt: string | null;
 
+  voiceStatus: VoiceStatus;
+  voiceLocale: string | null;
+  lastVoiceTranscript: string | null;
+  lastVoiceConfidence: number | null;
+  lastVoiceAction: string | null;
+  voiceError: string | null;
+  lastVoiceToast: VoiceToastNotice | null;
+
   hydrate: () => Promise<void>;
   setLectureMeta: (name: string, subject: string, note?: string) => Promise<void>;
   start: (lectureName?: string, subject?: string, nowMs?: number) => Promise<void>;
@@ -234,6 +260,14 @@ export interface StudyStoreState {
   syncNowWithCloud: () => Promise<CloudActionResult>;
   pullFullCloudHistory: () => Promise<CloudActionResult>;
   testCloudSyncConnection: () => Promise<CloudActionResult>;
+
+  startVoiceListening: () => Promise<void>;
+  stopVoiceListening: () => Promise<void>;
+  toggleVoiceListening: () => Promise<void>;
+  processVoiceTranscript: (
+    transcript: string,
+    options?: { ignoreEchoSuppression?: boolean; confidence?: number },
+  ) => Promise<{ command: VoiceCommand; result: VoiceExecutionResult }>;
 }
 
 function buildSavedSession(
@@ -281,6 +315,13 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
   cloudSyncStatus: 'unconfigured',
   cloudSyncError: null,
   lastCloudSyncAt: null,
+  voiceStatus: 'off',
+  voiceLocale: null,
+  lastVoiceTranscript: null,
+  lastVoiceConfidence: null,
+  lastVoiceAction: null,
+  voiceError: null,
+  lastVoiceToast: null,
 
   async hydrate() {
     clearSheetsSyncDebounce();
@@ -1169,6 +1210,79 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       };
     }
     return firebaseSyncClient.testConnection(config, roomId);
+  },
+
+  async startVoiceListening() {
+    const wakeWord = (get().settings.voice_wake_word || 'timer').trim() || 'timer';
+    set({ voiceStatus: 'starting', voiceError: null });
+
+    await getVoiceController().start(wakeWord, (ev) => {
+      if (ev.type === 'status') {
+        set({
+          voiceStatus: ev.status || 'off',
+          voiceLocale: ev.locale ?? get().voiceLocale,
+          voiceError: ev.status === 'listening' ? null : get().voiceError,
+        });
+      } else if (ev.type === 'error') {
+        set({
+          voiceStatus: 'error',
+          voiceError: ev.message || 'Voice engine error',
+        });
+      } else if (ev.type === 'transcript' && ev.text) {
+        void get().processVoiceTranscript(ev.text, {
+          confidence: ev.confidence,
+        });
+      }
+    });
+  },
+
+  async stopVoiceListening() {
+    await getVoiceController().stop();
+    set({
+      voiceStatus: 'off',
+      voiceError: null,
+    });
+  },
+
+  async toggleVoiceListening() {
+    const current = get().voiceStatus;
+    if (current === 'listening' || current === 'starting') {
+      await get().stopVoiceListening();
+    } else {
+      await get().startVoiceListening();
+    }
+  },
+
+  async processVoiceTranscript(
+    transcript: string,
+    options?: { ignoreEchoSuppression?: boolean; confidence?: number },
+  ) {
+    const state = get();
+    const wakeWord =
+      (state.settings.voice_wake_word || 'timer').trim() || 'timer';
+    const command = parseVoiceTranscript(transcript, wakeWord);
+
+    set({
+      lastVoiceTranscript: transcript,
+      lastVoiceConfidence: options?.confidence ?? null,
+    });
+
+    const result = await executeVoiceCommand(command, get(), {
+      ignoreEchoSuppression: options?.ignoreEchoSuppression,
+    });
+
+    if (result.toastMessage) {
+      set({
+        lastVoiceAction: result.toastMessage,
+        lastVoiceToast: {
+          id: ++voiceToastCounter,
+          message: result.toastMessage,
+          tone: result.tone,
+        },
+      });
+    }
+
+    return { command, result };
   },
 }));
 

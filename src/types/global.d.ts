@@ -20,6 +20,16 @@ export interface TimerSnapshotPayload {
   receivedAt?: number;
 }
 
+export interface VoiceEngineEventPayload {
+  type: 'status' | 'transcript' | 'error';
+  status?: 'off' | 'starting' | 'listening' | 'error';
+  locale?: string;
+  text?: string;
+  confidence?: number;
+  code?: string;
+  message?: string;
+}
+
 export interface ElectronAPI {
   getAppVersion: () => string;
   getPlatform: () => NodeJS.Platform;
@@ -80,6 +90,23 @@ export interface ElectronAPI {
   installUpdateAndRestart: () => void;
   onUpdateError: (callback: (data: { message: string }) => void) => void;
   downloadUpdate: () => void;
+
+  voiceStart: (options?: { wakeWord?: string }) => Promise<{
+    success: boolean;
+    status: 'off' | 'starting' | 'listening' | 'error';
+    error?: string;
+  }>;
+  voiceStop: () => Promise<{ success: boolean }>;
+  voiceStatus: () => Promise<{
+    status: 'off' | 'starting' | 'listening' | 'error';
+    wakeWord: string;
+    locale?: string;
+    error?: string;
+  }>;
+  onVoiceEvent: (callback: (data: VoiceEngineEventPayload) => void) => void;
+  removeVoiceEventListener: () => void;
+  onVoiceToggleRequest: (callback: () => void) => void;
+  removeVoiceToggleRequestListener: () => void;
 }
 
 declare global {

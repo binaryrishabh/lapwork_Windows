@@ -21,6 +21,7 @@ function MiniStopwatch() {
   });
   const [displayMs, setDisplayMs] = useState(0);
   const [isFocused, setIsFocused] = useState(true);
+  const [voiceListening, setVoiceListening] = useState(false);
 
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
@@ -46,10 +47,26 @@ function MiniStopwatch() {
       setDisplayMs(next.elapsedMs);
     });
 
+    if (api.voiceStatus) {
+      void api.voiceStatus().then((st) => {
+        setVoiceListening(st?.status === 'listening');
+      });
+    }
+    if (api.onVoiceEvent) {
+      api.onVoiceEvent((ev) => {
+        if (ev.type === 'status') {
+          setVoiceListening(ev.status === 'listening');
+        } else if (ev.type === 'error') {
+          setVoiceListening(false);
+        }
+      });
+    }
+
     return () => {
       api.removeWindowBlurListener();
       api.removeWindowFocusListener();
       api.removeStopwatchStateListener();
+      api.removeVoiceEventListener?.();
     };
   }, []);
 
@@ -151,6 +168,13 @@ function MiniStopwatch() {
       <div className="mini-bottom-row">
         <div className="mini-clock-group">
           <span className={`mini-status-dot state-${snapshot.status}`} />
+          {voiceListening && (
+            <span
+              className="mini-voice-dot"
+              title="Voice commands active"
+              aria-label="Voice listening"
+            />
+          )}
           <span className="mini-clock mono">{formatClock(displayMs)}</span>
           {snapshot.subtractedMs > 0 && (
             <span className="mini-adj-tag mono">

@@ -143,6 +143,16 @@ html, body, #mini-root {
   50% { opacity: 0.45; transform: scale(0.86); }
 }
 
+.mini-voice-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #6366F1;
+  box-shadow: 0 0 8px rgba(99, 102, 241, 0.85);
+  animation: miniPulse 1.4s ease-in-out infinite;
+  flex-shrink: 0;
+}
+
 .mini-clock {
   font-size: 22px;
   font-weight: 600;

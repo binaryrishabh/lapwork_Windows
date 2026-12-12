@@ -7,10 +7,12 @@ import {
   nativeImage,
   screen,
   dialog,
+  globalShortcut,
 } from "electron";
 import path from "path";
 import fs from "fs";
 import { autoUpdater } from "electron-updater";
+import { VoiceEngineManager } from "./voiceEngine";
 
 declare global {
   namespace Electron {
@@ -99,6 +101,11 @@ function safeSend(
     /* ignore */
   }
 }
+
+const voiceEngine = new VoiceEngineManager((event) => {
+  safeSend(mainWindow, "voice:event", event);
+  safeSend(miniWindow, "voice:event", event);
+});
 
 function getIconPath(): string {
   const ext = process.platform === "win32" ? "ico" : "png";
@@ -904,6 +911,19 @@ function setupIpcHandlers() {
     if (miniWindow && !miniWindow.isDestroyed()) miniWindow.focus();
   });
 
+  ipcMain.handle(
+    "voice:start",
+    async (_event, options?: { wakeWord?: string }) => {
+      return voiceEngine.start(options);
+    },
+  );
+  ipcMain.handle("voice:stop", async () => {
+    return voiceEngine.stop();
+  });
+  ipcMain.handle("voice:status", () => {
+    return voiceEngine.getStatus();
+  });
+
   ipcMain.on("install-update-and-restart", () => {
     autoUpdater.quitAndInstall(false, true);
   });
@@ -1105,6 +1125,14 @@ app.whenReady().then(async () => {
     createWindow();
     createTray();
 
+    try {
+      globalShortcut.register("CommandOrControl+Shift+V", () => {
+        safeSend(mainWindow, "voice:toggle-request");
+      });
+    } catch (err) {
+      console.warn("[HOTKEY] Failed to register Ctrl+Shift+V:", err);
+    }
+
     if (app.isPackaged) {
       // --------------- AUTO-UPDATER ---------------------
       autoUpdater.autoDownload = false;
@@ -1167,6 +1195,7 @@ app.whenReady().then(async () => {
 
 app.on("before-quit", () => {
   app.isQuitting = true;
+  void voiceEngine.stop();
   if (updateInterval) {
     clearInterval(updateInterval);
     updateInterval = null;
@@ -1185,5 +1214,13 @@ app.on("before-quit", () => {
     try {
       db.close();
     } catch {}
+  }
+});
+
+app.on("will-quit", () => {
+  try {
+    globalShortcut.unregisterAll();
+  } catch {
+    // ignore
   }
 });
