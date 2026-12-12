@@ -399,3 +399,7 @@ export class FirebaseSyncClient {
 }
 
 export const firebaseSyncClient = new FirebaseSyncClient();
+
+export function getFirebaseSyncClient(): FirebaseSyncClient {
+  return firebaseSyncClient;
+}

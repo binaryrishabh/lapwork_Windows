@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useTheme } from './hooks/useTheme';
+import { exportSetupBundle, parseSetupBundle } from './services/configBundle';
 import { generateSyncRoomId, parseFirebaseConfig } from './services/syncConflict';
 import {
   DEFAULT_WEEKDAY_GOAL_HOURS,
@@ -67,6 +68,8 @@ function Settings() {
     'Timer minus 60 minutes',
   );
   const [voiceTestOutput, setVoiceTestOutput] = useState<string | null>(null);
+  const [setupPasteInput, setSetupPasteInput] = useState('');
+  const [importingBundle, setImportingBundle] = useState(false);
 
   // Google Sheets Sync state
   const [sheetsUrl, setSheetsUrl] = useState(
@@ -154,12 +157,70 @@ function Settings() {
     const { command, result } = await processVoiceTranscript(phrase, {
       ignoreEchoSuppression: true,
     });
-    if (command.type === 'ignored') {
-      setVoiceTestOutput(`Ignored (${command.reason})`);
-    } else {
-      setVoiceTestOutput(
-        `Parsed: ${command.type} -> ${result.toastMessage || result.feedbackText || 'OK'}`,
+    setVoiceTestOutput(
+      command.type === 'ignored'
+        ? `Ignored (${command.reason})`
+        : `Parsed: ${command.type} -> ${result.toastMessage || result.feedbackText || 'OK'}`,
+    );
+  };
+
+  const handleCopySetupBundle = async () => {
+    const code = exportSetupBundle({
+      ...settings,
+      sheets_webhook_url: sheetsUrl.trim(),
+      sheets_webhook_secret: sheetsSecret,
+      sheets_auto_sync: String(sheetsAutoSync),
+      firebase_config_json: firebaseConfig.trim(),
+      firebase_room_id: firebaseRoomId.trim(),
+      firebase_sync_enabled: String(firebaseEnabled),
+      weekday_goal_hours: String(weekdayGoal),
+      weekend_goal_hours: String(weekendGoal),
+      voice_wake_word: wakeWord.trim() || 'timer',
+      voice_tts_enabled: String(ttsEnabled),
+    });
+
+    try {
+      await navigator.clipboard.writeText(code);
+      showToast('Setup code copied — paste on your other device!', 'success');
+    } catch {
+      setSetupPasteInput(code);
+      showToast('Clipboard blocked — copy code from the input box below', 'info');
+    }
+  };
+
+  const handleImportSetupBundle = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsed = parseSetupBundle(setupPasteInput);
+    if (!parsed) {
+      showToast('Invalid setup code (must start with LAPWORK_CFG_V1:)', 'error');
+      return;
+    }
+
+    const entries = Object.entries(parsed);
+    if (entries.length === 0) {
+      showToast('Setup code contained no valid settings', 'error');
+      return;
+    }
+
+    setImportingBundle(true);
+    try {
+      for (const [k, v] of entries) {
+        await setSetting(k, v);
+      }
+
+      if (parsed.firebase_sync_enabled === 'true') {
+        await connectCloudSync();
+      } else if (parsed.firebase_sync_enabled === 'false') {
+        await disconnectCloudSync();
+      }
+
+      setSetupPasteInput('');
+      showToast(
+        `Imported ${entries.length} settings${parsed.firebase_sync_enabled === 'true' ? ' & connected Cloud Sync' : ''}!`,
+        'success',
       );
+    } finally {
+      setImportingBundle(false);
     }
   };
 
@@ -835,6 +896,45 @@ function Settings() {
             </div>
           </form>
         </div>
+
+        {/* Quick Device Transfer (Windows <-> Android) */}
+        <form
+          className="surface-card settings-card settings-full-span"
+          onSubmit={handleImportSetupBundle}
+        >
+          <div className="settings-card-header">
+            <div>
+              <h2 className="card-heading">Quick Device Transfer (Windows ↔ Android)</h2>
+              <p className="card-subheading">
+                Copy all sync keys, goals, and voice settings to your phone in one click
+              </p>
+            </div>
+            <button
+              type="button"
+              className="btn btn-sm btn-surface"
+              onClick={() => void handleCopySetupBundle()}
+            >
+              Copy Setup Code
+            </button>
+          </div>
+
+          <div className="secret-input-wrap">
+            <input
+              type="text"
+              className="input-field mono"
+              value={setupPasteInput}
+              onChange={(e) => setSetupPasteInput(e.target.value)}
+              placeholder="Paste LAPWORK_CFG_V1:... setup code here"
+            />
+            <button
+              type="submit"
+              className="btn btn-sm btn-running"
+              disabled={importingBundle || !setupPasteInput.trim()}
+            >
+              {importingBundle ? 'Importing…' : 'Import & Connect'}
+            </button>
+          </div>
+        </form>
 
         {/* Data Summary */}
         <section className="surface-card settings-card settings-full-span">

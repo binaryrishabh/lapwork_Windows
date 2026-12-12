@@ -1,9 +1,9 @@
 import { create } from 'zustand';
 import { v4 as uuidv4 } from 'uuid';
 import { getPlatformAdapter } from '../platform';
-import {
-  firebaseSyncClient,
-  type FirebaseClientStatus,
+import type {
+  FirebaseClientStatus,
+  FirebaseSyncClient,
 } from '../services/firebaseSync';
 import {
   buildDaySyncPayload,
@@ -109,15 +109,24 @@ function deriveIdleSheetsStatus(
   return 'idle';
 }
 
+let cachedFirebaseClient: FirebaseSyncClient | null = null;
+
+async function getFirebaseSyncClient(): Promise<FirebaseSyncClient> {
+  if (cachedFirebaseClient) return cachedFirebaseClient;
+  const mod = await import('../services/firebaseSync');
+  cachedFirebaseClient = mod.getFirebaseSyncClient();
+  return cachedFirebaseClient;
+}
+
 function pushTimerIfConnected(timer: ActiveTimerState): void {
-  if (firebaseSyncClient.isConnected()) {
-    firebaseSyncClient.pushActiveTimer(timer);
+  if (cachedFirebaseClient?.isConnected()) {
+    cachedFirebaseClient.pushActiveTimer(timer);
   }
 }
 
 function pushSessionIfConnected(session: StudySession): void {
-  if (firebaseSyncClient.isConnected()) {
-    void firebaseSyncClient.pushSession(session).catch(() => {
+  if (cachedFirebaseClient?.isConnected()) {
+    void cachedFirebaseClient.pushSession(session).catch(() => {
       // Non-blocking outbound cloud sync; local SQLite remains primary
     });
   }
@@ -1061,14 +1070,18 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     const roomId = (state.settings.firebase_room_id || '').trim();
 
     if (!enabled) {
-      await firebaseSyncClient.stop();
+      if (cachedFirebaseClient) {
+        await cachedFirebaseClient.stop();
+      }
       set({ cloudSyncStatus: 'unconfigured', cloudSyncError: null });
       return;
     }
 
     const config = parseFirebaseConfig(rawConfig);
     if (!config) {
-      await firebaseSyncClient.stop();
+      if (cachedFirebaseClient) {
+        await cachedFirebaseClient.stop();
+      }
       set({
         cloudSyncStatus: rawConfig.trim() ? 'error' : 'unconfigured',
         cloudSyncError: rawConfig.trim()
@@ -1079,13 +1092,17 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     }
 
     if (!roomId) {
-      await firebaseSyncClient.stop();
+      if (cachedFirebaseClient) {
+        await cachedFirebaseClient.stop();
+      }
       set({ cloudSyncStatus: 'unconfigured', cloudSyncError: null });
       return;
     }
 
     if (roomId.length < 16) {
-      await firebaseSyncClient.stop();
+      if (cachedFirebaseClient) {
+        await cachedFirebaseClient.stop();
+      }
       set({
         cloudSyncStatus: 'error',
         cloudSyncError: 'Sync Room Key must be at least 16 characters',
@@ -1095,7 +1112,8 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
 
     set({ cloudSyncStatus: 'connecting', cloudSyncError: null });
 
-    await firebaseSyncClient.start(config, roomId, {
+    const client = await getFirebaseSyncClient();
+    await client.start(config, roomId, {
       onRemoteTimer: async (remoteTimer) => {
         await get().applyRemoteTimerState(remoteTimer);
       },
@@ -1118,7 +1136,9 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
   },
 
   async disconnectCloudSync() {
-    await firebaseSyncClient.stop();
+    if (cachedFirebaseClient) {
+      await cachedFirebaseClient.stop();
+    }
     set({
       cloudSyncStatus: 'unconfigured',
       cloudSyncError: null,
@@ -1126,10 +1146,11 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
   },
 
   async syncNowWithCloud() {
-    if (!firebaseSyncClient.isConnected()) {
+    if (!cachedFirebaseClient?.isConnected()) {
       await get().connectCloudSync();
     }
-    if (!firebaseSyncClient.isConnected()) {
+    const client = cachedFirebaseClient;
+    if (!client?.isConnected()) {
       return {
         ok: false,
         error: get().cloudSyncError || 'Cloud sync is not configured or disabled',
@@ -1141,7 +1162,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       const allLocal = await adapter.getAllSessionsIncludingDeleted();
       const cutoff = shiftLocalDateKey(getLocalDateKey(), -30);
 
-      firebaseSyncClient.pushActiveTimer(get().activeTimer);
+      client.pushActiveTimer(get().activeTimer);
 
       let pushedCount = 0;
       for (const s of allLocal) {
@@ -1150,12 +1171,12 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
           extractDateKey(s.startedAt) ||
           extractDateKey(s.createdAt);
         if ((dateKey && dateKey >= cutoff) || s.syncStatus !== 'synced') {
-          await firebaseSyncClient.pushSession(s);
+          await client.pushSession(s);
           pushedCount++;
         }
       }
 
-      const remoteAll = await firebaseSyncClient.pullAllSessions();
+      const remoteAll = await client.pullAllSessions();
       const mergedCount = await get().applyRemoteSessions(remoteAll);
 
       set({
@@ -1173,10 +1194,11 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
   },
 
   async pullFullCloudHistory() {
-    if (!firebaseSyncClient.isConnected()) {
+    if (!cachedFirebaseClient?.isConnected()) {
       await get().connectCloudSync();
     }
-    if (!firebaseSyncClient.isConnected()) {
+    const client = cachedFirebaseClient;
+    if (!client?.isConnected()) {
       return {
         ok: false,
         error: get().cloudSyncError || 'Cloud sync is not connected',
@@ -1184,7 +1206,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     }
 
     try {
-      const remoteAll = await firebaseSyncClient.pullAllSessions();
+      const remoteAll = await client.pullAllSessions();
       const mergedCount = await get().applyRemoteSessions(remoteAll);
       set({
         cloudSyncStatus: 'connected',
@@ -1209,7 +1231,8 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
         error: 'Invalid Firebase Config JSON (requires apiKey, projectId, appId)',
       };
     }
-    return firebaseSyncClient.testConnection(config, roomId);
+    const client = await getFirebaseSyncClient();
+    return client.testConnection(config, roomId);
   },
 
   async startVoiceListening() {
