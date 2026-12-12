@@ -538,13 +538,17 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
         ? settings.voice_engine_mode
         : 'auto';
     const hybrid = getHybridVoiceController();
-    hybrid.setEngineMode(engineMode);
     if (hybridUnsubscribe) {
       hybridUnsubscribe();
     }
     hybridUnsubscribe = hybrid.subscribeStatus((hybridVoiceState) => {
       set({ hybridVoiceState });
     });
+
+    // Wait for Gemini key & local model status BEFORE resolving hydrate so
+    // Auto mode never briefly boots into Offline state.
+    await hybrid.refreshElectronState();
+    hybrid.setEngineMode(engineMode);
 
     set({
       deviceId,
@@ -560,8 +564,6 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       sheetsSyncStatus,
       hybridVoiceState: hybrid.getSnapshot(),
     });
-
-    void get().refreshHybridVoiceState();
   },
 
   refreshTodayBucket(nowMs: number = Date.now()) {
@@ -1251,6 +1253,10 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       const mode: VoiceEngineMode =
         value === 'offline' || value === 'online' ? value : 'auto';
       getHybridVoiceController().setEngineMode(mode);
+    } else if (key === 'voice_mic_sensitivity') {
+      const sens: VoiceMicSensitivity =
+        value === 'normal' || value === 'max' ? value : 'high';
+      getHybridVoiceController().setMicSensitivity(sens);
     } else if (key === 'voice_gemini_model') {
       void get().refreshHybridVoiceState();
     }
@@ -1935,6 +1941,8 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
         micSensitivity,
         tags: activeTags,
         voiceEngineMode,
+        getWakeWord: () =>
+          (get().settings.voice_wake_word || 'timer').trim() || 'timer',
         getCommandContext: () => {
           const cur = get();
           return {

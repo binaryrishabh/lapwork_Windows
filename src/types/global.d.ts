@@ -63,6 +63,7 @@ export type GeminiErrorCode =
   | 'NO_KEY'
   | 'AUTH'
   | 'QUOTA'
+  | 'SERVER'
   | 'TIMEOUT'
   | 'NETWORK'
   | 'API_ERROR';

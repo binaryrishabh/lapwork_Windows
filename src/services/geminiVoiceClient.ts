@@ -78,9 +78,18 @@ export function parseGeminiVoiceResponse(
   const intent = String(obj.intent || '').trim().toLowerCase();
   const transcript =
     typeof obj.transcript === 'string' ? obj.transcript.trim() : '';
-  const lectureName =
-    typeof obj.lectureName === 'string' ? obj.lectureName.trim() : '';
-  const subject = resolveCanonicalTagCode(obj.subject, availableTags);
+  const rawTitle =
+    typeof obj.title === 'string'
+      ? obj.title
+      : typeof obj.lectureName === 'string'
+        ? obj.lectureName
+        : '';
+  const lectureName = rawTitle.trim();
+  const rawTag = obj.tag !== undefined ? obj.tag : obj.subject;
+  const subject =
+    rawTag === null || rawTag === 'null'
+      ? undefined
+      : resolveCanonicalTagCode(rawTag, availableTags);
   const attachTranscript = <T extends VoiceCommand>(cmd: T): GeminiVoiceCommandResult =>
     transcript ? { ...cmd, transcript } : cmd;
 

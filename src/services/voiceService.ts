@@ -55,6 +55,7 @@ export interface VoiceController {
       micSensitivity?: VoiceMicSensitivity;
       tags?: StudyTag[];
       voiceEngineMode?: VoiceEngineMode;
+      getWakeWord?: () => string;
       getCommandContext?: () => {
         wakeStage: 'off' | 'standby' | 'awake';
         activeTimer: {
@@ -647,6 +648,7 @@ class ElectronHybridSpeechController implements VoiceController {
       micSensitivity?: VoiceMicSensitivity;
       tags?: StudyTag[];
       voiceEngineMode?: VoiceEngineMode;
+      getWakeWord?: () => string;
       getCommandContext?: () => {
         wakeStage: 'off' | 'standby' | 'awake';
         activeTimer: {
@@ -666,13 +668,12 @@ class ElectronHybridSpeechController implements VoiceController {
   ): Promise<void> {
     const controller = getHybridVoiceController();
     controller.setNotificationCallback(options?.onHybridNotify);
-    if (options?.voiceEngineMode) {
-      controller.setEngineMode(options.voiceEngineMode);
-    }
 
     await controller.start(
       {
         wakeWord,
+        getWakeWord: options?.getWakeWord,
+        voiceEngineMode: options?.voiceEngineMode,
         deviceId: options?.deviceId,
         voskMode: options?.voskMode,
         micSensitivity: options?.micSensitivity,

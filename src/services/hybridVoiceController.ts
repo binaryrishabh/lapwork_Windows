@@ -35,12 +35,24 @@ export interface HybridEngineStatus {
   offlineRamState: OfflineRamState;
   inFailover: boolean;
   failoverReason: string | null;
+  lastFailoverDetail: { reason: string; timestamp: number } | null;
   geminiConfigured: boolean;
   geminiModel: string;
   isOnline: boolean;
   sileroReady: boolean;
   whisperReady: boolean;
   voskReady: boolean;
+}
+
+const GENUINE_FAILOVER_CODES = new Set([
+  'NETWORK',
+  'TIMEOUT',
+  'QUOTA',
+  'SERVER',
+]);
+
+export function isGenuineConnectivityError(errorCode: string): boolean {
+  return GENUINE_FAILOVER_CODES.has((errorCode || '').toUpperCase());
 }
 
 export interface HybridStateMachineOptions {
@@ -78,6 +90,7 @@ export class HybridVoiceStateMachine {
       offlineRamState: 'unloaded',
       inFailover: false,
       failoverReason: null,
+      lastFailoverDetail: null,
       geminiConfigured: false,
       geminiModel: 'gemini-3.5-flash-lite',
       isOnline: initialIsOnline,
@@ -228,16 +241,27 @@ export class HybridVoiceStateMachine {
     errorCode: string,
     reason?: string,
   ): { switchedToOffline: boolean } {
-    this.cancelStabilityTimer();
+    const cleanReason = reason || errorCode;
 
     if (this.status.mode === 'online') {
-      this.status.failoverReason = reason || errorCode;
+      this.cancelStabilityTimer();
+      this.status.failoverReason = cleanReason;
       this.emit();
       return { switchedToOffline: false };
     }
 
+    // NEVER fail over to offline on ignored commands, empty responses, JSON glitches, or AUTH errors
+    if (!isGenuineConnectivityError(errorCode)) {
+      return { switchedToOffline: false };
+    }
+
+    this.cancelStabilityTimer();
     this.status.inFailover = true;
-    this.status.failoverReason = reason || errorCode;
+    this.status.failoverReason = cleanReason;
+    this.status.lastFailoverDetail = {
+      reason: cleanReason,
+      timestamp: Date.now(),
+    };
     const offline = this.getPreferredOfflineBackend();
     this.status.activeBackend = offline;
     this.emit();
@@ -250,6 +274,10 @@ export class HybridVoiceStateMachine {
     if (this.status.mode === 'auto' && this.status.geminiConfigured) {
       this.status.inFailover = true;
       this.status.failoverReason = reason;
+      this.status.lastFailoverDetail = {
+        reason,
+        timestamp: Date.now(),
+      };
     }
     this.recomputeBackend();
     this.emit();
@@ -298,6 +326,8 @@ export class HybridVoiceStateMachine {
 
 export interface HybridStartContext {
   wakeWord: string;
+  getWakeWord?: () => string;
+  voiceEngineMode?: VoiceEngineMode;
   voskMode?: VoskRecognitionMode;
   micSensitivity?: VoiceMicSensitivity;
   deviceId?: string;
@@ -390,6 +420,10 @@ export class ElectronHybridVoiceController {
     this.sm.updateConfig({ mode });
   }
 
+  public setMicSensitivity(sensitivity?: VoiceMicSensitivity): void {
+    this.vad?.setMicSensitivity(sensitivity);
+  }
+
   public async refreshElectronState(): Promise<HybridEngineStatus> {
     const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
     if (!api) return this.sm.getStatus();
@@ -409,10 +443,14 @@ export class ElectronHybridVoiceController {
       | { configured: boolean; model: string }
       | null
       | undefined,
+    mode?: VoiceEngineMode,
   ): void {
     const patch: Parameters<HybridVoiceStateMachine['updateConfig']>[0] = {
       isOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
     };
+    if (mode !== undefined) {
+      patch.mode = mode;
+    }
     if (statuses) {
       patch.sileroReady = Boolean(statuses.silero?.ready);
       patch.whisperReady = Boolean(statuses.whisper?.ready);
@@ -454,7 +492,12 @@ export class ElectronHybridVoiceController {
       ]);
       if (seq !== this.startSequence) return;
 
-      this.applyElectronMetadata(prep.statuses, gemini);
+      // Apply mode + Gemini configuration + model readiness atomically AFTER key check settles
+      this.applyElectronMetadata(
+        prep.statuses,
+        gemini,
+        context.voiceEngineMode,
+      );
       this.hfModelRootUrl = prep.hfModelRootUrl ?? null;
       this.ortBaseUrl = prep.ortBaseUrl ?? null;
       this.voskUrl = prep.voskUrl ?? null;
@@ -495,28 +538,36 @@ export class ElectronHybridVoiceController {
         this.vad = new Ctor();
       }
 
-      await this.vad.start(prep.sileroUrl, prep.ortBaseUrl, {
-        getWakeStage: () => context.getCommandContext().wakeStage,
-        shouldSuppressInput: () => isSpeaking(),
-        onLevel: (level) => {
-          if (seq !== this.startSequence || !this.active) return;
-          onEvent({ type: 'level', level });
+      await this.vad.start(
+        prep.sileroUrl,
+        prep.ortBaseUrl,
+        {
+          getWakeStage: () => context.getCommandContext().wakeStage,
+          shouldSuppressInput: () => isSpeaking(),
+          onLevel: (level) => {
+            if (seq !== this.startSequence || !this.active) return;
+            onEvent({ type: 'level', level });
+          },
+          onSpeechStateChange: (isSpeech) => {
+            if (seq !== this.startSequence || !this.active) return;
+            if (isSpeech) {
+              onEvent({ type: 'partial', text: 'Listening...' });
+            }
+          },
+          onSpeechSegment: (segment) => {
+            if (seq !== this.startSequence || !this.active) return;
+            void this.handleSpeechSegment(segment, context, onEvent, seq);
+          },
+          onError: (_code, message) => {
+            if (seq !== this.startSequence) return;
+            onEvent({ type: 'error', message });
+          },
         },
-        onSpeechStateChange: (isSpeech) => {
-          if (seq !== this.startSequence || !this.active) return;
-          if (isSpeech) {
-            onEvent({ type: 'partial', text: 'Listening...' });
-          }
+        {
+          micSensitivity: context.micSensitivity,
+          deviceId: context.deviceId,
         },
-        onSpeechSegment: (segment) => {
-          if (seq !== this.startSequence || !this.active) return;
-          void this.handleSpeechSegment(segment, context, onEvent, seq);
-        },
-        onError: (_code, message) => {
-          if (seq !== this.startSequence) return;
-          onEvent({ type: 'error', message });
-        },
-      });
+      );
 
       if (seq !== this.startSequence) {
         await this.vad?.stop();
@@ -590,12 +641,13 @@ export class ElectronHybridVoiceController {
     seq: number,
   ): Promise<void> {
     const cmdCtx = context.getCommandContext();
+    const activeWakeWord = context.getWakeWord?.() || context.wakeWord;
 
     if (this.sm.shouldUseGemini()) {
       onEvent({ type: 'partial', text: 'Understanding...' });
       const res = await interpretWithGeminiBridge({
         wavBase64: segment.wavBase64,
-        wakeWord: context.wakeWord,
+        wakeWord: activeWakeWord,
         wakeStage: cmdCtx.wakeStage === 'awake' ? 'awake' : 'standby',
         activeTimer: cmdCtx.activeTimer,
         tags: cmdCtx.tags.map((t) => ({ code: t.code, label: t.label })),
@@ -619,11 +671,23 @@ export class ElectronHybridVoiceController {
         res.error || 'Gemini failed',
       );
       if (!fail.switchedToOffline) {
-        const msg =
-          res.errorCode === 'AUTH'
-            ? 'Gemini API key rejected (AUTH). Update key in Settings -> Voice.'
-            : res.error || 'Gemini online voice request failed.';
-        onEvent({ type: 'error', message: msg });
+        const stNow = this.sm.getStatus();
+        if (stNow.mode === 'online') {
+          const msg =
+            res.errorCode === 'AUTH'
+              ? 'Gemini API key rejected (AUTH). Update key in Settings -> Voice.'
+              : res.error || 'Gemini online voice request failed.';
+          onEvent({ type: 'error', message: msg });
+        } else {
+          // Stay on online-gemini cleanly on transient API/JSON/AUTH issues
+          if (res.errorCode === 'AUTH') {
+            this.onNotify?.(
+              'Gemini API key rejected — check key in Settings -> Voice',
+              'warning',
+            );
+          }
+          onEvent({ type: 'partial', text: '' });
+        }
         return;
       }
 
@@ -632,10 +696,10 @@ export class ElectronHybridVoiceController {
         this.lastFailoverToastAt = now;
         const notice =
           res.errorCode === 'QUOTA'
-            ? 'Gemini quota reached — switched seamlessly to Offline backup'
-            : res.errorCode === 'AUTH'
-              ? 'Gemini key invalid — switched seamlessly to Offline backup'
-              : 'Network unstable — switched cleanly to Offline backup';
+            ? 'Gemini quota reached — switched cleanly to Offline backup'
+            : res.errorCode === 'TIMEOUT'
+              ? 'Gemini response slow — switched cleanly to Offline backup'
+              : 'Network unavailable — switched cleanly to Offline backup';
         this.onNotify?.(notice, 'info');
       }
       // Fall through cleanly and replay the EXACT captured PCM clip offline!

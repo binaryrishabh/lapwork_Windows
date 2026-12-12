@@ -9,7 +9,7 @@ export const DEPRECATED_GEMINI_MODELS = new Set<string>([
   "gemini-1.5-flash-8b",
   "gemini-2.0-flash",
 ]);
-const GEMINI_TIMEOUT_MS = 6000;
+const GEMINI_TIMEOUT_MS = 10000;
 
 export type GeminiEndpointMode = "developer" | "vertex_express";
 export type GeminiFetchLike = typeof fetch;
@@ -18,6 +18,7 @@ export type GeminiErrorCode =
   | "NO_KEY"
   | "AUTH"
   | "QUOTA"
+  | "SERVER"
   | "TIMEOUT"
   | "NETWORK"
   | "API_ERROR";
@@ -241,6 +242,9 @@ function classifyHttpError(
   if (status === 429) {
     return { errorCode: "QUOTA", message: detail };
   }
+  if (status >= 500) {
+    return { errorCode: "SERVER", message: detail };
+  }
   return { errorCode: "API_ERROR", message: detail };
 }
 
@@ -456,10 +460,10 @@ function buildGeminiVoicePrompt(req: GeminiInterpretRequest): string {
     : "";
 
   return [
-    "You are the strict offline-first voice intent router for Lapwork, a distraction-free desktop focus timer.",
-    "The user may speak English, Hindi, or Hinglish (e.g. 'timer band karo', 'paanch minute aur add karo', 'naam change karke OS lecture 5 kar do', 'timer hatao', 'timer shuru karo').",
+    "You are the strict voice intent router for Lapwork, a distraction-free desktop focus timer.",
+    "The user may speak English, Hindi, or Hinglish (e.g. 'timer band karo', 'paanch minute aur add karo', 'naam change karke Lecture 5 kar do', 'timer hatao', 'timer shuru karo').",
     `Wake word: "${req.wakeWord}". Current voice stage: "${req.wakeStage}".`,
-    `Current timer state: status="${req.activeTimer.status}", title="${req.activeTimer.lectureName}", tag="${req.activeTimer.subject}", netMinutes=${req.activeTimer.netMinutes}.`,
+    `Current timer state: status="${req.activeTimer.status}", currentTitle="${req.activeTimer.lectureName}", currentTag="${req.activeTimer.subject}", netMinutes=${req.activeTimer.netMinutes}.`,
     `Available tag codes: ${tagList || "General (General)"}.`,
     undoLine,
     "",
@@ -474,16 +478,22 @@ function buildGeminiVoicePrompt(req: GeminiInterpretRequest): string {
       ? "- If the speech does NOT begin with or address the wake word (for instance background YouTube lecture audio, conversation, coughing, or random noise), MUST output intent \"ignored\" with reason \"no-wake-word\"."
       : "- If the speech is clearly unintelligible noise, silence, or unrelated background speech, output intent \"ignored\" with reason \"unrecognized\".",
     "",
+    "STRICT ANTI-HALLUCINATION GROUNDING RULES FOR TITLE & TAG:",
+    "- NEVER invent, guess, or prepend a subject/tag name (such as OS, CN, DSA, DBMS, EM, etc.) to `title` unless the user EXPLICITLY spoke that subject name in this audio clip.",
+    '- If the user says "Start lecture 5E" or "Lecture 5E", you MUST return {"intent":"start","title":"Lecture 5E","tag":null} — NEVER "OS Lecture 5E" and NEVER guess tag: "OS".',
+    "- Only set `tag` if the user explicitly spoke a tag/subject keyword matching the Available tag codes; otherwise ALWAYS return `\"tag\": null`.",
+    "- Do NOT copy currentTag or currentTitle into a new command unless the user did not speak a title.",
+    "",
     "Supported intents (pick exactly one):",
     '- "wake": wake word addressed alone.',
-    '- "start": start session, optionally setting lectureName and subject.',
+    '- "start": start session, optionally setting `title` and `tag`.',
     '- "pause": pause/hold/ruk jao/break.',
     '- "resume": resume/continue/chalu karo.',
     '- "add": add minutes to active timer (required integer minutes 1..720).',
     '- "subtract": subtract/deduct minutes from active timer (required integer minutes 1..720).',
     '- "save": save and finish current session.',
-    '- "next": save current session and immediately start next session (optional lectureName/subject).',
-    '- "rename": change/rename current running or paused session title (lectureName) and/or tag (subject).',
+    '- "next": save current session and immediately start next session (optional `title` and `tag`).',
+    '- "rename": change/rename current running or paused session `title` and/or `tag`.',
     '- "discard": discard/delete/drop current unsaved session.',
     '- "undo_discard": undo the just-discarded session.',
     '- "total": speak today\'s total focus time or current timer status.',
@@ -493,10 +503,10 @@ function buildGeminiVoicePrompt(req: GeminiInterpretRequest): string {
     '- "mic_off": turn microphone off completely.',
     '- "ignored": not a valid command.',
     "",
-    'Return ONLY a single JSON object matching: {"intent":"...","transcript":"exact words heard","lectureName":"","subject":"","minutes":0,"reason":""}',
+    'Return ONLY a single JSON object matching: {"intent":"...","transcript":"exact words heard","title":"","tag":null,"minutes":0,"reason":""}',
     "Rules:",
-    "- Match subject strictly to one of the available tag codes when mentioned, or empty string if none mentioned.",
-    "- Normalize lecture codes cleanly if spoken (e.g. 'lecture seven b' -> 'Lec 7B').",
+    "- Match `tag` strictly to one of the available tag codes when EXPLICITLY spoken, otherwise `null`.",
+    "- Normalize lecture codes cleanly if spoken (e.g. 'lecture seven b' -> 'Lecture 7B' or 'Lec 7B', without adding any unspoken subject prefix).",
     "- Never invent commands if audio is silence or background speech.",
   ]
     .filter(Boolean)

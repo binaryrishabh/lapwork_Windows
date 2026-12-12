@@ -16,8 +16,16 @@ import {
 import { setPlatformAdapter } from '../../platform';
 import { webFallbackAdapter } from '../../platform/webFallbackAdapter';
 import { parseGeminiVoiceResponse } from '../geminiVoiceClient';
-import { HybridVoiceStateMachine } from '../hybridVoiceController';
-import { encodePcm16Wav, normalizeSpeechClip } from '../sileroVadEngine';
+import {
+  HybridVoiceStateMachine,
+  isGenuineConnectivityError,
+} from '../hybridVoiceController';
+import {
+  encodePcm16Wav,
+  getSileroSensitivityGain,
+  normalizeSpeechClip,
+  rmsToMeterPercent,
+} from '../sileroVadEngine';
 import { executeVoiceCommand } from '../voiceService';
 import { useStudyStore } from '../../store/useStudyStore';
 import { ALL_BUILTIN_TAGS } from '../../utils/subjects';
@@ -412,6 +420,68 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
       clearGeminiKey(hooks);
       expect(hooks.store.has(GEMINI_ENDPOINT_MODE_SETTING)).toBe(false);
     }
+  });
+
+  test('v3.4.4 fixes: dB mic meter scaling, genuine-only failover, and zero tag hallucination on "Lecture 5E"', () => {
+    // 1. Perceptual dBFS meter curve (-55 dB -> 0%, -6 dB -> 100%)
+    expect(rmsToMeterPercent(0.0005)).toBe(0);
+    expect(rmsToMeterPercent(0)).toBe(0);
+    expect(rmsToMeterPercent(0.015)).toBeGreaterThan(30);
+    expect(rmsToMeterPercent(0.015)).toBeLessThan(46);
+    expect(rmsToMeterPercent(0.8)).toBe(100);
+    expect(rmsToMeterPercent(1.5)).toBe(100);
+    expect(getSileroSensitivityGain('normal')).toBe(1.0);
+    expect(getSileroSensitivityGain('high')).toBe(1.6);
+    expect(getSileroSensitivityGain('max')).toBe(2.4);
+
+    // 2. Auto mode does NOT fail over on ignored / malformed JSON / API_ERROR / AUTH
+    const sm = new HybridVoiceStateMachine({
+      stabilityCooldownMs: 50,
+      initialMode: 'auto',
+      initialIsOnline: true,
+    });
+    sm.updateConfig({
+      geminiConfigured: true,
+      sileroReady: true,
+      whisperReady: true,
+      voskReady: true,
+    });
+    expect(sm.getStatus().activeBackend).toBe('online-gemini');
+    expect(sm.getStatus().lastFailoverDetail).toBeNull();
+
+    for (const nonFailoverCode of ['API_ERROR', 'AUTH', 'IGNORED', 'NO_KEY']) {
+      expect(isGenuineConnectivityError(nonFailoverCode)).toBe(false);
+      const res = sm.onGeminiFailure(nonFailoverCode, 'Transient parse glitch');
+      expect(res.switchedToOffline).toBe(false);
+      expect(sm.getStatus().activeBackend).toBe('online-gemini');
+      expect(sm.getStatus().inFailover).toBe(false);
+      expect(sm.getStatus().lastFailoverDetail).toBeNull();
+    }
+
+    // Genuine connectivity / quota / 5xx errors DO trigger failover and record reason
+    for (const realCode of ['NETWORK', 'TIMEOUT', 'QUOTA', 'SERVER']) {
+      expect(isGenuineConnectivityError(realCode)).toBe(true);
+    }
+    const timeoutRes = sm.onGeminiFailure('TIMEOUT', 'Timed out after 10000ms');
+    expect(timeoutRes.switchedToOffline).toBe(true);
+    expect(sm.getStatus().activeBackend).toBe('offline-whisper');
+    expect(sm.getStatus().inFailover).toBe(true);
+    expect(sm.getStatus().lastFailoverDetail?.reason).toBe(
+      'Timed out after 10000ms',
+    );
+    sm.dispose();
+
+    // 3. Zero subject/tag hallucination when user speaks "Lecture 5E" with tag: null
+    const parsedStart = parseGeminiVoiceResponse(
+      '{"intent":"start","transcript":"timer start lecture 5E","title":"Lecture 5E","tag":null,"minutes":0,"reason":""}',
+      ALL_BUILTIN_TAGS,
+    );
+    expect(parsedStart).toEqual({
+      type: 'start',
+      lectureName: 'Lecture 5E',
+      transcript: 'timer start lecture 5E',
+    });
+    expect('subject' in parsedStart).toBe(false);
   });
 
   test('defaults to gemini-3.5-flash-lite, strips models/ prefix, and auto-migrates deprecated presets', async () => {

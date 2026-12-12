@@ -9,7 +9,7 @@
   min-height: 100vh;
   width: 100%;
   background: var(--bg-canvas);
-  overflow-x: hidden;
+  overflow-x: clip;
 }
 
 .app-rail {
@@ -2458,7 +2458,8 @@ textarea.input-field {
 
 .settings-nav {
   position: sticky;
-  top: 24px;
+  top: 20px;
+  align-self: start;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -3107,7 +3108,7 @@ textarea.input-field {
     margin-left: 0;
     padding-top: env(safe-area-inset-top, 0px);
     padding-bottom: calc(68px + env(safe-area-inset-bottom, 0px));
-    overflow-x: hidden;
+    overflow-x: clip;
   }
 
   .btn,
@@ -3218,57 +3219,63 @@ textarea.input-field {
   }
 }
 
-/* ── Hybrid Voice Settings UI ─────────────────────────────────────────────── */
-.voice-mode-group {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
-}
-
-.voice-mode-btn {
+/* ── Hybrid Voice Settings UI (Calm 2-Layer Layout) ──────────────────────── */
+.voice-card-stack {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-  padding: 9px 11px;
-  border-radius: 9px;
-  border: 1px solid var(--border-hairline);
-  background: var(--bg-surface);
-  color: var(--text-secondary);
-  text-align: left;
-  cursor: pointer;
-  transition: border-color 150ms var(--ease-ui), background 150ms var(--ease-ui), color 150ms var(--ease-ui);
+  gap: 12px;
 }
 
-.voice-mode-btn:hover {
-  border-color: var(--border-strong);
-  color: var(--text-primary);
-}
-
-.voice-mode-btn.active {
-  border-color: var(--accent-primary);
-  background: color-mix(in srgb, var(--accent-primary) 12%, var(--bg-surface));
-  color: var(--text-primary);
-}
-
-.voice-mode-btn strong {
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.voice-mode-btn span {
-  font-size: 11px;
-  color: var(--text-muted);
-}
-
-.voice-gemini-card {
+.voice-section-box {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 12px 14px;
+  padding: 13px 15px;
   border-radius: 10px;
   border: 1px solid var(--border-hairline);
   background: var(--bg-surface);
+}
+
+.voice-gemini-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.voice-compact-segmented {
+  display: inline-grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  border-radius: 9px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  width: 100%;
+}
+
+.voice-compact-seg-btn {
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 140ms var(--ease-ui), color 140ms var(--ease-ui), border-color 140ms var(--ease-ui);
+}
+
+.voice-compact-seg-btn:hover {
+  color: var(--text-primary);
+}
+
+.voice-compact-seg-btn.active {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+  font-weight: 600;
 }
 
 .voice-gemini-card-top {
@@ -3307,10 +3314,4 @@ textarea.input-field {
   border-radius: 9px;
   border: 1px solid var(--border-hairline);
   background: var(--bg-surface);
-}
-
-@media (max-width: 640px) {
-  .voice-mode-group {
-    grid-template-columns: 1fr;
-  }
 }
