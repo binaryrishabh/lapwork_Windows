@@ -11,7 +11,9 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.removeAllListeners("global-shortcut"),
 
   saveSession: (session) => ipcRenderer.invoke("db:save-session", session),
-  getSessions: () => ipcRenderer.invoke("db:get-sessions"),
+  upsertSession: (session) => ipcRenderer.invoke("db:upsert-session", session),
+  getSessions: (includeDeleted = false) =>
+    ipcRenderer.invoke("db:get-sessions", includeDeleted),
   deleteSession: (id) => ipcRenderer.invoke("db:delete-session", id),
   getSessionsByDate: (date) =>
     ipcRenderer.invoke("db:get-sessions-by-date", date),

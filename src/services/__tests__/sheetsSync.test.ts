@@ -27,12 +27,18 @@ function createMemorySyncAdapter(deviceId = 'win-sync-test') {
     async getSessions() {
       return Array.from(sessions.values()).filter((s) => !s.deletedAt);
     },
+    async getAllSessionsIncludingDeleted() {
+      return Array.from(sessions.values());
+    },
     async getSessionsByDate(dateKey: string) {
       return Array.from(sessions.values()).filter(
         (s) => !s.deletedAt && s.date.startsWith(dateKey),
       );
     },
     async saveSession(session: StudySession) {
+      sessions.set(session.id, { ...session });
+    },
+    async upsertSession(session: StudySession) {
       sessions.set(session.id, { ...session });
     },
     async updateSession(id: string, patch: SessionUpdatePatch) {

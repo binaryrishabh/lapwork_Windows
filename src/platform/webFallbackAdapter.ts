@@ -62,6 +62,15 @@ export const webFallbackAdapter: PlatformAdapter = {
       });
   },
 
+  async getAllSessionsIncludingDeleted(): Promise<StudySession[]> {
+    const all = readJson<StudySession[]>(SESSIONS_KEY, []);
+    return all.sort((a, b) => {
+      const dateCmp = (b.date || '').localeCompare(a.date || '');
+      if (dateCmp !== 0) return dateCmp;
+      return (b.createdAt || '').localeCompare(a.createdAt || '');
+    });
+  },
+
   async getSessionsByDate(dateKey: string): Promise<StudySession[]> {
     const all = readJson<StudySession[]>(SESSIONS_KEY, []);
     return all
@@ -70,6 +79,17 @@ export const webFallbackAdapter: PlatformAdapter = {
   },
 
   async saveSession(session: StudySession): Promise<void> {
+    const all = readJson<StudySession[]>(SESSIONS_KEY, []);
+    const idx = all.findIndex((s) => s.id === session.id);
+    if (idx >= 0) {
+      all[idx] = session;
+    } else {
+      all.push(session);
+    }
+    writeJson(SESSIONS_KEY, all);
+  },
+
+  async upsertSession(session: StudySession): Promise<void> {
     const all = readJson<StudySession[]>(SESSIONS_KEY, []);
     const idx = all.findIndex((s) => s.id === session.id);
     if (idx >= 0) {

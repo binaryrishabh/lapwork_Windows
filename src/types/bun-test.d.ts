@@ -17,6 +17,7 @@ declare module 'bun:test' {
     toBeLessThan(expected: number): void;
     toHaveLength(expected: number): void;
     toContain(expected: unknown): void;
+    toMatch(expected: RegExp | string): void;
     not: Matchers<T>;
   }
 

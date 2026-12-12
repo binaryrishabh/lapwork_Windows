@@ -45,6 +45,8 @@ function App() {
   const flushPendingSheetSyncs = useStudyStore(
     (s) => s.flushPendingSheetSyncs,
   );
+  const connectCloudSync = useStudyStore((s) => s.connectCloudSync);
+  const disconnectCloudSync = useStudyStore((s) => s.disconnectCloudSync);
 
   const [showCloseDialog, setShowCloseDialog] = useState(false);
   const [updateBanner, setUpdateBanner] = useState<UpdateBannerState | null>(
@@ -54,7 +56,7 @@ function App() {
   const activeTimerRef = useRef(activeTimer);
   activeTimerRef.current = activeTimer;
 
-  // Hydrate SQLite / fallback state on mount and flush pending Sheets syncs if configured
+  // Hydrate SQLite / fallback state on mount and start configured sync clients
   useEffect(() => {
     let active = true;
     void hydrate().then(() => {
@@ -68,11 +70,19 @@ function App() {
       ) {
         void st.flushPendingSheetSyncs();
       }
+      if (
+        st.settings.firebase_sync_enabled === 'true' &&
+        st.settings.firebase_config_json &&
+        st.settings.firebase_room_id
+      ) {
+        void st.connectCloudSync();
+      }
     });
     return () => {
       active = false;
+      void disconnectCloudSync();
     };
-  }, [hydrate]);
+  }, [hydrate, connectCloudSync, disconnectCloudSync]);
 
   // Retry pending Google Sheets syncs on network reconnect & every 5 minutes when pending
   useEffect(() => {

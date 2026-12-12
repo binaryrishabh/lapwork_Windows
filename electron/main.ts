@@ -454,99 +454,115 @@ function querySessions(
   }
 }
 
+function upsertSessionRecord(session: any) {
+  if (!db) return { success: false, error: "Database not initialized" };
+  try {
+    const nowIso = new Date().toISOString();
+    const totalMs = Math.round(session.totalMs ?? session.total_ms ?? 0);
+    const rawMs =
+      session.rawMs !== undefined
+        ? Math.round(session.rawMs)
+        : session.raw_ms !== undefined
+          ? Math.round(session.raw_ms)
+          : totalMs;
+    const subtractedMs = Math.round(
+      session.subtractedMs ?? session.subtracted_ms ?? 0,
+    );
+
+    db.run("BEGIN TRANSACTION");
+    if (Array.isArray(session.laps)) {
+      db.run("DELETE FROM laps WHERE session_id = ?", [session.id]);
+    }
+    if (Array.isArray(session.distractions)) {
+      db.run("DELETE FROM distractions WHERE session_id = ?", [session.id]);
+    }
+
+    db.run(
+      `INSERT OR REPLACE INTO sessions (
+        id, name, subject, date, started_at, ended_at,
+        raw_ms, subtracted_ms, total_ms, note,
+        created_at, updated_at, deleted_at, sync_status, device_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        session.id,
+        session.name || "Untitled Session",
+        session.subject || "General",
+        session.date,
+        session.startedAt ?? session.started_at ?? "",
+        session.endedAt ?? session.ended_at ?? "",
+        rawMs,
+        subtractedMs,
+        totalMs,
+        session.note || "",
+        session.createdAt || session.created_at || nowIso,
+        session.updatedAt || session.updated_at || nowIso,
+        session.deletedAt ?? session.deleted_at ?? null,
+        session.syncStatus ?? session.sync_status ?? "pending",
+        session.deviceId ?? session.device_id ?? "",
+      ],
+    );
+
+    for (const lap of session.laps || []) {
+      db.run(
+        `INSERT OR REPLACE INTO laps (id, session_id, number, lap_time_ms, split_ms, note, flagged, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          lap.id,
+          session.id,
+          lap.number,
+          Math.round(lap.time || 0),
+          Math.round(lap.split || 0),
+          lap.note || "",
+          lap.flagged ? 1 : 0,
+          lap.timestamp,
+        ],
+      );
+    }
+    for (const d of session.distractions || []) {
+      db.run(
+        `INSERT OR REPLACE INTO distractions (id, session_id, name, start_ms, duration_ms, note, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [
+          d.id,
+          session.id,
+          d.name || "",
+          Math.round(d.startMs || 0),
+          Math.round(d.durationMs || 0),
+          d.note || "",
+          d.timestamp,
+        ],
+      );
+    }
+    db.run("COMMIT");
+    saveDatabase();
+    return { success: true };
+  } catch (error: any) {
+    try {
+      db.run("ROLLBACK");
+    } catch {}
+    return { success: false, error: error.message };
+  }
+}
+
 // ===== IPC HANDLERS =====
 function setupIpcHandlers() {
   ipcMain.handle("db:save-session", async (_event, session: any) => {
-    if (!db) return { success: false, error: "Database not initialized" };
-    try {
-      const nowIso = new Date().toISOString();
-      const totalMs = Math.round(session.totalMs ?? session.total_ms ?? 0);
-      const rawMs =
-        session.rawMs !== undefined
-          ? Math.round(session.rawMs)
-          : session.raw_ms !== undefined
-            ? Math.round(session.raw_ms)
-            : totalMs;
-      const subtractedMs = Math.round(
-        session.subtractedMs ?? session.subtracted_ms ?? 0,
-      );
-
-      db.run("BEGIN TRANSACTION");
-      db.run("DELETE FROM laps WHERE session_id = ?", [session.id]);
-      db.run("DELETE FROM distractions WHERE session_id = ?", [session.id]);
-      db.run(
-        `INSERT OR REPLACE INTO sessions (
-          id, name, subject, date, started_at, ended_at,
-          raw_ms, subtracted_ms, total_ms, note,
-          created_at, updated_at, deleted_at, sync_status, device_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          session.id,
-          session.name || "Untitled Session",
-          session.subject || "General",
-          session.date,
-          session.startedAt ?? session.started_at ?? "",
-          session.endedAt ?? session.ended_at ?? "",
-          rawMs,
-          subtractedMs,
-          totalMs,
-          session.note || "",
-          session.createdAt || session.created_at || nowIso,
-          session.updatedAt || session.updated_at || nowIso,
-          session.deletedAt ?? session.deleted_at ?? null,
-          session.syncStatus ?? session.sync_status ?? "pending",
-          session.deviceId ?? session.device_id ?? "",
-        ],
-      );
-
-      for (const lap of session.laps || []) {
-        db.run(
-          `INSERT OR REPLACE INTO laps (id, session_id, number, lap_time_ms, split_ms, note, flagged, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            lap.id,
-            session.id,
-            lap.number,
-            Math.round(lap.time || 0),
-            Math.round(lap.split || 0),
-            lap.note || "",
-            lap.flagged ? 1 : 0,
-            lap.timestamp,
-          ],
-        );
-      }
-      for (const d of session.distractions || []) {
-        db.run(
-          `INSERT OR REPLACE INTO distractions (id, session_id, name, start_ms, duration_ms, note, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          [
-            d.id,
-            session.id,
-            d.name || "",
-            Math.round(d.startMs || 0),
-            Math.round(d.durationMs || 0),
-            d.note || "",
-            d.timestamp,
-          ],
-        );
-      }
-      db.run("COMMIT");
-      saveDatabase();
-      return { success: true };
-    } catch (error: any) {
-      try {
-        db.run("ROLLBACK");
-      } catch {}
-      return { success: false, error: error.message };
-    }
+    return upsertSessionRecord(session);
   });
 
-  ipcMain.handle("db:get-sessions", () => {
-    return querySessions(
-      "deleted_at IS NULL",
-      "date DESC, created_at DESC",
-      [],
-      "db:get-sessions",
-    );
+  ipcMain.handle("db:upsert-session", async (_event, session: any) => {
+    return upsertSessionRecord(session);
   });
+
+  ipcMain.handle(
+    "db:get-sessions",
+    (_event, includeDeleted: boolean = false) => {
+      return querySessions(
+        includeDeleted ? "1 = 1" : "deleted_at IS NULL",
+        "date DESC, created_at DESC",
+        [],
+        "db:get-sessions",
+      );
+    },
+  );
 
   ipcMain.handle("db:get-sessions-by-date", (_event, date: string) => {
     return querySessions(

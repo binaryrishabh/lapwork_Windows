@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useTheme } from './hooks/useTheme';
+import { generateSyncRoomId, parseFirebaseConfig } from './services/syncConflict';
 import {
   DEFAULT_WEEKDAY_GOAL_HOURS,
   DEFAULT_WEEKEND_GOAL_HOURS,
@@ -27,10 +28,19 @@ function Settings() {
   const lastSheetsSyncError = useStudyStore((s) => s.lastSheetsSyncError);
   const pendingSheetDates = useStudyStore((s) => s.pendingSheetDates);
 
+  const cloudSyncStatus = useStudyStore((s) => s.cloudSyncStatus);
+  const cloudSyncError = useStudyStore((s) => s.cloudSyncError);
+  const lastCloudSyncAt = useStudyStore((s) => s.lastCloudSyncAt);
+
   const setSetting = useStudyStore((s) => s.setSetting);
   const testSheetsConnection = useStudyStore((s) => s.testSheetsConnection);
   const syncDateToSheetsNow = useStudyStore((s) => s.syncDateToSheetsNow);
   const syncRecentDaysToSheets = useStudyStore((s) => s.syncRecentDaysToSheets);
+  const connectCloudSync = useStudyStore((s) => s.connectCloudSync);
+  const disconnectCloudSync = useStudyStore((s) => s.disconnectCloudSync);
+  const syncNowWithCloud = useStudyStore((s) => s.syncNowWithCloud);
+  const pullFullCloudHistory = useStudyStore((s) => s.pullFullCloudHistory);
+  const testCloudSyncConnection = useStudyStore((s) => s.testCloudSyncConnection);
 
   const [weekdayGoal, setWeekdayGoal] = useState(
     settings.weekday_goal_hours ?? String(DEFAULT_WEEKDAY_GOAL_HOURS),
@@ -60,13 +70,20 @@ function Settings() {
     'test' | 'today' | 'week' | null
   >(null);
 
-  // Firebase Realtime Sync (Step 4 ready)
+  // Firebase Realtime Sync (Step 4)
+  const [firebaseEnabled, setFirebaseEnabled] = useState(
+    settings.firebase_sync_enabled === 'true',
+  );
   const [firebaseRoomId, setFirebaseRoomId] = useState(
     settings.firebase_room_id ?? '',
   );
+  const [showRoomKey, setShowRoomKey] = useState(false);
   const [firebaseConfig, setFirebaseConfig] = useState(
     settings.firebase_config_json ?? '',
   );
+  const [cloudBusyAction, setCloudBusyAction] = useState<
+    'save' | 'test' | 'sync' | 'pull' | null
+  >(null);
 
   useEffect(() => {
     setWeekdayGoal(
@@ -80,6 +97,7 @@ function Settings() {
     setSheetsUrl(settings.sheets_webhook_url ?? '');
     setSheetsSecret(settings.sheets_webhook_secret ?? '');
     setSheetsAutoSync(settings.sheets_auto_sync !== 'false');
+    setFirebaseEnabled(settings.firebase_sync_enabled === 'true');
     setFirebaseRoomId(settings.firebase_room_id ?? '');
     setFirebaseConfig(settings.firebase_config_json ?? '');
   }, [settings]);
@@ -170,14 +188,127 @@ function Settings() {
     }
   };
 
-  const handleSaveFirebaseConfig = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const persistFirebaseInputs = async (enabledOverride?: boolean) => {
+    const enabled = enabledOverride ?? firebaseEnabled;
+    await setSetting('firebase_sync_enabled', String(enabled));
     await setSetting('firebase_room_id', firebaseRoomId.trim());
     await setSetting('firebase_config_json', firebaseConfig.trim());
-    showToast('Firebase sync config saved to SQLite', 'success');
   };
 
-  const isBusy = sheetsBusyAction !== null || sheetsSyncStatus === 'syncing';
+  const handleToggleFirebaseEnabled = async (checked: boolean) => {
+    setFirebaseEnabled(checked);
+    await persistFirebaseInputs(checked);
+    if (checked) {
+      await connectCloudSync();
+    } else {
+      await disconnectCloudSync();
+    }
+  };
+
+  const handleSaveFirebaseConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (firebaseConfig.trim() && !parseFirebaseConfig(firebaseConfig)) {
+      showToast(
+        'Invalid Firebase config — requires apiKey, projectId, and appId',
+        'error',
+      );
+      return;
+    }
+    setCloudBusyAction('save');
+    try {
+      await persistFirebaseInputs();
+      if (firebaseEnabled) {
+        await connectCloudSync();
+        showToast('Cloud sync saved & connected', 'success');
+      } else {
+        await disconnectCloudSync();
+        showToast('Cloud sync configuration saved', 'success');
+      }
+    } finally {
+      setCloudBusyAction(null);
+    }
+  };
+
+  const handleGenerateRoomKey = () => {
+    const generated = generateSyncRoomId();
+    setFirebaseRoomId(generated);
+    setShowRoomKey(true);
+    showToast('Generated new high-entropy Sync Room Key', 'info');
+  };
+
+  const handleCopyRoomKey = async () => {
+    const key = firebaseRoomId.trim();
+    if (!key) return;
+    try {
+      await navigator.clipboard.writeText(key);
+      showToast('Sync Room Key copied to clipboard', 'success');
+    } catch {
+      showToast('Copy failed — reveal key and copy manually', 'error');
+    }
+  };
+
+  const handleTestCloudSync = async () => {
+    setCloudBusyAction('test');
+    try {
+      await persistFirebaseInputs();
+      const res = await testCloudSyncConnection();
+      if (res.ok) {
+        showToast('Firestore connection verified!', 'success');
+      } else {
+        showToast(res.error || 'Firestore test failed', 'error');
+      }
+    } finally {
+      setCloudBusyAction(null);
+    }
+  };
+
+  const handleSyncCloudNow = async () => {
+    setCloudBusyAction('sync');
+    try {
+      await persistFirebaseInputs();
+      const res = await syncNowWithCloud();
+      if (res.ok) {
+        showToast('Cloud sync completed', 'success');
+      } else {
+        showToast(res.error || 'Cloud sync failed', 'error');
+      }
+    } finally {
+      setCloudBusyAction(null);
+    }
+  };
+
+  const handlePullFullHistory = async () => {
+    setCloudBusyAction('pull');
+    try {
+      await persistFirebaseInputs();
+      const res = await pullFullCloudHistory();
+      if (res.ok) {
+        showToast(
+          `Pulled cloud history (${res.count ?? 0} update${res.count === 1 ? '' : 's'} merged)`,
+          'success',
+        );
+      } else {
+        showToast(res.error || 'Full history pull failed', 'error');
+      }
+    } finally {
+      setCloudBusyAction(null);
+    }
+  };
+
+  const isSheetsBusy =
+    sheetsBusyAction !== null || sheetsSyncStatus === 'syncing';
+  const isCloudBusy = cloudBusyAction !== null;
+
+  const cloudStatusLabel =
+    cloudSyncStatus === 'connected'
+      ? 'Connected'
+      : cloudSyncStatus === 'connecting'
+        ? 'Connecting…'
+        : cloudSyncStatus === 'offline'
+          ? 'Offline'
+          : cloudSyncStatus === 'error'
+            ? 'Error'
+            : 'Not Configured';
 
   return (
     <div className="page-container settings-page">
@@ -185,7 +316,7 @@ function Settings() {
         <div>
           <h1 className="page-title">Settings</h1>
           <p className="page-subtitle">
-            Preferences, GATE daily study targets, and automated Google Sheets sync
+            Preferences, GATE daily targets, Google Sheets backup, and live cross-device sync
           </p>
         </div>
       </header>
@@ -287,137 +418,270 @@ function Settings() {
           </div>
         </form>
 
-        {/* Google Sheets Sync (Step 3 Live) */}
+        {/* Cloud Sync (Windows <-> Android via Firebase Firestore) */}
         <form
           className="surface-card settings-card"
-          onSubmit={handleSaveSheetsConfig}
+          onSubmit={handleSaveFirebaseConfig}
         >
           <div className="settings-card-header">
             <div>
-              <h2 className="card-heading">Google Sheets Daily Sync</h2>
+              <h2 className="card-heading">Cloud Sync (Windows ↔ Android)</h2>
               <p className="card-subheading">
-                Free Apps Script webhook · Local SQLite remains primary
+                Real-time active timer & last 30 days on Firebase Spark free plan
               </p>
             </div>
             <span
               className={`status-tag ${
-                sheetsSyncStatus === 'synced'
+                cloudSyncStatus === 'connected'
                   ? 'configured'
-                  : sheetsSyncStatus === 'error'
+                  : cloudSyncStatus === 'error' || cloudSyncStatus === 'offline'
                     ? 'error'
-                    : sheetsUrl.trim()
-                      ? 'configured'
-                      : ''
+                    : ''
               }`}
             >
-              {sheetsSyncStatus === 'unconfigured'
-                ? 'Not Configured'
-                : sheetsSyncStatus === 'syncing'
-                  ? 'Syncing…'
-                  : sheetsSyncStatus === 'synced'
-                    ? 'Synced'
-                    : sheetsSyncStatus === 'error'
-                      ? 'Retry Queued'
-                      : 'Ready'}
+              {cloudStatusLabel}
             </span>
           </div>
 
           <div className="settings-form-row">
-            <label className="settings-field">
-              <span>Apps Script Webhook URL</span>
+            <label className="settings-toggle-row">
+              <div>
+                <strong>Enable Real-Time Sync</strong>
+                <span>Bi-directional Firestore sync with local SQLite first</span>
+              </div>
               <input
-                type="url"
-                className="input-field mono"
-                value={sheetsUrl}
-                onChange={(e) => setSheetsUrl(e.target.value)}
-                placeholder="https://script.google.com/macros/s/.../exec"
+                type="checkbox"
+                checked={firebaseEnabled}
+                onChange={(e) => void handleToggleFirebaseEnabled(e.target.checked)}
               />
             </label>
 
             <label className="settings-field">
-              <span>Shared Secret (Optional)</span>
+              <span>Firebase Config JSON</span>
+              <textarea
+                rows={4}
+                className="input-field mono"
+                value={firebaseConfig}
+                onChange={(e) => setFirebaseConfig(e.target.value)}
+                placeholder={'{\n  "apiKey": "...",\n  "projectId": "...",\n  "appId": "..."\n}'}
+              />
+            </label>
+
+            <label className="settings-field">
+              <span>Sync Room Key (min 16 chars)</span>
               <div className="secret-input-wrap">
                 <input
-                  type={showSecret ? 'text' : 'password'}
+                  type={showRoomKey ? 'text' : 'password'}
                   className="input-field mono"
-                  value={sheetsSecret}
-                  onChange={(e) => setSheetsSecret(e.target.value)}
-                  placeholder="Matches SHARED_SECRET in Apps Script"
+                  value={firebaseRoomId}
+                  onChange={(e) => setFirebaseRoomId(e.target.value)}
+                  placeholder="lw-..."
                 />
                 <button
                   type="button"
                   className="btn btn-sm btn-ghost"
-                  onClick={() => setShowSecret((v) => !v)}
+                  onClick={() => setShowRoomKey((v) => !v)}
                 >
-                  {showSecret ? 'Hide' : 'Show'}
+                  {showRoomKey ? 'Hide' : 'Show'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-surface"
+                  onClick={handleGenerateRoomKey}
+                >
+                  Generate New Key
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-surface"
+                  disabled={!firebaseRoomId.trim()}
+                  onClick={() => void handleCopyRoomKey()}
+                >
+                  Copy Key
                 </button>
               </div>
-            </label>
-
-            <label className="settings-toggle-row">
-              <div>
-                <strong>Auto-sync on session save/edit</strong>
-                <span>Queues offline edits and pushes automatically</span>
-              </div>
-              <input
-                type="checkbox"
-                checked={sheetsAutoSync}
-                onChange={(e) => {
-                  const checked = e.target.checked;
-                  setSheetsAutoSync(checked);
-                  void setSetting('sheets_auto_sync', String(checked));
-                }}
-              />
             </label>
           </div>
 
           <div className="sheets-status-meta mono">
-            <span>Pending queue: {pendingSheetDates.length} day(s)</span>
+            <span>Status: {cloudStatusLabel}</span>
             <span>
               Last synced:{' '}
-              {lastSheetsSyncAt
-                ? new Date(lastSheetsSyncAt).toLocaleString('en-IN')
+              {lastCloudSyncAt
+                ? new Date(lastCloudSyncAt).toLocaleString('en-IN')
                 : 'Never'}
             </span>
           </div>
 
-          {lastSheetsSyncError && (
-            <div className="sheets-error-inline">{lastSheetsSyncError}</div>
+          {cloudSyncError && (
+            <div className="sheets-error-inline">{cloudSyncError}</div>
           )}
 
           <div className="settings-actions sheets-btn-row">
             <button
               type="button"
               className="btn btn-sm btn-surface"
-              disabled={isBusy || !sheetsUrl.trim()}
-              onClick={() => void handleTestSheets()}
+              disabled={isCloudBusy || !firebaseConfig.trim() || !firebaseRoomId.trim()}
+              onClick={() => void handleTestCloudSync()}
             >
-              {sheetsBusyAction === 'test' ? 'Testing…' : 'Test Connection'}
+              {cloudBusyAction === 'test' ? 'Testing…' : 'Test Cloud Sync'}
             </button>
             <button
               type="button"
               className="btn btn-sm btn-surface"
-              disabled={isBusy || !sheetsUrl.trim()}
-              onClick={() => void handleSyncToday()}
+              disabled={isCloudBusy || !firebaseEnabled || !firebaseConfig.trim() || !firebaseRoomId.trim()}
+              onClick={() => void handleSyncCloudNow()}
             >
-              {sheetsBusyAction === 'today' ? 'Syncing…' : 'Sync Today Now'}
+              {cloudBusyAction === 'sync' ? 'Syncing…' : 'Sync Now'}
             </button>
             <button
               type="button"
               className="btn btn-sm btn-surface"
-              disabled={isBusy || !sheetsUrl.trim()}
-              onClick={() => void handleSyncWeek()}
+              disabled={isCloudBusy || !firebaseEnabled || !firebaseConfig.trim() || !firebaseRoomId.trim()}
+              onClick={() => void handlePullFullHistory()}
             >
-              {sheetsBusyAction === 'week' ? 'Syncing…' : 'Sync Last 7 Days'}
+              {cloudBusyAction === 'pull' ? 'Pulling…' : 'Pull Full History'}
             </button>
-            <button type="submit" className="btn btn-sm btn-running">
-              Save
+            <button
+              type="submit"
+              className="btn btn-sm btn-running"
+              disabled={isCloudBusy}
+            >
+              {cloudBusyAction === 'save' ? 'Saving…' : 'Save & Connect'}
             </button>
           </div>
         </form>
 
-        {/* Voice Control & Firebase Sync */}
+        {/* Right Stack: Google Sheets Sync + Voice Control */}
         <div className="settings-stack-col">
+          <form
+            className="surface-card settings-card"
+            onSubmit={handleSaveSheetsConfig}
+          >
+            <div className="settings-card-header">
+              <div>
+                <h2 className="card-heading">Google Sheets Daily Sync</h2>
+                <p className="card-subheading">
+                  Free Apps Script webhook · Local SQLite remains primary
+                </p>
+              </div>
+              <span
+                className={`status-tag ${
+                  sheetsSyncStatus === 'synced'
+                    ? 'configured'
+                    : sheetsSyncStatus === 'error'
+                      ? 'error'
+                      : sheetsUrl.trim()
+                        ? 'configured'
+                        : ''
+                }`}
+              >
+                {sheetsSyncStatus === 'unconfigured'
+                  ? 'Not Configured'
+                  : sheetsSyncStatus === 'syncing'
+                    ? 'Syncing…'
+                    : sheetsSyncStatus === 'synced'
+                      ? 'Synced'
+                      : sheetsSyncStatus === 'error'
+                        ? 'Retry Queued'
+                        : 'Ready'}
+              </span>
+            </div>
+
+            <div className="settings-form-row">
+              <label className="settings-field">
+                <span>Apps Script Webhook URL</span>
+                <input
+                  type="url"
+                  className="input-field mono"
+                  value={sheetsUrl}
+                  onChange={(e) => setSheetsUrl(e.target.value)}
+                  placeholder="https://script.google.com/macros/s/.../exec"
+                />
+              </label>
+
+              <label className="settings-field">
+                <span>Shared Secret (Optional)</span>
+                <div className="secret-input-wrap">
+                  <input
+                    type={showSecret ? 'text' : 'password'}
+                    className="input-field mono"
+                    value={sheetsSecret}
+                    onChange={(e) => setSheetsSecret(e.target.value)}
+                    placeholder="Matches SHARED_SECRET in Apps Script"
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => setShowSecret((v) => !v)}
+                  >
+                    {showSecret ? 'Hide' : 'Show'}
+                  </button>
+                </div>
+              </label>
+
+              <label className="settings-toggle-row">
+                <div>
+                  <strong>Auto-sync on session save/edit</strong>
+                  <span>Queues offline edits and pushes automatically</span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={sheetsAutoSync}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setSheetsAutoSync(checked);
+                    void setSetting('sheets_auto_sync', String(checked));
+                  }}
+                />
+              </label>
+            </div>
+
+            <div className="sheets-status-meta mono">
+              <span>Pending queue: {pendingSheetDates.length} day(s)</span>
+              <span>
+                Last synced:{' '}
+                {lastSheetsSyncAt
+                  ? new Date(lastSheetsSyncAt).toLocaleString('en-IN')
+                  : 'Never'}
+              </span>
+            </div>
+
+            {lastSheetsSyncError && (
+              <div className="sheets-error-inline">{lastSheetsSyncError}</div>
+            )}
+
+            <div className="settings-actions sheets-btn-row">
+              <button
+                type="button"
+                className="btn btn-sm btn-surface"
+                disabled={isSheetsBusy || !sheetsUrl.trim()}
+                onClick={() => void handleTestSheets()}
+              >
+                {sheetsBusyAction === 'test' ? 'Testing…' : 'Test Connection'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-surface"
+                disabled={isSheetsBusy || !sheetsUrl.trim()}
+                onClick={() => void handleSyncToday()}
+              >
+                {sheetsBusyAction === 'today' ? 'Syncing…' : 'Sync Today Now'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-surface"
+                disabled={isSheetsBusy || !sheetsUrl.trim()}
+                onClick={() => void handleSyncWeek()}
+              >
+                {sheetsBusyAction === 'week' ? 'Syncing…' : 'Sync Last 7 Days'}
+              </button>
+              <button type="submit" className="btn btn-sm btn-running">
+                Save
+              </button>
+            </div>
+          </form>
+
           <form className="surface-card settings-card" onSubmit={saveVoiceConfig}>
             <div className="settings-card-header">
               <div>
@@ -460,55 +724,6 @@ function Settings() {
             <div className="settings-actions">
               <button type="submit" className="btn btn-sm btn-surface">
                 Save Voice Config
-              </button>
-            </div>
-          </form>
-
-          <form
-            className="surface-card settings-card"
-            onSubmit={handleSaveFirebaseConfig}
-          >
-            <div className="settings-card-header">
-              <div>
-                <h2 className="card-heading">Firebase Realtime Sync (Step 4)</h2>
-                <p className="card-subheading">
-                  Cross-device active timer & session sync config
-                </p>
-              </div>
-              <span
-                className={`status-tag ${firebaseRoomId.trim() ? 'configured' : ''}`}
-              >
-                {firebaseRoomId.trim() ? 'Configured' : 'Not Configured'}
-              </span>
-            </div>
-
-            <div className="settings-form-row">
-              <label className="settings-field">
-                <span>Firebase Sync Room ID</span>
-                <input
-                  type="text"
-                  className="input-field mono"
-                  value={firebaseRoomId}
-                  onChange={(e) => setFirebaseRoomId(e.target.value)}
-                  placeholder="gate-cse-2027-main"
-                />
-              </label>
-
-              <label className="settings-field">
-                <span>Firebase Config JSON (Optional)</span>
-                <textarea
-                  rows={2}
-                  className="input-field mono"
-                  value={firebaseConfig}
-                  onChange={(e) => setFirebaseConfig(e.target.value)}
-                  placeholder='{"apiKey":"...","databaseURL":"..."}'
-                />
-              </label>
-            </div>
-
-            <div className="settings-actions">
-              <button type="submit" className="btn btn-sm btn-surface">
-                Save Firebase Config
               </button>
             </div>
           </form>

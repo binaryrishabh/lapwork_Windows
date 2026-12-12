@@ -28,7 +28,8 @@ export interface ElectronAPI {
   removeGlobalShortcutListener: () => void;
 
   saveSession: (session: Partial<StudySession> & { id: string; date: string; totalMs: number }) => Promise<IpcResult>;
-  getSessions: () => Promise<StudySession[]>;
+  upsertSession: (session: StudySession) => Promise<IpcResult>;
+  getSessions: (includeDeleted?: boolean) => Promise<StudySession[]>;
   deleteSession: (id: string) => Promise<IpcResult>;
   getSessionsByDate: (date: string) => Promise<StudySession[]>;
   updateSession: (id: string, patch: SessionUpdatePatch) => Promise<IpcResult>;

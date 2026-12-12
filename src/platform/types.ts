@@ -6,8 +6,10 @@ import type {
 
 export interface PlatformAdapter {
   getSessions(): Promise<StudySession[]>;
+  getAllSessionsIncludingDeleted(): Promise<StudySession[]>;
   getSessionsByDate(dateKey: string): Promise<StudySession[]>;
   saveSession(session: StudySession): Promise<void>;
+  upsertSession(session: StudySession): Promise<void>;
   updateSession(id: string, patch: SessionUpdatePatch): Promise<void>;
   softDeleteSession(id: string): Promise<void>;
   markSessionsSynced(ids: string[]): Promise<void>;

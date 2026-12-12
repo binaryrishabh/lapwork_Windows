@@ -1818,10 +1818,12 @@ textarea.input-field {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-wrap: wrap;
 }
 
 .secret-input-wrap .input-field {
   flex: 1;
+  min-width: 140px;
 }
 
 .sheets-status-meta {

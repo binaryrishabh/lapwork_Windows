@@ -51,6 +51,9 @@ function Stopwatch() {
   const lastSheetsSyncAt = useStudyStore((s) => s.lastSheetsSyncAt);
   const lastSheetsSyncError = useStudyStore((s) => s.lastSheetsSyncError);
   const pendingSheetDates = useStudyStore((s) => s.pendingSheetDates);
+  const cloudSyncStatus = useStudyStore((s) => s.cloudSyncStatus);
+  const cloudSyncError = useStudyStore((s) => s.cloudSyncError);
+  const lastCloudSyncAt = useStudyStore((s) => s.lastCloudSyncAt);
 
   const setLectureMeta = useStudyStore((s) => s.setLectureMeta);
   const setSetting = useStudyStore((s) => s.setSetting);
@@ -70,6 +73,7 @@ function Stopwatch() {
   const flushPendingSheetSyncs = useStudyStore(
     (s) => s.flushPendingSheetSyncs,
   );
+  const syncNowWithCloud = useStudyStore((s) => s.syncNowWithCloud);
 
   // Smooth rAF wall-clock tick for zero-drift display
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -428,6 +432,43 @@ function Stopwatch() {
           ? `Last synced: ${new Date(lastSheetsSyncAt).toLocaleString('en-IN')} · Click to sync today`
           : 'Click to sync today to Google Sheets';
 
+  const handleCloudPillClick = async () => {
+    if (cloudSyncStatus === 'error' || cloudSyncStatus === 'unconfigured') {
+      navigate('/settings');
+      return;
+    }
+    if (cloudSyncStatus === 'connecting') return;
+    const res = await syncNowWithCloud();
+    if (res.ok) {
+      showToast('Cloud sync complete', 'success');
+    } else {
+      showToast(res.error || 'Cloud sync failed', 'error');
+    }
+  };
+
+  const cloudPillLabel =
+    cloudSyncStatus === 'connected'
+      ? 'Live Sync'
+      : cloudSyncStatus === 'connecting'
+        ? 'Connecting…'
+        : cloudSyncStatus === 'offline'
+          ? 'Sync Offline'
+          : 'Sync Error';
+
+  const cloudPillVariant =
+    cloudSyncStatus === 'connected'
+      ? 'synced'
+      : cloudSyncStatus === 'connecting'
+        ? 'syncing'
+        : 'pending';
+
+  const cloudPillTitle =
+    cloudSyncStatus === 'error'
+      ? `${cloudSyncError || 'Cloud sync error'} · Click to open Settings`
+      : lastCloudSyncAt
+        ? `Live Firestore sync · Last: ${new Date(lastCloudSyncAt).toLocaleString('en-IN')} · Click to sync now`
+        : 'Live Firestore sync · Click to sync now';
+
   return (
     <div className="focus-layout">
       {/* Left 62% — Focus Canvas */}
@@ -441,6 +482,18 @@ function Stopwatch() {
               <span className="state-dot" />
               {stateLabel}
             </span>
+
+            {cloudSyncStatus !== 'unconfigured' && (
+              <button
+                type="button"
+                className={`meta-pill meta-pill-btn sync-pill variant-${cloudPillVariant}`}
+                onClick={() => void handleCloudPillClick()}
+                title={cloudPillTitle}
+              >
+                <span className={`sync-dot ${cloudPillVariant}`} />
+                {cloudPillLabel}
+              </button>
+            )}
 
             <button
               type="button"

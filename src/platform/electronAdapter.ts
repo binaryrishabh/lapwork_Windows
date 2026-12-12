@@ -22,7 +22,11 @@ function assertSuccess(
 
 export const electronAdapter: PlatformAdapter = {
   async getSessions(): Promise<StudySession[]> {
-    return window.electronAPI.getSessions();
+    return window.electronAPI.getSessions(false);
+  },
+
+  async getAllSessionsIncludingDeleted(): Promise<StudySession[]> {
+    return window.electronAPI.getSessions(true);
   },
 
   async getSessionsByDate(dateKey: string): Promise<StudySession[]> {
@@ -32,6 +36,11 @@ export const electronAdapter: PlatformAdapter = {
   async saveSession(session: StudySession): Promise<void> {
     const res = await window.electronAPI.saveSession(session);
     assertSuccess(res, 'db:save-session');
+  },
+
+  async upsertSession(session: StudySession): Promise<void> {
+    const res = await window.electronAPI.upsertSession(session);
+    assertSuccess(res, 'db:upsert-session');
   },
 
   async updateSession(id: string, patch: SessionUpdatePatch): Promise<void> {
