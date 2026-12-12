@@ -14,6 +14,7 @@ export const VOSK_MODEL_ZIP_URL =
   "https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip";
 
 const MIN_VALID_MODEL_BYTES = 10 * 1024 * 1024; // 10 MB sanity floor
+const PREFERRED_MODEL_PORT = 47831;
 
 export interface VoiceModelProgress {
   stage: "downloading" | "preparing" | "ready";
@@ -401,7 +402,14 @@ export async function startLocalModelServer(): Promise<string> {
       stream.pipe(res);
     });
 
-    server.on("error", (err) => {
+    let fellBackToEphemeral = false;
+
+    server.on("error", (err: NodeJS.ErrnoException) => {
+      if (err.code === "EADDRINUSE" && !fellBackToEphemeral) {
+        fellBackToEphemeral = true;
+        server.listen(0, "127.0.0.1");
+        return;
+      }
       if (modelHttpServer === server) {
         modelHttpServer = null;
         modelHttpPort = null;
@@ -409,7 +417,7 @@ export async function startLocalModelServer(): Promise<string> {
       reject(err);
     });
 
-    server.listen(0, "127.0.0.1", () => {
+    server.on("listening", () => {
       const addr = server.address();
       if (!addr || typeof addr === "string") {
         server.close();
@@ -420,6 +428,8 @@ export async function startLocalModelServer(): Promise<string> {
       modelHttpPort = addr.port;
       resolve(`http://127.0.0.1:${addr.port}/${VOSK_MODEL_ARCHIVE_NAME}`);
     });
+
+    server.listen(PREFERRED_MODEL_PORT, "127.0.0.1");
   });
 }
 

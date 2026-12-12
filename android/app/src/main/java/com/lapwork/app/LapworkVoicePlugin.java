@@ -32,6 +32,7 @@ import java.util.Locale;
 )
 public class LapworkVoicePlugin extends Plugin {
     private static final String VOICE_EVENT = "voiceEvent";
+    private static final long TTS_SAFETY_TIMEOUT_MS = 6000L;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private SpeechRecognizer speechRecognizer;
@@ -54,24 +55,51 @@ public class LapworkVoicePlugin extends Plugin {
         }
     };
 
+    private final Runnable ttsWatchdogRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (isTtsSpeaking) {
+                onTtsFinished();
+            }
+        }
+    };
+
     @PluginMethod
     public void startListening(PluginCall call) {
         if (getPermissionState("microphone") != PermissionState.GRANTED) {
             requestPermissionForAlias("microphone", call, "microphonePermsCallback");
             return;
         }
-        beginListening(call);
+        maybeRequestNotificationThenListen(call);
     }
 
     @PermissionCallback
     private void microphonePermsCallback(PluginCall call) {
         if (getPermissionState("microphone") == PermissionState.GRANTED) {
-            beginListening(call);
+            maybeRequestNotificationThenListen(call);
         } else {
             emitError("PERMISSION_DENIED", "Microphone permission is required for voice commands.");
             emitStatus("off", null);
             call.reject("Microphone permission denied");
         }
+    }
+
+    private void maybeRequestNotificationThenListen(PluginCall call) {
+        if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !askedNotificationPerm &&
+            getPermissionState("notifications") != PermissionState.GRANTED
+        ) {
+            askedNotificationPerm = true;
+            requestPermissionForAlias("notifications", call, "listeningNotificationPermsCallback");
+            return;
+        }
+        beginListening(call);
+    }
+
+    @PermissionCallback
+    private void listeningNotificationPermsCallback(PluginCall call) {
+        beginListening(call);
     }
 
     private void beginListening(PluginCall call) {
@@ -209,6 +237,7 @@ public class LapworkVoicePlugin extends Plugin {
             resumeListeningOnResume = false;
             consecutiveNoMatchCount = 0;
             mainHandler.removeCallbacks(restartRunnable);
+            mainHandler.removeCallbacks(ttsWatchdogRunnable);
             destroyRecognizer();
             emitStatus("off", null);
             call.resolve();
@@ -241,42 +270,56 @@ public class LapworkVoicePlugin extends Plugin {
         }
 
         tts = new TextToSpeech(getContext().getApplicationContext(), status -> {
-            if (status == TextToSpeech.SUCCESS && tts != null) {
-                int langRes = tts.setLanguage(new Locale("en", "IN"));
-                if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    tts.setLanguage(Locale.US);
-                }
-                tts.setSpeechRate(1.04f);
-                tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
-                    @Override
-                    public void onStart(String utteranceId) {
-                        isTtsSpeaking = true;
-                        mainHandler.post(() -> {
-                            mainHandler.removeCallbacks(restartRunnable);
-                            destroyRecognizer();
-                        });
+            mainHandler.post(() -> {
+                if (status == TextToSpeech.SUCCESS && tts != null) {
+                    int langRes = tts.setLanguage(new Locale("en", "IN"));
+                    if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                        tts.setLanguage(Locale.US);
                     }
+                    tts.setSpeechRate(1.04f);
+                    tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                        @Override
+                        public void onStart(String utteranceId) {
+                            mainHandler.post(() -> {
+                                isTtsSpeaking = true;
+                                mainHandler.removeCallbacks(restartRunnable);
+                                destroyRecognizer();
+                            });
+                        }
 
-                    @Override
-                    public void onDone(String utteranceId) {
-                        onTtsFinished();
-                    }
+                        @Override
+                        public void onDone(String utteranceId) {
+                            mainHandler.post(() -> onTtsFinished());
+                        }
 
-                    @Override
-                    public void onError(String utteranceId) {
-                        onTtsFinished();
+                        @Override
+                        public void onError(String utteranceId) {
+                            mainHandler.post(() -> onTtsFinished());
+                        }
+
+                        @Override
+                        public void onStop(String utteranceId, boolean interrupted) {
+                            mainHandler.post(() -> onTtsFinished());
+                        }
+                    });
+                    ttsReady = true;
+                    if (pendingTtsText != null) {
+                        String queued = pendingTtsText;
+                        pendingTtsText = null;
+                        performSpeak(queued);
                     }
-                });
-                ttsReady = true;
-                if (pendingTtsText != null) {
-                    String queued = pendingTtsText;
+                } else {
+                    ttsReady = false;
                     pendingTtsText = null;
-                    performSpeak(queued);
+                    try {
+                        if (tts != null) {
+                            tts.shutdown();
+                        }
+                    } catch (Exception ignored) {}
+                    tts = null;
+                    onTtsFinished();
                 }
-            } else {
-                ttsReady = false;
-                pendingTtsText = null;
-            }
+            });
         });
     }
 
@@ -287,14 +330,26 @@ public class LapworkVoicePlugin extends Plugin {
         }
         isTtsSpeaking = true;
         mainHandler.removeCallbacks(restartRunnable);
+        mainHandler.removeCallbacks(ttsWatchdogRunnable);
+        mainHandler.postDelayed(ttsWatchdogRunnable, TTS_SAFETY_TIMEOUT_MS);
         destroyRecognizer();
         Bundle params = new Bundle();
-        tts.speak(text, TextToSpeech.QUEUE_FLUSH, params, "lapwork_tts_" + System.currentTimeMillis());
+        int res = TextToSpeech.ERROR;
+        try {
+            res = tts.speak(text, TextToSpeech.QUEUE_FLUSH, params, "lapwork_tts_" + System.currentTimeMillis());
+        } catch (Exception ignored) {
+            res = TextToSpeech.ERROR;
+        }
+        if (res == TextToSpeech.ERROR) {
+            onTtsFinished();
+        }
     }
 
     private void onTtsFinished() {
+        mainHandler.removeCallbacks(ttsWatchdogRunnable);
         isTtsSpeaking = false;
         if (isListening) {
+            mainHandler.removeCallbacks(restartRunnable);
             mainHandler.postDelayed(restartRunnable, 500);
         }
     }
@@ -452,6 +507,7 @@ public class LapworkVoicePlugin extends Plugin {
         resumeListeningOnResume = false;
         isTtsSpeaking = false;
         mainHandler.removeCallbacks(restartRunnable);
+        mainHandler.removeCallbacks(ttsWatchdogRunnable);
         destroyRecognizer();
         if (tts != null) {
             try {

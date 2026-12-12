@@ -91,6 +91,9 @@ function Settings() {
   const [wakeStartup, setWakeStartup] = useState(
     settings.voice_wake_on_startup === 'true',
   );
+  const [voskMode, setVoskMode] = useState<'focused' | 'open'>(
+    settings.voice_vosk_mode === 'open' ? 'open' : 'focused',
+  );
   const [modelBusy, setModelBusy] = useState(false);
   const [voiceTestPhrase, setVoiceTestPhrase] = useState(
     'Timer minus 60 minutes',
@@ -151,6 +154,7 @@ function Settings() {
     if (settings.voice_wake_on_startup !== undefined) {
       setWakeStartup(settings.voice_wake_on_startup === 'true');
     }
+    setVoskMode(settings.voice_vosk_mode === 'open' ? 'open' : 'focused');
     setSheetsUrl(settings.sheets_webhook_url ?? '');
     setSheetsSecret(settings.sheets_webhook_secret ?? '');
     setSheetsAutoSync(settings.sheets_auto_sync !== 'false');
@@ -253,6 +257,7 @@ function Settings() {
     await setSetting('voice_wake_word', cleanWake);
     await setSetting('voice_tts_enabled', String(ttsEnabled));
     await setSetting('voice_mic_device_id', selectedMicId);
+    await setSetting('voice_vosk_mode', voskMode);
     if (voiceStatus === 'listening') {
       await startVoiceListening();
     }
@@ -262,6 +267,14 @@ function Settings() {
   const handleMicChange = async (nextId: string) => {
     setSelectedMicId(nextId);
     await setSetting('voice_mic_device_id', nextId);
+    if (voiceStatus === 'listening') {
+      await startVoiceListening();
+    }
+  };
+
+  const handleVoskModeChange = async (nextMode: 'focused' | 'open') => {
+    setVoskMode(nextMode);
+    await setSetting('voice_vosk_mode', nextMode);
     if (voiceStatus === 'listening') {
       await startVoiceListening();
     }
@@ -988,6 +1001,28 @@ function Settings() {
                   ))}
                 </select>
               </label>
+
+              {hasDesktopVosk && (
+                <label className="settings-field">
+                  <span>Voice Recognition Mode</span>
+                  <select
+                    className="input-field"
+                    value={voskMode}
+                    onChange={(e) =>
+                      void handleVoskModeChange(
+                        e.target.value === 'open' ? 'open' : 'focused',
+                      )
+                    }
+                  >
+                    <option value="focused">
+                      Focused Commands (High Accuracy · Default)
+                    </option>
+                    <option value="open">
+                      Open Dictation (Unconstrained Words)
+                    </option>
+                  </select>
+                </label>
+              )}
 
               {hasDesktopVosk && (
                 <div className="voice-model-row">

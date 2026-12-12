@@ -4,7 +4,7 @@ import {
   getTodayTotalMs,
   type StudyStoreState,
 } from '../store/useStudyStore';
-import { getLocalDateKey } from '../types/study';
+import { getLocalDateKey, type StudyTag } from '../types/study';
 import { formatMs } from '../utils/formatTime';
 import type { VoiceModelProgressPayload } from '../types/global';
 import { getLapworkVoicePlugin, isAndroidNative } from './androidBridge';
@@ -14,7 +14,11 @@ import {
   speakFeedback,
 } from './ttsService';
 import type { VoiceCommand } from './voiceCommandParser';
-import { getVoskVoiceEngine } from './voskVoiceEngine';
+import {
+  buildVoskGrammar,
+  getVoskVoiceEngine,
+  type VoskRecognitionMode,
+} from './voskVoiceEngine';
 
 export type VoiceStatus = 'off' | 'starting' | 'listening' | 'error';
 
@@ -33,7 +37,12 @@ export interface VoiceController {
   start: (
     wakeWord: string,
     onEvent: (ev: VoiceControllerEvent) => void,
-    options?: { extraTags?: string[]; deviceId?: string },
+    options?: {
+      extraTags?: string[];
+      deviceId?: string;
+      voskMode?: VoskRecognitionMode;
+      tags?: StudyTag[];
+    },
   ) => Promise<void>;
   stop: () => Promise<void>;
 }
@@ -432,9 +441,14 @@ class ElectronVoskSpeechController implements VoiceController {
   private startSequence = 0;
 
   async start(
-    _wakeWord: string,
+    wakeWord: string,
     onEvent: (ev: VoiceControllerEvent) => void,
-    options?: { extraTags?: string[]; deviceId?: string },
+    options?: {
+      extraTags?: string[];
+      deviceId?: string;
+      voskMode?: VoskRecognitionMode;
+      tags?: StudyTag[];
+    },
   ): Promise<void> {
     const api = window.electronAPI;
     if (!api?.voicePrepareModel) return;
@@ -475,10 +489,19 @@ class ElectronVoskSpeechController implements VoiceController {
         },
       });
 
+      const voskMode: VoskRecognitionMode =
+        options?.voskMode === 'open' ? 'open' : 'focused';
+      const grammarJson =
+        voskMode === 'focused'
+          ? buildVoskGrammar(wakeWord, options?.tags ?? [])
+          : undefined;
+
       await getVoskVoiceEngine().start(
         {
           modelUrl: prep.modelUrl,
           deviceId: options?.deviceId,
+          mode: voskMode,
+          grammarJson,
         },
         {
           onStatus: (status, locale) => {

@@ -17,6 +17,7 @@ import {
   resolveSessionMerge,
   shouldAcceptRemoteTimer,
 } from '../services/syncConflict';
+import { isSpeaking } from '../services/ttsService';
 import {
   parseVoiceTranscript,
   type VoiceCommand,
@@ -1479,6 +1480,8 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       {
         extraTags,
         deviceId: settings.voice_mic_device_id || undefined,
+        voskMode: settings.voice_vosk_mode === 'open' ? 'open' : 'focused',
+        tags: activeTags,
       },
     );
   },
@@ -1520,6 +1523,8 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       lastVoiceConfidence: options?.confidence ?? null,
     });
 
+    const suppressedByEcho = !options?.ignoreEchoSuppression && isSpeaking();
+
     const result = await executeVoiceCommand(command, get(), {
       ignoreEchoSuppression: options?.ignoreEchoSuppression,
     });
@@ -1532,6 +1537,13 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
           message: result.toastMessage,
           tone: result.tone,
         },
+      });
+    } else if (command.type === 'ignored' && !suppressedByEcho) {
+      set({
+        lastVoiceAction:
+          command.reason === 'unrecognized'
+            ? `Unrecognized: "${transcript.trim()}"`
+            : null,
       });
     }
 

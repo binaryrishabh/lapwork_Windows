@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { IconAlert, IconCheck, IconInfo } from './icons';
 
 export type ToastType = 'success' | 'error' | 'info';
@@ -20,18 +20,43 @@ export function showToast(message: string, type: ToastType = 'info'): void {
 
 const ToastContainer: React.FC = () => {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const activeToastsRef = useRef<ToastItem[]>([]);
+  const timersRef = useRef<Map<number, number>>(new Map());
 
   const addToast = useCallback((toast: ToastItem) => {
-    setToasts((prev) => [...prev.slice(-3), toast]);
-    window.setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== toast.id));
+    const existing = activeToastsRef.current.find(
+      (t) => t.message === toast.message && t.type === toast.type,
+    );
+    const targetId = existing ? existing.id : toast.id;
+
+    if (existing) {
+      const prevTimer = timersRef.current.get(targetId);
+      if (prevTimer !== undefined) {
+        window.clearTimeout(prevTimer);
+      }
+    } else {
+      const next = [...activeToastsRef.current.slice(-3), toast];
+      activeToastsRef.current = next;
+      setToasts(next);
+    }
+
+    const timer = window.setTimeout(() => {
+      timersRef.current.delete(targetId);
+      const filtered = activeToastsRef.current.filter((t) => t.id !== targetId);
+      activeToastsRef.current = filtered;
+      setToasts(filtered);
     }, 3000);
+    timersRef.current.set(targetId, timer);
   }, []);
 
   useEffect(() => {
     addToastFn = addToast;
     return () => {
       addToastFn = null;
+      for (const timerId of timersRef.current.values()) {
+        window.clearTimeout(timerId);
+      }
+      timersRef.current.clear();
     };
   }, [addToast]);
 

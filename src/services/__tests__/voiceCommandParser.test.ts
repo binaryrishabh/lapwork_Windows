@@ -18,6 +18,7 @@ import {
 } from '../ttsService';
 import { parseVoiceTranscript } from '../voiceCommandParser';
 import { executeVoiceCommand } from '../voiceService';
+import { buildVoskGrammar, stripVoskUnknownTokens } from '../voskVoiceEngine';
 
 function createMemoryVoiceAdapter(deviceId = 'win-voice-test') {
   const sessions = new Map<string, StudySession>();
@@ -471,5 +472,73 @@ describe('Voice Command Parser & Executor', () => {
         g.SpeechSynthesisUtterance = prevUtterance;
       }
     }
+  });
+
+  test('7. Android/natural voice phrases, negative numbers, stop/end, and background rejection parse cleanly', async () => {
+    expect(parseVoiceTranscript('timer stop')).toEqual({ type: 'save' });
+    expect(parseVoiceTranscript('Timer end')).toEqual({ type: 'save' });
+    expect(parseVoiceTranscript('Timer -5 minutes')).toEqual({
+      type: 'subtract',
+      minutes: 5,
+    });
+    expect(parseVoiceTranscript('Timer, pause now')).toEqual({ type: 'pause' });
+    expect(parseVoiceTranscript('Timer save session')).toEqual({
+      type: 'save',
+    });
+    expect(parseVoiceTranscript('Timer resume please')).toEqual({
+      type: 'resume',
+    });
+    expect(parseVoiceTranscript('Timer check status')).toEqual({
+      type: 'total',
+    });
+    expect(parseVoiceTranscript("Timer's pause")).toEqual({ type: 'pause' });
+    expect(parseVoiceTranscript('okay timer minus 10 minutes')).toEqual({
+      type: 'subtract',
+      minutes: 10,
+    });
+
+    const lecture = parseVoiceTranscript(
+      'the timer interrupts the CPU every 10 milliseconds',
+    );
+    expect(lecture.type).toBe('ignored');
+    if (lecture.type === 'ignored') {
+      expect(lecture.reason).toBe('no-wake-word');
+    }
+
+    // Verify unrecognized explicit wake command sets lastVoiceAction hint
+    resetTtsSuppression();
+    await useStudyStore
+      .getState()
+      .processVoiceTranscript('Timer frobnicate xyz', {
+        ignoreEchoSuppression: true,
+      });
+    expect(useStudyStore.getState().lastVoiceAction).toBe(
+      'Unrecognized: "Timer frobnicate xyz"',
+    );
+  });
+
+  test('8. buildVoskGrammar and stripVoskUnknownTokens sanitize grammar and transcripts', () => {
+    const rawJson = buildVoskGrammar('Timer', [
+      { code: 'ML-101', label: 'Machine Learning', colorToken: 'subject-em' },
+    ]);
+    const list = JSON.parse(rawJson) as string[];
+    expect(Array.isArray(list)).toBe(true);
+    expect(list[list.length - 1]).toBe('[unk]');
+    expect(list).toContain('timer');
+    expect(list).toContain('pause');
+    expect(list).toContain('stop');
+    expect(list).toContain('fifteen');
+    expect(list).toContain('machine learning');
+    expect(list).toContain('deep');
+    expect(list).toContain('work');
+
+    for (const item of list.slice(0, -1)) {
+      expect(item).toMatch(/^[a-z]+(?: [a-z]+)*$/);
+    }
+
+    expect(stripVoskUnknownTokens('[unk] timer [unk] pause <unk>')).toBe(
+      'timer pause',
+    );
+    expect(stripVoskUnknownTokens('  [unk]   <unk>  ')).toBe('');
   });
 });

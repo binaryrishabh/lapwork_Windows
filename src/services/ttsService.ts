@@ -62,17 +62,32 @@ export function speakFeedback(
   const clean = (text || '').trim();
   if (!enabled || !clean) return false;
 
-  const estimatedSpeechMs = Math.min(8000, Math.max(1200, clean.length * 65));
-  suppressVoiceForMs(estimatedSpeechMs + TAIL_BUFFER_MS, nowMs);
-
   if (isAndroidNative()) {
+    // LapworkVoicePlugin destroys SpeechRecognizer during TTS playback and restarts after onDone(),
+    // so Android must NOT apply the long 2–8.8s JS speech duration window.
+    speakingNow = true;
+    clearSafetyTimer();
+    safetyTimeoutId = setTimeout(() => {
+      speakingNow = false;
+      safetyTimeoutId = null;
+    }, Math.max(1, safetyTimeoutMs));
+
     void getLapworkVoicePlugin()
       .speak({ text: clean })
+      .then(() => {
+        clearSafetyTimer();
+        speakingNow = false;
+        suppressVoiceForMs(350);
+      })
       .catch(() => {
-        // Ignore Android TTS errors
+        clearSafetyTimer();
+        speakingNow = false;
       });
     return true;
   }
+
+  const estimatedSpeechMs = Math.min(8000, Math.max(1200, clean.length * 65));
+  suppressVoiceForMs(estimatedSpeechMs + TAIL_BUFFER_MS, nowMs);
 
   if (
     typeof window === 'undefined' ||

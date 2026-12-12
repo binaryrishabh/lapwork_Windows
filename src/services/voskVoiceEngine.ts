@@ -1,8 +1,14 @@
 import type { KaldiRecognizer, Model } from 'vosk-browser';
+import type { StudyTag } from '../types/study';
+import { ALL_BUILTIN_TAGS } from '../utils/subjects';
+
+export type VoskRecognitionMode = 'focused' | 'open';
 
 export interface VoskStartOptions {
   modelUrl: string;
   deviceId?: string;
+  mode?: VoskRecognitionMode;
+  grammarJson?: string;
 }
 
 export interface VoskVoiceCallbacks {
@@ -16,14 +22,247 @@ export interface VoskVoiceCallbacks {
   onError?: (message: string) => void;
 }
 
+const SPEECH_RMS_THRESHOLD = 0.012;
+const SILENCE_HANG_MS = 1400;
+
+export function stripVoskUnknownTokens(text: string): string {
+  return text
+    .replace(/(?:\[unk\]|<unk>)/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function addSanitizedGrammarText(tokens: Set<string>, raw: string): void {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/\[unk\]|<unk>/gi, ' ')
+    .replace(/[^a-z\s]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return;
+  tokens.add(cleaned);
+  for (const word of cleaned.split(' ')) {
+    if (word && word !== 'unk') {
+      tokens.add(word);
+    }
+  }
+}
+
+export function buildVoskGrammar(
+  wakeWord = 'timer',
+  customTags: ReadonlyArray<StudyTag> = [],
+): string {
+  const tokens = new Set<string>();
+  const cleanWake =
+    (wakeWord || 'timer')
+      .toLowerCase()
+      .replace(/[^a-z\s]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim() || 'timer';
+
+  // Wake word + resilient variants
+  addSanitizedGrammarText(tokens, cleanWake);
+  addSanitizedGrammarText(tokens, `${cleanWake}s`);
+  addSanitizedGrammarText(tokens, `hey ${cleanWake}`);
+  addSanitizedGrammarText(tokens, `ok ${cleanWake}`);
+  addSanitizedGrammarText(tokens, `okay ${cleanWake}`);
+  for (const w of ['timer', 'tymer', 'hey timer', 'ok timer', 'okay timer']) {
+    addSanitizedGrammarText(tokens, w);
+  }
+
+  // Command verbs & modifiers
+  const commandTokens = [
+    'start',
+    'begin',
+    'pause',
+    'hold',
+    'break',
+    'resume',
+    'continue',
+    'unpause',
+    'stop',
+    'end',
+    'save',
+    'finish',
+    'done',
+    'next',
+    'minus',
+    'subtract',
+    'remove',
+    'deduct',
+    'status',
+    'total',
+    'today',
+    'daily',
+    'minutes',
+    'minute',
+    'mins',
+    'min',
+    'hours',
+    'hour',
+    'half',
+    'quarter',
+    'now',
+    'please',
+    'session',
+    'lecture',
+    'lec',
+    'check',
+    'and',
+    'for',
+    'how',
+    'much',
+    'reset',
+    'an',
+    'a',
+    'save and next',
+    `${cleanWake} start`,
+    `${cleanWake} pause`,
+    `${cleanWake} resume`,
+    `${cleanWake} save`,
+    `${cleanWake} stop`,
+    `${cleanWake} end`,
+    `${cleanWake} next`,
+    `${cleanWake} status`,
+    `${cleanWake} total`,
+    `${cleanWake} minus`,
+    `${cleanWake} subtract`,
+  ];
+  for (const t of commandTokens) {
+    addSanitizedGrammarText(tokens, t);
+  }
+
+  // Number words & single-letter suffixes used in lecture/module codes
+  const numberAndLetterTokens = [
+    'zero',
+    'one',
+    'two',
+    'three',
+    'four',
+    'five',
+    'six',
+    'seven',
+    'eight',
+    'nine',
+    'ten',
+    'eleven',
+    'twelve',
+    'thirteen',
+    'fourteen',
+    'fifteen',
+    'sixteen',
+    'seventeen',
+    'eighteen',
+    'nineteen',
+    'twenty',
+    'thirty',
+    'forty',
+    'fifty',
+    'sixty',
+    'seventy',
+    'eighty',
+    'ninety',
+    'hundred',
+    'a',
+    'b',
+    'c',
+    'd',
+    'e',
+    'f',
+  ];
+  for (const t of numberAndLetterTokens) {
+    tokens.add(t);
+  }
+
+  // Built-in tags + user custom tags
+  for (const tag of [...ALL_BUILTIN_TAGS, ...customTags]) {
+    addSanitizedGrammarText(tokens, tag.code);
+    addSanitizedGrammarText(tokens, tag.label);
+  }
+
+  // Common study & focus topics
+  const studyTopics = [
+    'deep',
+    'work',
+    'coding',
+    'programming',
+    'reading',
+    'writing',
+    'planning',
+    'study',
+    'studying',
+    'revision',
+    'practice',
+    'notes',
+    'dsa',
+    'graphs',
+    'trees',
+    'dp',
+    'dynamic',
+    'system',
+    'design',
+    'mock',
+    'test',
+    'math',
+    'linear',
+    'algebra',
+    'logic',
+    'networks',
+    'compiler',
+    'operating',
+    'systems',
+    'database',
+    'databases',
+    'algorithms',
+    'data',
+    'structures',
+    'digital',
+    'aptitude',
+    'architecture',
+    'theory',
+    'computation',
+    'general',
+    'engineering',
+    'discrete',
+    'computer',
+    'organization',
+  ];
+  for (const t of studyTopics) {
+    tokens.add(t);
+  }
+
+  tokens.delete('[unk]');
+  tokens.delete('<unk>');
+  const grammarList = Array.from(tokens);
+  grammarList.push('[unk]');
+  return JSON.stringify(grammarList);
+}
+
 const WORKLET_PROCESSOR_CODE = `
 class LapworkMicProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.buffer = new Float32Array(4096);
+    this.offset = 0;
+  }
   process(inputs) {
     const input = inputs && inputs[0];
     const channel = input && input[0];
     if (channel && channel.length > 0) {
-      const copy = new Float32Array(channel);
-      this.port.postMessage(copy, [copy.buffer]);
+      let idx = 0;
+      while (idx < channel.length) {
+        const space = this.buffer.length - this.offset;
+        const count = Math.min(space, channel.length - idx);
+        this.buffer.set(channel.subarray(idx, idx + count), this.offset);
+        this.offset += count;
+        idx += count;
+        if (this.offset >= this.buffer.length) {
+          const out = this.buffer;
+          this.buffer = new Float32Array(4096);
+          this.offset = 0;
+          this.port.postMessage(out, [out.buffer]);
+        }
+      }
     }
     return true;
   }
@@ -170,6 +409,8 @@ class VoskVoiceEngine {
   private active = false;
   private callbacks: VoskVoiceCallbacks | null = null;
   private lastLevelEmitMs = 0;
+  private speechActive = false;
+  private lastSpeechAtMs = 0;
 
   isListening(): boolean {
     return this.active;
@@ -192,6 +433,8 @@ class VoskVoiceEngine {
     }
 
     this.callbacks = callbacks;
+    this.speechActive = false;
+    this.lastSpeechAtMs = 0;
     callbacks.onStatus?.('starting', 'en-IN');
 
     try {
@@ -200,7 +443,7 @@ class VoskVoiceEngine {
       const audioConstraints: MediaTrackConstraints = {
         echoCancellation: true,
         noiseSuppression: true,
-        autoGainControl: true,
+        autoGainControl: false,
         channelCount: 1,
         sampleRate: 16000,
       };
@@ -238,16 +481,27 @@ class VoskVoiceEngine {
       }
 
       const sampleRate = ctx.sampleRate || 16000;
-      const recognizer = new model.KaldiRecognizer(sampleRate);
+      const useGrammar = options.mode !== 'open' && Boolean(options.grammarJson);
+      let recognizer: KaldiRecognizer;
+      if (useGrammar && options.grammarJson) {
+        try {
+          recognizer = new model.KaldiRecognizer(sampleRate, options.grammarJson);
+        } catch {
+          recognizer = new model.KaldiRecognizer(sampleRate);
+        }
+      } else {
+        recognizer = new model.KaldiRecognizer(sampleRate);
+      }
       recognizer.setWords(true);
       this.recognizer = recognizer;
 
       recognizer.on('partialresult', (msg) => {
         if (!this.active || !('result' in msg) || !msg.result) return;
-        const partial =
+        const rawPartial =
           'partial' in msg.result && typeof msg.result.partial === 'string'
             ? msg.result.partial.trim()
             : '';
+        const partial = stripVoskUnknownTokens(rawPartial);
         if (partial) {
           this.callbacks?.onPartial?.(partial);
         }
@@ -255,22 +509,30 @@ class VoskVoiceEngine {
 
       recognizer.on('result', (msg) => {
         if (!this.active || !('result' in msg) || !msg.result) return;
-        const text =
+        const rawText =
           'text' in msg.result && typeof msg.result.text === 'string'
             ? msg.result.text.trim()
             : '';
+        const text = stripVoskUnknownTokens(rawText);
         if (!text) return;
 
         const words =
           'result' in msg.result && Array.isArray(msg.result.result)
             ? msg.result.result
             : undefined;
+        const recognizedWords = words
+          ? words.filter(
+              (w) =>
+                typeof w.word === 'string' &&
+                stripVoskUnknownTokens(w.word).length > 0,
+            )
+          : undefined;
         const avgConf =
-          words && words.length > 0
-            ? words.reduce(
+          recognizedWords && recognizedWords.length > 0
+            ? recognizedWords.reduce(
                 (sum, w) => sum + (typeof w.conf === 'number' ? w.conf : 1),
                 0,
-              ) / words.length
+              ) / recognizedWords.length
             : undefined;
         this.callbacks?.onResult?.(text, avgConf);
       });
@@ -295,22 +557,45 @@ class VoskVoiceEngine {
         if (!this.active || !this.recognizer) return;
 
         const now = Date.now();
+        let sumSq = 0;
+        for (let i = 0; i < samples.length; i++) {
+          const s = samples[i];
+          sumSq += s * s;
+        }
+        const rms = Math.sqrt(sumSq / Math.max(1, samples.length));
+
         if (now - this.lastLevelEmitMs >= 95) {
           this.lastLevelEmitMs = now;
-          let sumSq = 0;
-          for (let i = 0; i < samples.length; i++) {
-            const s = samples[i];
-            sumSq += s * s;
-          }
-          const rms = Math.sqrt(sumSq / Math.max(1, samples.length));
           const level = Math.min(100, Math.max(0, Math.round(rms * 320)));
           this.callbacks?.onLevel?.(level);
         }
 
-        try {
-          this.recognizer.acceptWaveformFloat(samples, sampleRate);
-        } catch {
-          // Ignore single chunk failure during teardown races
+        if (rms >= SPEECH_RMS_THRESHOLD) {
+          this.speechActive = true;
+          this.lastSpeechAtMs = now;
+          try {
+            this.recognizer.acceptWaveformFloat(samples, sampleRate);
+          } catch {
+            // Ignore single chunk failure during teardown races
+          }
+          return;
+        }
+
+        if (this.speechActive) {
+          if (now - this.lastSpeechAtMs <= SILENCE_HANG_MS) {
+            try {
+              this.recognizer.acceptWaveformFloat(samples, sampleRate);
+            } catch {
+              // Ignore single chunk failure during teardown races
+            }
+          } else {
+            this.speechActive = false;
+            try {
+              this.recognizer.retrieveFinalResult();
+            } catch {
+              // Ignore retrieveFinalResult failure during teardown races
+            }
+          }
         }
       };
 
@@ -370,6 +655,8 @@ class VoskVoiceEngine {
 
   async stop(options?: { silentStatus?: boolean }): Promise<void> {
     this.active = false;
+    this.speechActive = false;
+    this.lastSpeechAtMs = 0;
     const cb = this.callbacks;
 
     if (this.processorNode) {

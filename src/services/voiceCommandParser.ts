@@ -135,9 +135,61 @@ function normalizeText(input: string): string {
   return (input || '')
     .toLowerCase()
     .replace(/[’']/g, "'")
+    // Convert Google ASR hyphenated negatives like "-5" / "- 15" into "minus 5" before stripping punctuation
+    .replace(/(^|\s)[-–—−]\s*(\d+(?:\.\d+)?)\b/g, '$1minus $2')
     .replace(/[.,!?;:"()[\]{}–—-]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+const NATURAL_FILLER_TOKENS = new Set([
+  'now',
+  'please',
+  'the',
+  'my',
+  'a',
+  'an',
+  'timer',
+  'session',
+  'clock',
+  'focus',
+  'study',
+  'it',
+  'this',
+  'for',
+  'me',
+  'on',
+  'up',
+  'break',
+  'today',
+  'daily',
+  'check',
+  'current',
+  'time',
+]);
+
+function matchesRelaxedCommand(
+  remainder: string,
+  verbs: readonly string[],
+  exactPhrases: readonly string[] = [],
+): boolean {
+  if (exactPhrases.includes(remainder)) {
+    return true;
+  }
+  for (const verb of verbs) {
+    if (remainder === verb) {
+      return true;
+    }
+    if (remainder.startsWith(`${verb} `)) {
+      const trailing = remainder.slice(verb.length).trim();
+      if (!trailing) return true;
+      const tokens = trailing.split(' ').filter(Boolean);
+      if (tokens.length > 0 && tokens.every((tok) => NATURAL_FILLER_TOKENS.has(tok))) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function parseIntegerWordSequence(tokens: string[]): number | null {
@@ -388,7 +440,24 @@ export function parseVoiceTranscript(
 
   const normWake = normalizeText(wakeWord) || 'timer';
   const wakeVariants =
-    normWake === 'timer' ? ['timer', 'tymer'] : [normWake];
+    normWake === 'timer'
+      ? [
+          'hey timer',
+          'ok timer',
+          'okay timer',
+          "timer's",
+          'timers',
+          'timer',
+          'tymer',
+        ]
+      : [
+          `hey ${normWake}`,
+          `ok ${normWake}`,
+          `okay ${normWake}`,
+          `${normWake}'s`,
+          `${normWake}s`,
+          normWake,
+        ];
 
   let remainder: string | null = null;
   for (const w of wakeVariants) {
@@ -408,7 +477,7 @@ export function parseVoiceTranscript(
   // mentioning "timer" never false-triggers.
   if (remainder === null) {
     const commandVerbRe =
-      /^(?:start|begin|pause|hold|resume|continue|unpause|minus|subtract|remove|deduct|save|finish|done|next|total|daily|today|status)\b/;
+      /^(?:start|begin|pause|hold|break|take|resume|continue|unpause|minus|subtract|remove|deduct|save|finish|done|stop|end|next|total|daily|today|todays|today's|status|check|current|what|show)\b/;
     for (const w of wakeVariants) {
       const escapedWake = w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const boundaryRe = new RegExp(`(?:^|\\s)${escapedWake}\\s+(.+)$`);
@@ -431,40 +500,7 @@ export function parseVoiceTranscript(
     return { type: 'ignored', reason: 'unrecognized', raw };
   }
 
-  // Exact single/phrase intents
-  if (remainder === 'pause' || remainder === 'hold') {
-    return { type: 'pause' };
-  }
-
-  if (
-    remainder === 'resume' ||
-    remainder === 'continue' ||
-    remainder === 'unpause'
-  ) {
-    return { type: 'resume' };
-  }
-
-  if (
-    remainder === 'save and reset' ||
-    remainder === 'save' ||
-    remainder === 'finish' ||
-    remainder === 'done'
-  ) {
-    return { type: 'save' };
-  }
-
-  if (
-    remainder === 'total' ||
-    remainder === 'daily total' ||
-    remainder === 'today total' ||
-    remainder === "today's total" ||
-    remainder === 'how much today' ||
-    remainder === 'status'
-  ) {
-    return { type: 'total' };
-  }
-
-  // Next / Save and Start Next
+  // Check Next / Save and Start Next BEFORE relaxed Save so "save and start 3B" never matches Save!
   const nextPrefixes = [
     'save and start next',
     'save and start',
@@ -484,6 +520,54 @@ export function parseVoiceTranscript(
         ...(subject ? { subject } : {}),
       };
     }
+  }
+
+  // Pause / Hold / Break
+  if (
+    matchesRelaxedCommand(
+      remainder,
+      ['pause', 'hold', 'break'],
+      ['take a break'],
+    )
+  ) {
+    return { type: 'pause' };
+  }
+
+  // Resume / Continue / Unpause
+  if (matchesRelaxedCommand(remainder, ['resume', 'continue', 'unpause'])) {
+    return { type: 'resume' };
+  }
+
+  // Save / Finish / Done / Stop / End (never discards data)
+  if (
+    matchesRelaxedCommand(
+      remainder,
+      ['save', 'finish', 'done', 'stop', 'end'],
+      ['save and reset'],
+    )
+  ) {
+    return { type: 'save' };
+  }
+
+  // Total / Daily total / Status
+  if (
+    matchesRelaxedCommand(
+      remainder,
+      ['total', 'status', 'check status', 'current status', 'show status', 'show total'],
+      [
+        'daily total',
+        'today total',
+        "today's total",
+        'todays total',
+        'how much today',
+        'what is my status',
+        "what's my status",
+        'what is my total',
+        "what's today's total",
+      ],
+    )
+  ) {
+    return { type: 'total' };
   }
 
   // Start / Begin
