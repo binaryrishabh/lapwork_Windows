@@ -7,10 +7,12 @@ import {
   nativeImage,
   screen,
   dialog,
+  globalShortcut,
 } from "electron";
 import path from "path";
 import fs from "fs";
 import { autoUpdater } from "electron-updater";
+import { VoiceEngineManager } from "./voiceEngine";
 
 declare global {
   namespace Electron {
@@ -100,6 +102,11 @@ function safeSend(
   }
 }
 
+const voiceEngine = new VoiceEngineManager((event) => {
+  safeSend(mainWindow, "voice:event", event);
+  safeSend(miniWindow, "voice:event", event);
+});
+
 function getIconPath(): string {
   const ext = process.platform === "win32" ? "ico" : "png";
   const iconName = `icon.${ext}`;
@@ -117,7 +124,9 @@ function getIconPath(): string {
     // Fallback to resources root
     return path.join(process.resourcesPath, iconName);
   }
-  return path.join(__dirname, "..", "build", iconName);
+
+  // Use app.getAppPath() instead of __dirname to prevent Bun bundler hardcoding bugs
+  return path.join(app.getAppPath(), "build", iconName);
 }
 
 // ===== DATABASE FUNCTIONS =====
@@ -230,6 +239,53 @@ async function initDatabase() {
       duration_ms INTEGER NOT NULL DEFAULT 0, note TEXT DEFAULT '', timestamp TEXT NOT NULL
     )`);
 
+  // Non-destructive v3 column migrations on sessions
+  const existingColumns = new Set<string>();
+  const colStmt = db.prepare("PRAGMA table_info(sessions)");
+  try {
+    while (colStmt.step()) {
+      const row = colStmt.getAsObject();
+      if (typeof row.name === "string") {
+        existingColumns.add(row.name);
+      }
+    }
+  } finally {
+    colStmt.free();
+  }
+
+  const sessionMigrations: Array<[string, string]> = [
+    ["subject", "TEXT NOT NULL DEFAULT 'General'"],
+    ["started_at", "TEXT NOT NULL DEFAULT ''"],
+    ["ended_at", "TEXT NOT NULL DEFAULT ''"],
+    ["raw_ms", "INTEGER NOT NULL DEFAULT 0"],
+    ["subtracted_ms", "INTEGER NOT NULL DEFAULT 0"],
+    ["deleted_at", "TEXT DEFAULT NULL"],
+    ["sync_status", "TEXT NOT NULL DEFAULT 'pending'"],
+    ["device_id", "TEXT NOT NULL DEFAULT ''"],
+  ];
+
+  for (const [col, def] of sessionMigrations) {
+    if (!existingColumns.has(col)) {
+      db.run(`ALTER TABLE sessions ADD COLUMN ${col} ${def}`);
+    }
+  }
+
+  db.run(
+    "UPDATE sessions SET raw_ms = total_ms WHERE raw_ms = 0 AND total_ms > 0",
+  );
+
+  db.run(`CREATE TABLE IF NOT EXISTS app_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`);
+
+  db.run(`CREATE TABLE IF NOT EXISTS active_timer_state (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      payload TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`);
+
   saveDatabase();
 }
 
@@ -287,12 +343,16 @@ function updateTrayMenu() {
   if (!tray) return;
   const contextMenu = Menu.buildFromTemplate([
     {
-      label: isRunning ? "Stop Stopwatch" : "Start Stopwatch",
-      click: () => safeSend(mainWindow, "global-shortcut", "space"),
+      label: isRunning ? "Pause Study" : "Start / Resume Study",
+      click: () => safeSend(mainWindow, "global-shortcut", "toggle"),
     },
     {
-      label: "Add Lap",
-      click: () => safeSend(mainWindow, "global-shortcut", "l"),
+      label: "Subtract 15m",
+      click: () => safeSend(mainWindow, "global-shortcut", "subtract-15"),
+    },
+    {
+      label: "Save Session",
+      click: () => safeSend(mainWindow, "global-shortcut", "save"),
     },
     { type: "separator" },
     {
@@ -316,55 +376,287 @@ function updateTrayMenu() {
   tray.setContextMenu(contextMenu);
 }
 
+function mapSessionRow(s: Record<string, any>) {
+  const totalMs = Number(s.total_ms ?? 0);
+  const rawMs =
+    Number(s.raw_ms ?? 0) > 0 || totalMs === 0 ? Number(s.raw_ms ?? 0) : totalMs;
+  const session: Record<string, any> = {
+    ...s,
+    subject: typeof s.subject === "string" && s.subject ? s.subject : "General",
+    startedAt: typeof s.started_at === "string" ? s.started_at : "",
+    endedAt: typeof s.ended_at === "string" ? s.ended_at : "",
+    rawMs,
+    subtractedMs: Number(s.subtracted_ms ?? 0),
+    totalMs,
+    createdAt: typeof s.created_at === "string" ? s.created_at : "",
+    updatedAt: typeof s.updated_at === "string" ? s.updated_at : "",
+    deletedAt: s.deleted_at ?? null,
+    syncStatus: s.sync_status === "synced" ? "synced" : "pending",
+    deviceId: typeof s.device_id === "string" ? s.device_id : "",
+    laps: [] as any[],
+    distractions: [] as any[],
+  };
+
+  let lstmt: any = null;
+  let dstmt: any = null;
+  try {
+    lstmt = db.prepare(
+      "SELECT * FROM laps WHERE session_id = ? ORDER BY number ASC",
+    );
+    lstmt.bind([session.id]);
+    while (lstmt.step()) {
+      const l = lstmt.getAsObject();
+      session.laps.push({
+        ...l,
+        time: l.lap_time_ms,
+        split: l.split_ms,
+        flagged: l.flagged === 1,
+      });
+    }
+    dstmt = db.prepare(
+      "SELECT * FROM distractions WHERE session_id = ? ORDER BY start_ms ASC",
+    );
+    dstmt.bind([session.id]);
+    while (dstmt.step()) {
+      const d = dstmt.getAsObject();
+      session.distractions.push({
+        ...d,
+        startMs: d.start_ms,
+        durationMs: d.duration_ms,
+      });
+    }
+  } finally {
+    if (lstmt) lstmt.free();
+    if (dstmt) dstmt.free();
+  }
+
+  return session;
+}
+
+function querySessions(
+  whereClause: string,
+  orderClause: string,
+  params: any[] = [],
+  errorTag = "querySessions",
+) {
+  if (!db) return [];
+  let stmt: any = null;
+  try {
+    const sessions: any[] = [];
+    stmt = db.prepare(
+      `SELECT * FROM sessions WHERE ${whereClause} ORDER BY ${orderClause}`,
+    );
+    if (params.length > 0) {
+      stmt.bind(params);
+    }
+    while (stmt.step()) {
+      sessions.push(mapSessionRow(stmt.getAsObject()));
+    }
+    return sessions;
+  } catch (error: any) {
+    writeCrashLog(`${errorTag} failed: ${error?.stack || String(error)}`);
+    return [];
+  } finally {
+    if (stmt) stmt.free();
+  }
+}
+
+function upsertSessionRecord(session: any) {
+  if (!db) return { success: false, error: "Database not initialized" };
+  try {
+    const nowIso = new Date().toISOString();
+    const totalMs = Math.round(session.totalMs ?? session.total_ms ?? 0);
+    const rawMs =
+      session.rawMs !== undefined
+        ? Math.round(session.rawMs)
+        : session.raw_ms !== undefined
+          ? Math.round(session.raw_ms)
+          : totalMs;
+    const subtractedMs = Math.round(
+      session.subtractedMs ?? session.subtracted_ms ?? 0,
+    );
+
+    db.run("BEGIN TRANSACTION");
+    if (Array.isArray(session.laps)) {
+      db.run("DELETE FROM laps WHERE session_id = ?", [session.id]);
+    }
+    if (Array.isArray(session.distractions)) {
+      db.run("DELETE FROM distractions WHERE session_id = ?", [session.id]);
+    }
+
+    db.run(
+      `INSERT OR REPLACE INTO sessions (
+        id, name, subject, date, started_at, ended_at,
+        raw_ms, subtracted_ms, total_ms, note,
+        created_at, updated_at, deleted_at, sync_status, device_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        session.id,
+        session.name || "Untitled Session",
+        session.subject || "General",
+        session.date,
+        session.startedAt ?? session.started_at ?? "",
+        session.endedAt ?? session.ended_at ?? "",
+        rawMs,
+        subtractedMs,
+        totalMs,
+        session.note || "",
+        session.createdAt || session.created_at || nowIso,
+        session.updatedAt || session.updated_at || nowIso,
+        session.deletedAt ?? session.deleted_at ?? null,
+        session.syncStatus ?? session.sync_status ?? "pending",
+        session.deviceId ?? session.device_id ?? "",
+      ],
+    );
+
+    for (const lap of session.laps || []) {
+      db.run(
+        `INSERT OR REPLACE INTO laps (id, session_id, number, lap_time_ms, split_ms, note, flagged, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          lap.id,
+          session.id,
+          lap.number,
+          Math.round(lap.time || 0),
+          Math.round(lap.split || 0),
+          lap.note || "",
+          lap.flagged ? 1 : 0,
+          lap.timestamp,
+        ],
+      );
+    }
+    for (const d of session.distractions || []) {
+      db.run(
+        `INSERT OR REPLACE INTO distractions (id, session_id, name, start_ms, duration_ms, note, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [
+          d.id,
+          session.id,
+          d.name || "",
+          Math.round(d.startMs || 0),
+          Math.round(d.durationMs || 0),
+          d.note || "",
+          d.timestamp,
+        ],
+      );
+    }
+    db.run("COMMIT");
+    saveDatabase();
+    return { success: true };
+  } catch (error: any) {
+    try {
+      db.run("ROLLBACK");
+    } catch {}
+    return { success: false, error: error.message };
+  }
+}
+
 // ===== IPC HANDLERS =====
 function setupIpcHandlers() {
   ipcMain.handle("db:save-session", async (_event, session: any) => {
+    return upsertSessionRecord(session);
+  });
+
+  ipcMain.handle("db:upsert-session", async (_event, session: any) => {
+    return upsertSessionRecord(session);
+  });
+
+  ipcMain.handle(
+    "db:get-sessions",
+    (_event, includeDeleted: boolean = false) => {
+      return querySessions(
+        includeDeleted ? "1 = 1" : "deleted_at IS NULL",
+        "date DESC, created_at DESC",
+        [],
+        "db:get-sessions",
+      );
+    },
+  );
+
+  ipcMain.handle("db:get-sessions-by-date", (_event, date: string) => {
+    return querySessions(
+      "deleted_at IS NULL AND date LIKE ?",
+      "created_at DESC",
+      [date + "%"],
+      "db:get-sessions-by-date",
+    );
+  });
+
+  ipcMain.handle(
+    "db:update-session",
+    (_event, id: string, patch: Record<string, any> = {}) => {
+      if (!db) return { success: false, error: "Database not initialized" };
+      if (!id) return { success: false, error: "Missing session id" };
+      try {
+        const nowIso = new Date().toISOString();
+        const updates: string[] = [];
+        const params: any[] = [];
+
+        if (patch.name !== undefined) {
+          updates.push("name = ?");
+          params.push(String(patch.name));
+        }
+        if (patch.subject !== undefined) {
+          updates.push("subject = ?");
+          params.push(String(patch.subject));
+        }
+        if (patch.note !== undefined) {
+          updates.push("note = ?");
+          params.push(String(patch.note));
+        }
+        const totalMs = patch.totalMs ?? patch.total_ms;
+        if (totalMs !== undefined) {
+          updates.push("total_ms = ?");
+          params.push(Math.max(0, Math.round(Number(totalMs) || 0)));
+        }
+        const rawMs = patch.rawMs ?? patch.raw_ms;
+        if (rawMs !== undefined) {
+          updates.push("raw_ms = ?");
+          params.push(Math.max(0, Math.round(Number(rawMs) || 0)));
+        }
+        const subtractedMs = patch.subtractedMs ?? patch.subtracted_ms;
+        if (subtractedMs !== undefined) {
+          updates.push("subtracted_ms = ?");
+          params.push(Math.max(0, Math.round(Number(subtractedMs) || 0)));
+        }
+
+        updates.push("updated_at = ?");
+        params.push(nowIso);
+        updates.push("sync_status = 'pending'");
+        params.push(id);
+
+        db.run(
+          `UPDATE sessions SET ${updates.join(", ")} WHERE id = ?`,
+          params,
+        );
+        saveDatabase();
+        return { success: true };
+      } catch (error: any) {
+        return { success: false, error: error.message };
+      }
+    },
+  );
+
+  ipcMain.handle("db:soft-delete-session", (_event, id: string) => {
     if (!db) return { success: false, error: "Database not initialized" };
     try {
-      db.run("BEGIN TRANSACTION");
-      db.run("DELETE FROM laps WHERE session_id = ?", [session.id]);
-      db.run("DELETE FROM distractions WHERE session_id = ?", [session.id]);
+      const nowIso = new Date().toISOString();
       db.run(
-        `INSERT OR REPLACE INTO sessions (id, name, date, total_ms, note, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [
-          session.id,
-          session.name || "Untitled Session",
-          session.date,
-          Math.round(session.totalMs || 0),
-          session.note || "",
-          session.createdAt,
-          new Date().toISOString(),
-        ],
+        "UPDATE sessions SET deleted_at = ?, updated_at = ?, sync_status = 'pending' WHERE id = ?",
+        [nowIso, nowIso, id],
       );
+      saveDatabase();
+      return { success: true };
+    } catch (error: any) {
+      return { success: false, error: error.message };
+    }
+  });
 
-      for (const lap of session.laps || []) {
-        db.run(
-          `INSERT OR REPLACE INTO laps (id, session_id, number, lap_time_ms, split_ms, note, flagged, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            lap.id,
-            session.id,
-            lap.number,
-            Math.round(lap.time || 0),
-            Math.round(lap.split || 0),
-            lap.note || "",
-            lap.flagged ? 1 : 0,
-            lap.timestamp,
-          ],
-        );
-      }
-      for (const d of session.distractions || []) {
-        db.run(
-          `INSERT OR REPLACE INTO distractions (id, session_id, name, start_ms, duration_ms, note, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          [
-            d.id,
-            session.id,
-            d.name || "",
-            Math.round(d.startMs || 0),
-            Math.round(d.durationMs || 0),
-            d.note || "",
-            d.timestamp,
-          ],
-        );
+  ipcMain.handle("db:mark-sessions-synced", (_event, ids: string[]) => {
+    if (!db) return { success: false, error: "Database not initialized" };
+    if (!Array.isArray(ids) || ids.length === 0) return { success: true };
+    try {
+      db.run("BEGIN TRANSACTION");
+      for (const id of ids) {
+        db.run("UPDATE sessions SET sync_status = 'synced' WHERE id = ?", [id]);
       }
       db.run("COMMIT");
       saveDatabase();
@@ -377,87 +669,77 @@ function setupIpcHandlers() {
     }
   });
 
-  ipcMain.handle("db:get-sessions", () => {
-    if (!db) return [];
+  ipcMain.handle("settings:get-all", () => {
+    if (!db) return {};
     let stmt: any = null;
     try {
-      const sessions: any[] = [];
-      stmt = db.prepare("SELECT * FROM sessions ORDER BY date DESC");
+      const settings: Record<string, string> = {};
+      stmt = db.prepare("SELECT key, value FROM app_settings");
       while (stmt.step()) {
-        const s = stmt.getAsObject();
-        const session = {
-          ...s,
-          totalMs: s.total_ms,
-          laps: [],
-          distractions: [],
-        };
-        let lstmt: any = null,
-          dstmt: any = null;
-        try {
-          lstmt = db.prepare(
-            "SELECT * FROM laps WHERE session_id = ? ORDER BY number ASC",
-          );
-          lstmt.bind([session.id]);
-          while (lstmt.step()) {
-            const l = lstmt.getAsObject();
-            session.laps.push({
-              ...l,
-              time: l.lap_time_ms,
-              split: l.split_ms,
-              flagged: l.flagged === 1,
-            });
-          }
-          dstmt = db.prepare(
-            "SELECT * FROM distractions WHERE session_id = ? ORDER BY start_ms ASC",
-          );
-          dstmt.bind([session.id]);
-          while (dstmt.step()) {
-            const d = dstmt.getAsObject();
-            session.distractions.push({
-              ...d,
-              startMs: d.start_ms,
-              durationMs: d.duration_ms,
-            });
-          }
-        } finally {
-          if (lstmt) lstmt.free();
-          if (dstmt) dstmt.free();
+        const row = stmt.getAsObject();
+        if (typeof row.key === "string") {
+          settings[row.key] = String(row.value ?? "");
         }
-        sessions.push(session);
       }
-      return sessions;
+      return settings;
     } catch (error: any) {
-      writeCrashLog(`db:get-sessions failed: ${error.stack}`);
-      return [];
+      writeCrashLog(`settings:get-all failed: ${error?.stack || String(error)}`);
+      return {};
     } finally {
       if (stmt) stmt.free();
     }
   });
 
-  ipcMain.handle("db:get-sessions-by-date", (_event, date: string) => {
-    if (!db) return [];
-    const sessions: any[] = [];
+  ipcMain.handle("settings:set", (_event, key: string, value: string) => {
+    if (!db) return { success: false, error: "Database not initialized" };
+    try {
+      const nowIso = new Date().toISOString();
+      db.run(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)",
+        [String(key), String(value ?? ""), nowIso],
+      );
+      saveDatabase();
+      return { success: true };
+    } catch (error: any) {
+      return { success: false, error: error.message };
+    }
+  });
+
+  ipcMain.handle("timer-state:get", () => {
+    if (!db) return null;
     let stmt: any = null;
     try {
-      stmt = db.prepare(
-        "SELECT * FROM sessions WHERE date LIKE ? ORDER BY created_at DESC",
-      );
-      stmt.bind([date + "%"]);
-      while (stmt.step()) {
-        const s = stmt.getAsObject();
-        sessions.push({
-          ...s,
-          totalMs: s.total_ms,
-          laps: [],
-          distractions: [],
-        });
+      stmt = db.prepare("SELECT payload FROM active_timer_state WHERE id = 1");
+      if (stmt.step()) {
+        const row = stmt.getAsObject();
+        if (typeof row.payload === "string" && row.payload) {
+          return JSON.parse(row.payload);
+        }
       }
+      return null;
     } catch (error: any) {
-      writeCrashLog(`db:get-sessions-by-date failed: ${error.stack}`);
+      writeCrashLog(`timer-state:get failed: ${error?.stack || String(error)}`);
+      return null;
     } finally {
       if (stmt) stmt.free();
     }
-    return sessions;
+  });
+
+  ipcMain.handle("timer-state:save", (_event, payload: unknown) => {
+    if (!db) return { success: false, error: "Database not initialized" };
+    try {
+      const nowIso = new Date().toISOString();
+      const serialized =
+        typeof payload === "string" ? payload : JSON.stringify(payload);
+      db.run(
+        "INSERT OR REPLACE INTO active_timer_state (id, payload, updated_at) VALUES (1, ?, ?)",
+        [serialized, nowIso],
+      );
+      saveDatabase();
+      return { success: true };
+    } catch (error: any) {
+      return { success: false, error: error.message };
+    }
   });
 
   ipcMain.handle("get-is-running", () => isRunning);
@@ -482,28 +764,48 @@ function setupIpcHandlers() {
 
   ipcMain.on(
     "update-running-state",
-    (
-      _event,
-      running: boolean,
-      elapsedMs: number,
-      isDistracted: boolean,
-      distractionName: string,
-      distractionElapsed: number,
-    ) => {
-      const newRunning = !!running;
+    (_event, snapshotOrRunning: any, legacyElapsedMs?: number) => {
+      const payload =
+        snapshotOrRunning && typeof snapshotOrRunning === "object"
+          ? {
+              status:
+                snapshotOrRunning.status === "running" ||
+                snapshotOrRunning.status === "paused"
+                  ? snapshotOrRunning.status
+                  : "idle",
+              elapsedMs: Number.isFinite(snapshotOrRunning.elapsedMs)
+                ? snapshotOrRunning.elapsedMs
+                : 0,
+              lectureName:
+                typeof snapshotOrRunning.lectureName === "string"
+                  ? snapshotOrRunning.lectureName
+                  : "",
+              subject:
+                typeof snapshotOrRunning.subject === "string"
+                  ? snapshotOrRunning.subject
+                  : "General",
+              subtractedMs: Number.isFinite(snapshotOrRunning.subtractedMs)
+                ? snapshotOrRunning.subtractedMs
+                : 0,
+              receivedAt: Date.now(),
+            }
+          : {
+              status: snapshotOrRunning ? "running" : "idle",
+              elapsedMs: Number.isFinite(legacyElapsedMs)
+                ? (legacyElapsedMs as number)
+                : 0,
+              lectureName: "",
+              subject: "General",
+              subtractedMs: 0,
+              receivedAt: Date.now(),
+            };
+
+      const newRunning = payload.status === "running";
       if (newRunning !== isRunning) {
         isRunning = newRunning;
         updateTrayMenu();
       }
-      safeSend(miniWindow, "stopwatch-state-update", {
-        isRunning: newRunning,
-        elapsedMs: Number.isFinite(elapsedMs) ? elapsedMs : 0,
-        isDistracted: !!isDistracted,
-        distractionName: distractionName || "",
-        distractionElapsed: Number.isFinite(distractionElapsed)
-          ? distractionElapsed
-          : 0,
-      });
+      safeSend(miniWindow, "stopwatch-state-update", payload);
     },
   );
 
@@ -513,19 +815,22 @@ function setupIpcHandlers() {
   });
 
   ipcMain.on("mini-command", (_event, command: string) => {
-    safeSend(
-      mainWindow,
-      "global-shortcut",
-      command === "toggle"
-        ? "space"
-        : command === "d"
-          ? "d"
-          : command === "reset"
-            ? "ctrl+r"
-            : command === "save"
-              ? "ctrl+s"
-              : command,
-    );
+    const allowed = new Set([
+      "toggle",
+      "start",
+      "pause",
+      "subtract-15",
+      "save",
+    ]);
+    const normalized =
+      command === "space"
+        ? "toggle"
+        : command === "ctrl+s"
+          ? "save"
+          : command;
+    if (allowed.has(normalized)) {
+      safeSend(mainWindow, "global-shortcut", normalized);
+    }
   });
 
   ipcMain.handle("minimize-to-tray", () => {
@@ -606,8 +911,31 @@ function setupIpcHandlers() {
     if (miniWindow && !miniWindow.isDestroyed()) miniWindow.focus();
   });
 
+  ipcMain.handle(
+    "voice:start",
+    async (_event, options?: { wakeWord?: string }) => {
+      return voiceEngine.start(options);
+    },
+  );
+  ipcMain.handle("voice:stop", async () => {
+    return voiceEngine.stop();
+  });
+  ipcMain.handle("voice:status", () => {
+    return voiceEngine.getStatus();
+  });
+
   ipcMain.on("install-update-and-restart", () => {
     autoUpdater.quitAndInstall(false, true);
+  });
+
+  ipcMain.on("download-update", () => {
+    autoUpdater.downloadUpdate().catch((err) => {
+      console.warn("[UPDATER] Download failed:", err);
+      writeCrashLog(`Download update failed: ${err}`);
+      safeSend(mainWindow, "update-error", {
+        message: err.message || String(err),
+      });
+    });
   });
 }
 
@@ -651,12 +979,12 @@ async function createMiniWindow() {
   }
 
   const win = new BrowserWindow({
-    width: 220,
-    height: 200,
-    minWidth: 100,
-    minHeight: 22,
-    maxWidth: 320,
-    maxHeight: 350,
+    width: 320,
+    height: 112,
+    minWidth: 270,
+    minHeight: 96,
+    maxWidth: 420,
+    maxHeight: 160,
     frame: false,
     alwaysOnTop: true,
     skipTaskbar: true,
@@ -670,7 +998,7 @@ async function createMiniWindow() {
       preload: path.join(app.getAppPath(), "electron", "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false, // ← ADD THIS LINE
+      sandbox: false,
       backgroundThrottling: false,
       webSecurity: false,
       allowRunningInsecureContent: false,
@@ -693,7 +1021,7 @@ async function createMiniWindow() {
       screen.getCursorScreenPoint(),
     );
     const { x, y, width, height } = display.workArea;
-    win.setPosition(x + width - 300, y + height - 260);
+    win.setPosition(x + width - 344, y + height - 144);
     win.show();
     win.focus();
     safeSend(mainWindow, "get-stopwatch-state");
@@ -750,19 +1078,19 @@ function createWindow() {
     createMiniWindow();
     mainWindow?.hide();
   });
-  
+
   mainWindow.on("close", (event) => {
     if (!app.isQuitting) {
       event.preventDefault();
       safeSend(mainWindow, "before-close");
 
       // FORCE QUIT FALLBACK: If renderer is dead, force close after 3 seconds
-      setTimeout(() => {
-        if (!app.isQuitting) {
-          app.isQuitting = true;
-          app.quit();
-        }
-      }, 3000);
+      // setTimeout(() => {
+      //   if (!app.isQuitting) {
+      //     app.isQuitting = true;
+      //     app.quit();
+      //   }
+      // }, 3000);
     }
   });
 
@@ -797,10 +1125,18 @@ app.whenReady().then(async () => {
     createWindow();
     createTray();
 
+    try {
+      globalShortcut.register("CommandOrControl+Shift+V", () => {
+        safeSend(mainWindow, "voice:toggle-request");
+      });
+    } catch (err) {
+      console.warn("[HOTKEY] Failed to register Ctrl+Shift+V:", err);
+    }
+
     if (app.isPackaged) {
-      // ===== BULLETPROOF AUTO-UPDATER =====
-      autoUpdater.autoDownload = true;
-      autoUpdater.autoInstallOnAppQuit = true;
+      // --------------- AUTO-UPDATER ---------------------
+      autoUpdater.autoDownload = false;
+      autoUpdater.autoInstallOnAppQuit = false;
 
       autoUpdater.on("checking-for-update", () => {
         console.log("[UPDATER] Checking for updates...");
@@ -832,9 +1168,13 @@ app.whenReady().then(async () => {
       });
 
       // Initial check on launch
-      autoUpdater.checkForUpdates().catch((err) => {
-        console.warn("Update check failed:", err);
-      });
+      if (mainWindow) {
+        mainWindow.webContents.once("did-finish-load", () => {
+          autoUpdater.checkForUpdates().catch((err) => {
+            console.warn("Update check failed:", err);
+          });
+        });
+      }
 
       // Re-check every 3 hours (so ignored prompts come back)
       updateInterval = setInterval(
@@ -855,6 +1195,7 @@ app.whenReady().then(async () => {
 
 app.on("before-quit", () => {
   app.isQuitting = true;
+  void voiceEngine.stop();
   if (updateInterval) {
     clearInterval(updateInterval);
     updateInterval = null;
@@ -873,5 +1214,13 @@ app.on("before-quit", () => {
     try {
       db.close();
     } catch {}
+  }
+});
+
+app.on("will-quit", () => {
+  try {
+    globalShortcut.unregisterAll();
+  } catch {
+    // ignore
   }
 });

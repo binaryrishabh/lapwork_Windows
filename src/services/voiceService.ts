@@ -1,0 +1,519 @@
+import {
+  computeNetElapsedMs,
+  getTodaySessions,
+  getTodayTotalMs,
+  type StudyStoreState,
+} from '../store/useStudyStore';
+import { getLocalDateKey } from '../types/study';
+import { formatMs } from '../utils/formatTime';
+import { getLapworkVoicePlugin, isAndroidNative } from './androidBridge';
+import {
+  formatDurationForSpeech,
+  isSpeaking,
+  speakFeedback,
+} from './ttsService';
+import type { VoiceCommand } from './voiceCommandParser';
+
+export type VoiceStatus = 'off' | 'starting' | 'listening' | 'error';
+
+export interface VoiceControllerEvent {
+  type: 'status' | 'transcript' | 'error';
+  status?: VoiceStatus;
+  locale?: string;
+  text?: string;
+  confidence?: number;
+  message?: string;
+}
+
+export interface VoiceController {
+  start: (wakeWord: string, onEvent: (ev: VoiceControllerEvent) => void) => Promise<void>;
+  stop: () => Promise<void>;
+}
+
+export interface VoiceExecutionResult {
+  executed: boolean;
+  feedbackText: string;
+  toastMessage: string;
+  tone: 'success' | 'info' | 'warning';
+}
+
+export type VoiceCommandStoreSlice = Pick<
+  StudyStoreState,
+  | 'activeTimer'
+  | 'sessions'
+  | 'settings'
+  | 'start'
+  | 'pause'
+  | 'resume'
+  | 'subtractActiveTime'
+  | 'subtractFromSavedSession'
+  | 'saveAndReset'
+  | 'saveAndStartNext'
+>;
+
+export async function executeVoiceCommand(
+  command: VoiceCommand,
+  store: VoiceCommandStoreSlice,
+  options?: {
+    ttsEnabled?: boolean;
+    ignoreEchoSuppression?: boolean;
+    nowMs?: number;
+  },
+): Promise<VoiceExecutionResult> {
+  const nowMs = options?.nowMs ?? Date.now();
+  const ttsEnabled =
+    options?.ttsEnabled ?? store.settings.voice_tts_enabled !== 'false';
+
+  if (command.type === 'ignored') {
+    return {
+      executed: false,
+      feedbackText: '',
+      toastMessage: '',
+      tone: 'info',
+    };
+  }
+
+  if (!options?.ignoreEchoSuppression && isSpeaking(nowMs)) {
+    return {
+      executed: false,
+      feedbackText: '',
+      toastMessage: '',
+      tone: 'info',
+    };
+  }
+
+  let result: VoiceExecutionResult;
+
+  switch (command.type) {
+    case 'start': {
+      const targetSubject =
+        command.subject ??
+        (store.activeTimer.subject || store.settings.last_subject || 'General');
+      const targetName = command.lectureName;
+
+      if (store.activeTimer.status === 'idle') {
+        const finalName = targetName || store.activeTimer.lectureName;
+        await store.start(finalName, targetSubject);
+        const msg = finalName
+          ? `Started ${finalName}`
+          : 'Study timer started';
+        result = {
+          executed: true,
+          feedbackText: msg,
+          toastMessage: msg,
+          tone: 'success',
+        };
+      } else {
+        const lectureDiffers =
+          Boolean(targetName) && targetName !== store.activeTimer.lectureName;
+        const subjectDiffers =
+          Boolean(command.subject) &&
+          command.subject !== store.activeTimer.subject;
+
+        if (lectureDiffers || subjectDiffers) {
+          const nextName = targetName || store.activeTimer.lectureName;
+          const savedPrev = await store.saveAndStartNext(
+            nextName,
+            targetSubject,
+          );
+          const msg = savedPrev
+            ? `Saved ${savedPrev.name} and started ${nextName || 'next lecture'}`
+            : `Started ${nextName || 'next lecture'}`;
+          result = {
+            executed: true,
+            feedbackText: msg,
+            toastMessage: msg,
+            tone: 'success',
+          };
+        } else if (store.activeTimer.status === 'paused') {
+          await store.resume();
+          result = {
+            executed: true,
+            feedbackText: 'Resumed study timer',
+            toastMessage: 'Resumed study timer',
+            tone: 'success',
+          };
+        } else {
+          result = {
+            executed: false,
+            feedbackText: 'Timer is already running',
+            toastMessage: 'Timer is already running',
+            tone: 'info',
+          };
+        }
+      }
+      break;
+    }
+
+    case 'pause': {
+      if (store.activeTimer.status === 'running') {
+        await store.pause();
+        result = {
+          executed: true,
+          feedbackText: 'Timer paused',
+          toastMessage: 'Timer paused',
+          tone: 'info',
+        };
+      } else {
+        result = {
+          executed: false,
+          feedbackText: 'Timer is not running',
+          toastMessage: 'Timer is not running',
+          tone: 'warning',
+        };
+      }
+      break;
+    }
+
+    case 'resume': {
+      if (store.activeTimer.status === 'paused') {
+        await store.resume();
+        result = {
+          executed: true,
+          feedbackText: 'Timer resumed',
+          toastMessage: 'Timer resumed',
+          tone: 'success',
+        };
+      } else if (store.activeTimer.status === 'idle') {
+        await store.start(
+          store.activeTimer.lectureName,
+          store.activeTimer.subject || store.settings.last_subject || 'General',
+        );
+        result = {
+          executed: true,
+          feedbackText: 'Study timer started',
+          toastMessage: 'Study timer started',
+          tone: 'success',
+        };
+      } else {
+        result = {
+          executed: false,
+          feedbackText: 'Timer is already running',
+          toastMessage: 'Timer is already running',
+          tone: 'info',
+        };
+      }
+      break;
+    }
+
+    case 'subtract': {
+      if (store.activeTimer.status !== 'idle') {
+        const sub = await store.subtractActiveTime(command.minutes);
+        const subMins = Math.round(sub.deductedMs / 60_000);
+        if (subMins > 0) {
+          const remSpeech = formatDurationForSpeech(sub.remainingMs);
+          result = {
+            executed: true,
+            feedbackText: `Subtracted ${subMins} minutes. Remaining ${remSpeech}`,
+            toastMessage: `Subtracted ${subMins}m · Remaining ${formatMs(sub.remainingMs, true)}`,
+            tone: 'info',
+          };
+        } else {
+          result = {
+            executed: false,
+            feedbackText: 'No elapsed time left to subtract',
+            toastMessage: 'No elapsed time left to subtract',
+            tone: 'warning',
+          };
+        }
+      } else {
+        const todayKey = getLocalDateKey(new Date(nowMs));
+        const todayList = getTodaySessions(
+          { sessions: store.sessions },
+          todayKey,
+        ).sort((a, b) =>
+          (b.endedAt || b.createdAt || '').localeCompare(
+            a.endedAt || a.createdAt || '',
+          ),
+        );
+        const latest = todayList.find((s) => s.totalMs > 0);
+        if (latest) {
+          const sub = await store.subtractFromSavedSession(
+            latest.id,
+            command.minutes,
+          );
+          const subMins = Math.round(sub.deductedMs / 60_000);
+          const remSpeech = formatDurationForSpeech(sub.remainingMs);
+          result = {
+            executed: true,
+            feedbackText: `Subtracted ${subMins} minutes from ${latest.name}. Remaining ${remSpeech}`,
+            toastMessage: `Subtracted ${subMins}m from "${latest.name}" · Remaining ${formatMs(sub.remainingMs, true)}`,
+            tone: 'info',
+          };
+        } else {
+          result = {
+            executed: false,
+            feedbackText: 'No active timer or saved session today',
+            toastMessage: 'No active timer or saved session today',
+            tone: 'warning',
+          };
+        }
+      }
+      break;
+    }
+
+    case 'save': {
+      const saved = await store.saveAndReset();
+      if (saved) {
+        result = {
+          executed: true,
+          feedbackText: `Saved ${saved.name}, ${formatDurationForSpeech(saved.totalMs)}`,
+          toastMessage: `Saved "${saved.name}" (${formatMs(saved.totalMs, true)})`,
+          tone: 'success',
+        };
+      } else {
+        result = {
+          executed: false,
+          feedbackText: 'Track at least 1 second before saving',
+          toastMessage: 'Track at least 1 second before saving',
+          tone: 'warning',
+        };
+      }
+      break;
+    }
+
+    case 'next': {
+      const nextName = command.lectureName;
+      const savedPrev = await store.saveAndStartNext(
+        nextName,
+        command.subject,
+      );
+      const label = nextName || 'next lecture';
+      const msg = savedPrev
+        ? `Saved ${savedPrev.name} and started ${label}`
+        : `Started ${label}`;
+      result = {
+        executed: true,
+        feedbackText: msg,
+        toastMessage: msg,
+        tone: 'success',
+      };
+      break;
+    }
+
+    case 'total': {
+      const todayKey = getLocalDateKey(new Date(nowMs));
+      const savedTodayMs = getTodayTotalMs(
+        { sessions: store.sessions },
+        todayKey,
+      );
+      const runningNetMs = computeNetElapsedMs(store.activeTimer, nowMs);
+      const totalMs = savedTodayMs + runningNetMs;
+      const speechTotal = formatDurationForSpeech(totalMs);
+      result = {
+        executed: true,
+        feedbackText: `Today's total is ${speechTotal}`,
+        toastMessage: `Today's total: ${formatMs(totalMs, true)}`,
+        tone: 'info',
+      };
+      break;
+    }
+  }
+
+  if (result.feedbackText) {
+    speakFeedback(result.feedbackText, ttsEnabled, nowMs);
+  }
+
+  return result;
+}
+
+class BrowserSpeechController implements VoiceController {
+  private recognition: any = null;
+  private active = false;
+  private onEventCb: ((ev: VoiceControllerEvent) => void) | null = null;
+
+  async start(
+    _wakeWord: string,
+    onEvent: (ev: VoiceControllerEvent) => void,
+  ): Promise<void> {
+    await this.stop();
+    this.onEventCb = onEvent;
+
+    const SpeechRec =
+      typeof window !== 'undefined'
+        ? (window as any).SpeechRecognition ||
+          (window as any).webkitSpeechRecognition
+        : null;
+
+    if (!SpeechRec) {
+      onEvent({
+        type: 'error',
+        message: 'Speech recognition is unavailable in this browser',
+      });
+      return;
+    }
+
+    const rec = new SpeechRec();
+    rec.continuous = true;
+    rec.interimResults = false;
+    rec.lang = 'en-IN';
+
+    rec.onstart = () => {
+      this.active = true;
+      onEvent({ type: 'status', status: 'listening', locale: rec.lang });
+    };
+    rec.onresult = (event: any) => {
+      const last = event.results?.[event.results.length - 1];
+      if (!last || !last.isFinal) return;
+      const alt = last[0];
+      if (alt?.transcript) {
+        onEvent({
+          type: 'transcript',
+          text: String(alt.transcript),
+          confidence:
+            typeof alt.confidence === 'number' ? alt.confidence : undefined,
+        });
+      }
+    };
+    rec.onerror = (err: any) => {
+      onEvent({
+        type: 'error',
+        message: err?.error ? `Speech error: ${err.error}` : 'Speech error',
+      });
+    };
+    rec.onend = () => {
+      if (this.active) {
+        try {
+          rec.start();
+        } catch {
+          this.active = false;
+          onEvent({ type: 'status', status: 'off' });
+        }
+      } else {
+        onEvent({ type: 'status', status: 'off' });
+      }
+    };
+
+    this.recognition = rec;
+    this.active = true;
+    onEvent({ type: 'status', status: 'starting' });
+    rec.start();
+  }
+
+  async stop(): Promise<void> {
+    this.active = false;
+    if (this.recognition) {
+      try {
+        this.recognition.stop();
+      } catch {
+        // ignore
+      }
+      this.recognition = null;
+    }
+    this.onEventCb?.({ type: 'status', status: 'off' });
+    this.onEventCb = null;
+  }
+}
+
+class ElectronSpeechController implements VoiceController {
+  private subscribed = false;
+
+  async start(
+    wakeWord: string,
+    onEvent: (ev: VoiceControllerEvent) => void,
+  ): Promise<void> {
+    const api = window.electronAPI;
+    if (!api?.voiceStart) return;
+
+    if (this.subscribed) {
+      api.removeVoiceEventListener();
+      this.subscribed = false;
+    }
+
+    api.onVoiceEvent((ev) => {
+      onEvent({
+        type: ev.type,
+        status: ev.status,
+        locale: ev.locale,
+        text: ev.text,
+        confidence: ev.confidence,
+        message: ev.message,
+      });
+    });
+    this.subscribed = true;
+
+    onEvent({ type: 'status', status: 'starting' });
+    const res = await api.voiceStart({ wakeWord });
+    if (!res.success && res.error) {
+      onEvent({ type: 'error', message: res.error });
+    }
+  }
+
+  async stop(): Promise<void> {
+    const api = window.electronAPI;
+    if (!api) return;
+    await api.voiceStop();
+    if (this.subscribed) {
+      api.removeVoiceEventListener();
+      this.subscribed = false;
+    }
+  }
+}
+
+class AndroidSpeechController implements VoiceController {
+  private listenerHandle: { remove: () => Promise<void> } | null = null;
+
+  async start(
+    wakeWord: string,
+    onEvent: (ev: VoiceControllerEvent) => void,
+  ): Promise<void> {
+    if (this.listenerHandle !== null) {
+      await this.stop();
+    }
+    const plugin = getLapworkVoicePlugin();
+
+    onEvent({ type: 'status', status: 'starting' });
+    this.listenerHandle = await plugin.addListener('voiceEvent', (ev) => {
+      onEvent({
+        type: ev.type,
+        status: ev.status,
+        locale: ev.locale,
+        text: ev.text,
+        confidence: ev.confidence,
+        message: ev.message,
+      });
+    });
+
+    try {
+      await plugin.startListening({ wakeWord });
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error ? err.message : 'Failed to start Android voice';
+      onEvent({ type: 'error', message });
+    }
+  }
+
+  async stop(): Promise<void> {
+    const plugin = getLapworkVoicePlugin();
+    if (this.listenerHandle) {
+      try {
+        await this.listenerHandle.remove();
+      } catch {
+        // ignore
+      }
+      this.listenerHandle = null;
+    }
+    try {
+      await plugin.stopListening();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+const electronController = new ElectronSpeechController();
+const androidController = new AndroidSpeechController();
+const browserController = new BrowserSpeechController();
+
+export function getVoiceController(): VoiceController {
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.electronAPI?.voiceStart === 'function'
+  ) {
+    return electronController;
+  }
+  if (isAndroidNative()) {
+    return androidController;
+  }
+  return browserController;
+}

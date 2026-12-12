@@ -1,0 +1,1362 @@
+import { create } from 'zustand';
+import { v4 as uuidv4 } from 'uuid';
+import { getPlatformAdapter } from '../platform';
+import type {
+  FirebaseClientStatus,
+  FirebaseSyncClient,
+} from '../services/firebaseSync';
+import {
+  buildDaySyncPayload,
+  pushDayToSheets,
+  testSheetsWebhook,
+  type FetchLike,
+  type SheetsSyncResult,
+} from '../services/sheetsSync';
+import {
+  parseFirebaseConfig,
+  resolveSessionMerge,
+  shouldAcceptRemoteTimer,
+} from '../services/syncConflict';
+import {
+  parseVoiceTranscript,
+  type VoiceCommand,
+} from '../services/voiceCommandParser';
+import {
+  executeVoiceCommand,
+  getVoiceController,
+  type VoiceExecutionResult,
+  type VoiceStatus,
+} from '../services/voiceService';
+import {
+  getLocalDateKey,
+  type ActiveTimerState,
+  type SessionUpdatePatch,
+  type StudySession,
+} from '../types/study';
+import { extractDateKey, shiftLocalDateKey } from '../utils/studyMetrics';
+
+export type SheetsSyncStatus =
+  | 'unconfigured'
+  | 'idle'
+  | 'syncing'
+  | 'synced'
+  | 'error';
+
+export type CloudSyncStatus =
+  | 'unconfigured'
+  | 'connecting'
+  | 'connected'
+  | 'offline'
+  | 'error';
+
+export interface CloudActionResult {
+  ok: boolean;
+  error?: string;
+  count?: number;
+}
+
+export interface VoiceToastNotice {
+  id: number;
+  message: string;
+  tone: 'success' | 'info' | 'warning';
+}
+
+let voiceToastCounter = 0;
+
+const PENDING_DATES_SETTING_KEY = 'sheets_pending_dates';
+const LAST_SYNC_SETTING_KEY = 'sheets_last_sync_at';
+
+let customSheetsFetchImpl: FetchLike | null = null;
+let sheetsDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let isFlushingSheets = false;
+
+export function setSheetsFetchImpl(fetchImpl: FetchLike | null): void {
+  customSheetsFetchImpl = fetchImpl;
+}
+
+export function clearSheetsSyncDebounce(): void {
+  if (sheetsDebounceTimer !== null) {
+    clearTimeout(sheetsDebounceTimer);
+    sheetsDebounceTimer = null;
+  }
+}
+
+function parsePendingDates(raw?: string): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const unique = new Set<string>();
+    for (const item of parsed) {
+      const key = typeof item === 'string' ? extractDateKey(item) : '';
+      if (key) unique.add(key);
+    }
+    return Array.from(unique);
+  } catch {
+    return [];
+  }
+}
+
+function deriveIdleSheetsStatus(
+  settings: Record<string, string>,
+  pendingDates: string[],
+  lastSyncAt: string | null,
+): SheetsSyncStatus {
+  const url = (settings.sheets_webhook_url || '').trim();
+  if (!url) return 'unconfigured';
+  if (pendingDates.length > 0) return 'idle';
+  if (lastSyncAt) return 'synced';
+  return 'idle';
+}
+
+let cachedFirebaseClient: FirebaseSyncClient | null = null;
+
+async function getFirebaseSyncClient(): Promise<FirebaseSyncClient> {
+  if (cachedFirebaseClient) return cachedFirebaseClient;
+  const mod = await import('../services/firebaseSync');
+  cachedFirebaseClient = mod.getFirebaseSyncClient();
+  return cachedFirebaseClient;
+}
+
+function pushTimerIfConnected(timer: ActiveTimerState): void {
+  if (cachedFirebaseClient?.isConnected()) {
+    cachedFirebaseClient.pushActiveTimer(timer);
+  }
+}
+
+function pushSessionIfConnected(session: StudySession): void {
+  if (cachedFirebaseClient?.isConnected()) {
+    void cachedFirebaseClient.pushSession(session).catch(() => {
+      // Non-blocking outbound cloud sync; local SQLite remains primary
+    });
+  }
+}
+
+function mapFirebaseStatus(
+  clientStatus: FirebaseClientStatus,
+  enabled: boolean,
+): CloudSyncStatus {
+  if (!enabled) return 'unconfigured';
+  switch (clientStatus) {
+    case 'connecting':
+      return 'connecting';
+    case 'connected':
+      return 'connected';
+    case 'error':
+      return 'error';
+    case 'disconnected':
+    default:
+      return typeof navigator !== 'undefined' && navigator.onLine === false
+        ? 'offline'
+        : 'unconfigured';
+  }
+}
+
+export function computeNetElapsedMs(
+  timer: ActiveTimerState,
+  nowMs: number = Date.now(),
+): number {
+  if (timer.status === 'running' && timer.startedAtEpochMs !== null) {
+    return Math.max(
+      0,
+      timer.accumulatedMs + Math.max(0, nowMs - timer.startedAtEpochMs),
+    );
+  }
+  return Math.max(0, timer.accumulatedMs);
+}
+
+export function computeRawElapsedMs(
+  timer: ActiveTimerState,
+  nowMs: number = Date.now(),
+): number {
+  return computeNetElapsedMs(timer, nowMs) + Math.max(0, timer.subtractedMs);
+}
+
+export function createIdleTimerState(
+  deviceId: string = '',
+  version: number = 0,
+  nowMs: number = Date.now(),
+): ActiveTimerState {
+  return {
+    status: 'idle',
+    sessionId: null,
+    lectureName: '',
+    subject: 'General',
+    note: '',
+    startedAtEpochMs: null,
+    sessionStartedAtIso: null,
+    accumulatedMs: 0,
+    subtractedMs: 0,
+    version,
+    updatedAtEpochMs: nowMs,
+    updatedByDeviceId: deviceId,
+  };
+}
+
+function filterSessionsForDate(
+  sessions: StudySession[],
+  dateKey: string,
+): StudySession[] {
+  return sessions.filter(
+    (s) => !s.deletedAt && (s.date || '').startsWith(dateKey),
+  );
+}
+
+export interface SubtractResult {
+  deductedMs: number;
+  remainingMs: number;
+}
+
+export interface StudyStoreState {
+  activeTimer: ActiveTimerState;
+  sessions: StudySession[];
+  todaySessions: StudySession[];
+  settings: Record<string, string>;
+  deviceId: string;
+  isHydrated: boolean;
+
+  sheetsSyncStatus: SheetsSyncStatus;
+  lastSheetsSyncAt: string | null;
+  lastSheetsSyncError: string | null;
+  pendingSheetDates: string[];
+
+  cloudSyncStatus: CloudSyncStatus;
+  cloudSyncError: string | null;
+  lastCloudSyncAt: string | null;
+
+  voiceStatus: VoiceStatus;
+  voiceLocale: string | null;
+  lastVoiceTranscript: string | null;
+  lastVoiceConfidence: number | null;
+  lastVoiceAction: string | null;
+  voiceError: string | null;
+  lastVoiceToast: VoiceToastNotice | null;
+
+  hydrate: () => Promise<void>;
+  setLectureMeta: (name: string, subject: string, note?: string) => Promise<void>;
+  start: (lectureName?: string, subject?: string, nowMs?: number) => Promise<void>;
+  pause: (nowMs?: number) => Promise<void>;
+  resume: (nowMs?: number) => Promise<void>;
+  subtractActiveTime: (minutes: number, nowMs?: number) => Promise<SubtractResult>;
+  saveAndReset: (nowMs?: number) => Promise<StudySession | null>;
+  saveAndStartNext: (
+    nextLectureName: string,
+    nextSubject?: string,
+    nowMs?: number,
+  ) => Promise<StudySession | null>;
+  resetTimer: (nowMs?: number) => Promise<void>;
+  editSavedSession: (
+    id: string,
+    patch: { name?: string; subject?: string; note?: string; totalMs?: number },
+  ) => Promise<void>;
+  subtractFromSavedSession: (
+    id: string,
+    minutes: number,
+  ) => Promise<SubtractResult>;
+  deleteSavedSession: (id: string) => Promise<void>;
+  applyRemoteTimerState: (remote: ActiveTimerState) => Promise<boolean>;
+  applyRemoteSessions: (remoteSessions: StudySession[]) => Promise<number>;
+  setSetting: (key: string, value: string) => Promise<void>;
+
+  queueSheetSyncForDate: (date: string) => Promise<void>;
+  flushPendingSheetSyncs: (fetchImpl?: FetchLike) => Promise<SheetsSyncResult>;
+  syncDateToSheetsNow: (date: string, fetchImpl?: FetchLike) => Promise<SheetsSyncResult>;
+  syncRecentDaysToSheets: (days?: number, fetchImpl?: FetchLike) => Promise<SheetsSyncResult>;
+  testSheetsConnection: (fetchImpl?: FetchLike) => Promise<SheetsSyncResult>;
+
+  connectCloudSync: () => Promise<void>;
+  disconnectCloudSync: () => Promise<void>;
+  syncNowWithCloud: () => Promise<CloudActionResult>;
+  pullFullCloudHistory: () => Promise<CloudActionResult>;
+  testCloudSyncConnection: () => Promise<CloudActionResult>;
+
+  startVoiceListening: () => Promise<void>;
+  stopVoiceListening: () => Promise<void>;
+  toggleVoiceListening: () => Promise<void>;
+  processVoiceTranscript: (
+    transcript: string,
+    options?: { ignoreEchoSuppression?: boolean; confidence?: number },
+  ) => Promise<{ command: VoiceCommand; result: VoiceExecutionResult }>;
+}
+
+function buildSavedSession(
+  timer: ActiveTimerState,
+  deviceId: string,
+  nowMs: number,
+): StudySession {
+  const netMs = Math.round(computeNetElapsedMs(timer, nowMs));
+  const rawMs = Math.round(computeRawElapsedMs(timer, nowMs));
+  const nowIso = new Date(nowMs).toISOString();
+  const dateKey = getLocalDateKey(new Date(nowMs));
+
+  return {
+    id: timer.sessionId || uuidv4(),
+    name: timer.lectureName.trim() || 'Untitled Lecture',
+    subject: timer.subject || 'General',
+    date: dateKey,
+    startedAt: timer.sessionStartedAtIso || nowIso,
+    endedAt: nowIso,
+    rawMs,
+    subtractedMs: Math.round(Math.max(0, timer.subtractedMs)),
+    totalMs: netMs,
+    note: timer.note || '',
+    laps: [],
+    distractions: [],
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    deletedAt: null,
+    syncStatus: 'pending',
+    deviceId,
+  };
+}
+
+export const useStudyStore = create<StudyStoreState>((set, get) => ({
+  activeTimer: createIdleTimerState('', 0, 0),
+  sessions: [],
+  todaySessions: [],
+  settings: {},
+  deviceId: '',
+  isHydrated: false,
+  sheetsSyncStatus: 'unconfigured',
+  lastSheetsSyncAt: null,
+  lastSheetsSyncError: null,
+  pendingSheetDates: [],
+  cloudSyncStatus: 'unconfigured',
+  cloudSyncError: null,
+  lastCloudSyncAt: null,
+  voiceStatus: 'off',
+  voiceLocale: null,
+  lastVoiceTranscript: null,
+  lastVoiceConfidence: null,
+  lastVoiceAction: null,
+  voiceError: null,
+  lastVoiceToast: null,
+
+  async hydrate() {
+    clearSheetsSyncDebounce();
+    const adapter = getPlatformAdapter();
+    const todayKey = getLocalDateKey();
+    const [deviceId, remoteTimer, allSessions, todayFromAdapter, settings] =
+      await Promise.all([
+        adapter.getDeviceId(),
+        adapter.getActiveTimerState(),
+        adapter.getSessions(),
+        adapter.getSessionsByDate(todayKey),
+        adapter.getSettings(),
+      ]);
+
+    const cleanSessions = allSessions.filter((s) => !s.deletedAt);
+    const todaySessions =
+      todayFromAdapter.length > 0
+        ? todayFromAdapter.filter((s) => !s.deletedAt)
+        : filterSessionsForDate(cleanSessions, todayKey);
+
+    const pendingSheetDates = parsePendingDates(
+      settings[PENDING_DATES_SETTING_KEY],
+    );
+    const lastSheetsSyncAt = settings[LAST_SYNC_SETTING_KEY] || null;
+    const sheetsSyncStatus = deriveIdleSheetsStatus(
+      settings,
+      pendingSheetDates,
+      lastSheetsSyncAt,
+    );
+
+    set({
+      deviceId,
+      activeTimer: remoteTimer ?? createIdleTimerState(deviceId, 0),
+      sessions: cleanSessions,
+      todaySessions,
+      settings,
+      isHydrated: true,
+      pendingSheetDates,
+      lastSheetsSyncAt,
+      lastSheetsSyncError: null,
+      sheetsSyncStatus,
+    });
+  },
+
+  async setLectureMeta(name: string, subject: string, note?: string) {
+    const nowMs = Date.now();
+    const state = get();
+    const timer = state.activeTimer;
+    const nextTimer: ActiveTimerState = {
+      ...timer,
+      lectureName: name,
+      subject: subject || 'General',
+      note: note !== undefined ? note : timer.note,
+      version: timer.version + 1,
+      updatedAtEpochMs: nowMs,
+      updatedByDeviceId: state.deviceId,
+    };
+
+    set({ activeTimer: nextTimer });
+    await getPlatformAdapter().saveActiveTimerState(nextTimer);
+    pushTimerIfConnected(nextTimer);
+  },
+
+  async start(
+    lectureName?: string,
+    subject?: string,
+    nowMs: number = Date.now(),
+  ) {
+    const state = get();
+    const timer = state.activeTimer;
+
+    if (timer.status === 'running') {
+      if (lectureName !== undefined || subject !== undefined) {
+        const nextTimer: ActiveTimerState = {
+          ...timer,
+          lectureName: lectureName ?? timer.lectureName,
+          subject: subject ?? timer.subject,
+          version: timer.version + 1,
+          updatedAtEpochMs: nowMs,
+          updatedByDeviceId: state.deviceId,
+        };
+        set({ activeTimer: nextTimer });
+        await getPlatformAdapter().saveActiveTimerState(nextTimer);
+        pushTimerIfConnected(nextTimer);
+      }
+      return;
+    }
+
+    if (timer.status === 'paused') {
+      const nextTimer: ActiveTimerState = {
+        ...timer,
+        status: 'running',
+        lectureName: lectureName ?? timer.lectureName,
+        subject: subject ?? timer.subject,
+        startedAtEpochMs: nowMs,
+        version: timer.version + 1,
+        updatedAtEpochMs: nowMs,
+        updatedByDeviceId: state.deviceId,
+      };
+      set({ activeTimer: nextTimer });
+      await getPlatformAdapter().saveActiveTimerState(nextTimer);
+      pushTimerIfConnected(nextTimer);
+      return;
+    }
+
+    const nextTimer: ActiveTimerState = {
+      status: 'running',
+      sessionId: uuidv4(),
+      lectureName: lectureName ?? timer.lectureName,
+      subject: subject ?? (timer.subject || 'General'),
+      note: timer.note,
+      startedAtEpochMs: nowMs,
+      sessionStartedAtIso: new Date(nowMs).toISOString(),
+      accumulatedMs: 0,
+      subtractedMs: 0,
+      version: timer.version + 1,
+      updatedAtEpochMs: nowMs,
+      updatedByDeviceId: state.deviceId,
+    };
+
+    set({ activeTimer: nextTimer });
+    await getPlatformAdapter().saveActiveTimerState(nextTimer);
+    pushTimerIfConnected(nextTimer);
+  },
+
+  async pause(nowMs: number = Date.now()) {
+    const state = get();
+    const timer = state.activeTimer;
+    if (timer.status !== 'running') return;
+
+    const bankedMs = computeNetElapsedMs(timer, nowMs);
+    const nextTimer: ActiveTimerState = {
+      ...timer,
+      status: 'paused',
+      startedAtEpochMs: null,
+      accumulatedMs: bankedMs,
+      version: timer.version + 1,
+      updatedAtEpochMs: nowMs,
+      updatedByDeviceId: state.deviceId,
+    };
+
+    set({ activeTimer: nextTimer });
+    await getPlatformAdapter().saveActiveTimerState(nextTimer);
+    pushTimerIfConnected(nextTimer);
+  },
+
+  async resume(nowMs: number = Date.now()) {
+    const state = get();
+    const timer = state.activeTimer;
+    if (timer.status !== 'paused') return;
+
+    const nextTimer: ActiveTimerState = {
+      ...timer,
+      status: 'running',
+      startedAtEpochMs: nowMs,
+      version: timer.version + 1,
+      updatedAtEpochMs: nowMs,
+      updatedByDeviceId: state.deviceId,
+    };
+
+    set({ activeTimer: nextTimer });
+    await getPlatformAdapter().saveActiveTimerState(nextTimer);
+    pushTimerIfConnected(nextTimer);
+  },
+
+  async subtractActiveTime(minutes: number, nowMs: number = Date.now()) {
+    const state = get();
+    const timer = state.activeTimer;
+    const currentNet = computeNetElapsedMs(timer, nowMs);
+    const requestedMs = Math.max(0, minutes) * 60_000;
+    const deductedMs = Math.min(currentNet, requestedMs);
+    const remainingMs = currentNet - deductedMs;
+
+    const nextTimer: ActiveTimerState = {
+      ...timer,
+      accumulatedMs: remainingMs,
+      startedAtEpochMs: timer.status === 'running' ? nowMs : null,
+      subtractedMs: timer.subtractedMs + deductedMs,
+      version: timer.version + 1,
+      updatedAtEpochMs: nowMs,
+      updatedByDeviceId: state.deviceId,
+    };
+
+    set({ activeTimer: nextTimer });
+    await getPlatformAdapter().saveActiveTimerState(nextTimer);
+    pushTimerIfConnected(nextTimer);
+    return { deductedMs, remainingMs };
+  },
+
+  async saveAndReset(nowMs: number = Date.now()) {
+    const state = get();
+    const timer = state.activeTimer;
+    const rawMs = computeRawElapsedMs(timer, nowMs);
+
+    if (rawMs < 1000) {
+      return null;
+    }
+
+    const adapter = getPlatformAdapter();
+    const session = buildSavedSession(timer, state.deviceId, nowMs);
+    const nextIdle = createIdleTimerState(
+      state.deviceId,
+      timer.version + 1,
+      nowMs,
+    );
+    const nextSessions = [session, ...state.sessions];
+    const todayKey = getLocalDateKey(new Date(nowMs));
+
+    await adapter.saveSession(session);
+    await adapter.saveActiveTimerState(nextIdle);
+
+    set({
+      sessions: nextSessions,
+      todaySessions: filterSessionsForDate(nextSessions, todayKey),
+      activeTimer: nextIdle,
+    });
+
+    pushTimerIfConnected(nextIdle);
+    pushSessionIfConnected(session);
+    await get().queueSheetSyncForDate(session.date);
+
+    return session;
+  },
+
+  async saveAndStartNext(
+    nextLectureName: string,
+    nextSubject?: string,
+    nowMs: number = Date.now(),
+  ) {
+    const state = get();
+    const timer = state.activeTimer;
+    const adapter = getPlatformAdapter();
+    const rawMs = computeRawElapsedMs(timer, nowMs);
+
+    let savedSession: StudySession | null = null;
+    let nextSessions = state.sessions;
+
+    if (rawMs >= 1000) {
+      savedSession = buildSavedSession(timer, state.deviceId, nowMs);
+      await adapter.saveSession(savedSession);
+      nextSessions = [savedSession, ...state.sessions];
+    }
+
+    const resolvedSubject = nextSubject ?? (timer.subject || 'General');
+    const nextTimer: ActiveTimerState = {
+      status: 'running',
+      sessionId: uuidv4(),
+      lectureName: nextLectureName,
+      subject: resolvedSubject,
+      note: '',
+      startedAtEpochMs: nowMs,
+      sessionStartedAtIso: new Date(nowMs).toISOString(),
+      accumulatedMs: 0,
+      subtractedMs: 0,
+      version: timer.version + 1,
+      updatedAtEpochMs: nowMs,
+      updatedByDeviceId: state.deviceId,
+    };
+
+    await adapter.saveActiveTimerState(nextTimer);
+
+    const todayKey = getLocalDateKey(new Date(nowMs));
+    set({
+      sessions: nextSessions,
+      todaySessions: filterSessionsForDate(nextSessions, todayKey),
+      activeTimer: nextTimer,
+    });
+
+    pushTimerIfConnected(nextTimer);
+    if (savedSession) {
+      pushSessionIfConnected(savedSession);
+      await get().queueSheetSyncForDate(savedSession.date);
+    }
+
+    return savedSession;
+  },
+
+  async resetTimer(nowMs: number = Date.now()) {
+    const state = get();
+    const nextIdle = createIdleTimerState(
+      state.deviceId,
+      state.activeTimer.version + 1,
+      nowMs,
+    );
+
+    set({ activeTimer: nextIdle });
+    await getPlatformAdapter().saveActiveTimerState(nextIdle);
+    pushTimerIfConnected(nextIdle);
+  },
+
+  async editSavedSession(
+    id: string,
+    patch: { name?: string; subject?: string; note?: string; totalMs?: number },
+  ) {
+    const state = get();
+    const existing = state.sessions.find((s) => s.id === id);
+    if (!existing) return;
+
+    const nowIso = new Date().toISOString();
+    const updatePatch: SessionUpdatePatch = {};
+
+    if (patch.name !== undefined) updatePatch.name = patch.name;
+    if (patch.subject !== undefined) updatePatch.subject = patch.subject;
+    if (patch.note !== undefined) updatePatch.note = patch.note;
+
+    if (patch.totalMs !== undefined) {
+      const nextTotalMs = Math.max(0, Math.round(patch.totalMs));
+      const baseRawMs =
+        existing.rawMs > 0 ? existing.rawMs : existing.totalMs + existing.subtractedMs;
+
+      if (nextTotalMs < existing.totalMs) {
+        const diff = existing.totalMs - nextTotalMs;
+        const nextSubtractedMs = existing.subtractedMs + diff;
+        updatePatch.totalMs = nextTotalMs;
+        updatePatch.subtractedMs = nextSubtractedMs;
+        updatePatch.rawMs = Math.max(baseRawMs, nextTotalMs + nextSubtractedMs);
+      } else if (nextTotalMs > existing.totalMs) {
+        const increase = nextTotalMs - existing.totalMs;
+        const restoredFromSubtracted = Math.min(existing.subtractedMs, increase);
+        const nextSubtractedMs = existing.subtractedMs - restoredFromSubtracted;
+        updatePatch.totalMs = nextTotalMs;
+        updatePatch.subtractedMs = nextSubtractedMs;
+        updatePatch.rawMs =
+          baseRawMs + (increase - restoredFromSubtracted);
+      } else {
+        updatePatch.totalMs = nextTotalMs;
+      }
+    }
+
+    await getPlatformAdapter().updateSession(id, updatePatch);
+
+    const nextSessions = state.sessions.map((s) =>
+      s.id === id
+        ? {
+            ...s,
+            ...updatePatch,
+            updatedAt: nowIso,
+            syncStatus: 'pending' as const,
+          }
+        : s,
+    );
+    const todayKey = getLocalDateKey();
+
+    set({
+      sessions: nextSessions,
+      todaySessions: filterSessionsForDate(nextSessions, todayKey),
+    });
+
+    const updatedSession = nextSessions.find((s) => s.id === id);
+    if (updatedSession) {
+      pushSessionIfConnected(updatedSession);
+    }
+
+    const dateKey =
+      extractDateKey(existing.date) ||
+      extractDateKey(existing.startedAt) ||
+      extractDateKey(existing.createdAt);
+    if (dateKey) {
+      await get().queueSheetSyncForDate(dateKey);
+    }
+  },
+
+  async subtractFromSavedSession(id: string, minutes: number) {
+    const state = get();
+    const existing = state.sessions.find((s) => s.id === id);
+    if (!existing) {
+      return { deductedMs: 0, remainingMs: 0 };
+    }
+
+    const requestedMs = Math.max(0, minutes) * 60_000;
+    const deductedMs = Math.min(existing.totalMs, requestedMs);
+    const remainingMs = existing.totalMs - deductedMs;
+    const nextSubtractedMs = existing.subtractedMs + deductedMs;
+    const nextRawMs =
+      existing.rawMs > 0 ? existing.rawMs : existing.totalMs + existing.subtractedMs;
+    const nowIso = new Date().toISOString();
+
+    const updatePatch: SessionUpdatePatch = {
+      totalMs: remainingMs,
+      rawMs: nextRawMs,
+      subtractedMs: nextSubtractedMs,
+    };
+
+    await getPlatformAdapter().updateSession(id, updatePatch);
+
+    const nextSessions = state.sessions.map((s) =>
+      s.id === id
+        ? {
+            ...s,
+            totalMs: remainingMs,
+            rawMs: nextRawMs,
+            subtractedMs: nextSubtractedMs,
+            updatedAt: nowIso,
+            syncStatus: 'pending' as const,
+          }
+        : s,
+    );
+    const todayKey = getLocalDateKey();
+
+    set({
+      sessions: nextSessions,
+      todaySessions: filterSessionsForDate(nextSessions, todayKey),
+    });
+
+    const updatedSession = nextSessions.find((s) => s.id === id);
+    if (updatedSession) {
+      pushSessionIfConnected(updatedSession);
+    }
+
+    const dateKey =
+      extractDateKey(existing.date) ||
+      extractDateKey(existing.startedAt) ||
+      extractDateKey(existing.createdAt);
+    if (dateKey) {
+      await get().queueSheetSyncForDate(dateKey);
+    }
+
+    return { deductedMs, remainingMs };
+  },
+
+  async deleteSavedSession(id: string) {
+    const existing = get().sessions.find((s) => s.id === id);
+    const nowIso = new Date().toISOString();
+    await getPlatformAdapter().softDeleteSession(id);
+    const state = get();
+    const nextSessions = state.sessions.filter((s) => s.id !== id);
+    const todayKey = getLocalDateKey();
+
+    set({
+      sessions: nextSessions,
+      todaySessions: filterSessionsForDate(nextSessions, todayKey),
+    });
+
+    if (existing) {
+      pushSessionIfConnected({
+        ...existing,
+        deletedAt: nowIso,
+        updatedAt: nowIso,
+        syncStatus: 'pending',
+      });
+      const dateKey =
+        extractDateKey(existing.date) ||
+        extractDateKey(existing.startedAt) ||
+        extractDateKey(existing.createdAt);
+      if (dateKey) {
+        await get().queueSheetSyncForDate(dateKey);
+      }
+    }
+  },
+
+  async applyRemoteTimerState(remote: ActiveTimerState) {
+    const state = get();
+    if (!shouldAcceptRemoteTimer(state.activeTimer, remote, state.deviceId)) {
+      return false;
+    }
+
+    set({
+      activeTimer: remote,
+      lastCloudSyncAt: new Date().toISOString(),
+    });
+    await getPlatformAdapter().saveActiveTimerState(remote);
+    return true;
+  },
+
+  async applyRemoteSessions(remoteSessions: StudySession[]) {
+    if (!remoteSessions || remoteSessions.length === 0) return 0;
+
+    const adapter = getPlatformAdapter();
+    const allLocal = await adapter.getAllSessionsIncludingDeleted();
+    const localMap = new Map<string, StudySession>();
+    for (const s of allLocal) {
+      localMap.set(s.id, s);
+    }
+
+    let acceptedCount = 0;
+    for (const remote of remoteSessions) {
+      const decision = resolveSessionMerge(localMap.get(remote.id), remote);
+      if (decision === 'accept-remote') {
+        const normalized: StudySession = {
+          ...remote,
+          deletedAt: remote.deletedAt ?? null,
+        };
+        await adapter.upsertSession(normalized);
+        localMap.set(normalized.id, normalized);
+        acceptedCount++;
+      }
+    }
+
+    if (acceptedCount > 0) {
+      const nextSessions = Array.from(localMap.values())
+        .filter((s) => !s.deletedAt)
+        .sort((a, b) => {
+          const dateCmp = (b.date || '').localeCompare(a.date || '');
+          if (dateCmp !== 0) return dateCmp;
+          return (b.createdAt || '').localeCompare(a.createdAt || '');
+        });
+      const todayKey = getLocalDateKey();
+      set({
+        sessions: nextSessions,
+        todaySessions: filterSessionsForDate(nextSessions, todayKey),
+        lastCloudSyncAt: new Date().toISOString(),
+      });
+    }
+
+    return acceptedCount;
+  },
+
+  async setSetting(key: string, value: string) {
+    await getPlatformAdapter().setSetting(key, value);
+    set((state) => {
+      const nextSettings = {
+        ...state.settings,
+        [key]: value,
+      };
+      const nextStatus =
+        key === 'sheets_webhook_url'
+          ? deriveIdleSheetsStatus(
+              nextSettings,
+              state.pendingSheetDates,
+              state.lastSheetsSyncAt,
+            )
+          : state.sheetsSyncStatus;
+      return {
+        settings: nextSettings,
+        sheetsSyncStatus: nextStatus,
+      };
+    });
+  },
+
+  async queueSheetSyncForDate(date: string) {
+    const dateKey = extractDateKey(date);
+    if (!dateKey) return;
+
+    const state = get();
+    const nextPending = state.pendingSheetDates.includes(dateKey)
+      ? state.pendingSheetDates
+      : [...state.pendingSheetDates, dateKey];
+
+    set({ pendingSheetDates: nextPending });
+    await getPlatformAdapter().setSetting(
+      PENDING_DATES_SETTING_KEY,
+      JSON.stringify(nextPending),
+    );
+
+    const webhookUrl = (state.settings.sheets_webhook_url || '').trim();
+    const autoSyncEnabled = state.settings.sheets_auto_sync !== 'false';
+
+    if (webhookUrl && autoSyncEnabled) {
+      clearSheetsSyncDebounce();
+      sheetsDebounceTimer = setTimeout(() => {
+        sheetsDebounceTimer = null;
+        void get().flushPendingSheetSyncs();
+      }, 2500);
+    }
+  },
+
+  async flushPendingSheetSyncs(fetchImpl?: FetchLike) {
+    if (isFlushingSheets) {
+      return { ok: false, error: 'Sync already in progress' };
+    }
+
+    const state = get();
+    const webhookUrl = (state.settings.sheets_webhook_url || '').trim();
+    if (!webhookUrl) {
+      set({ sheetsSyncStatus: 'unconfigured' });
+      return { ok: false, error: 'Google Sheets Webhook URL is not configured' };
+    }
+
+    if (state.pendingSheetDates.length === 0) {
+      set({
+        sheetsSyncStatus: state.lastSheetsSyncAt ? 'synced' : 'idle',
+        lastSheetsSyncError: null,
+      });
+      return { ok: true };
+    }
+
+    isFlushingSheets = true;
+    clearSheetsSyncDebounce();
+    set({ sheetsSyncStatus: 'syncing', lastSheetsSyncError: null });
+
+    const adapter = getPlatformAdapter();
+    const resolvedFetch = fetchImpl ?? customSheetsFetchImpl ?? undefined;
+    const datesToPush = [...state.pendingSheetDates];
+
+    try {
+      for (const dateKey of datesToPush) {
+        const currentState = get();
+        const secret = currentState.settings.sheets_webhook_secret || '';
+        const dateObj = new Date(`${dateKey}T00:00:00`);
+        const dailyGoalMs = getDailyGoalMs(currentState.settings, dateObj);
+        const payload = buildDaySyncPayload(
+          dateKey,
+          currentState.sessions,
+          dailyGoalMs,
+          secret,
+        );
+
+        const res = await pushDayToSheets(webhookUrl, payload, resolvedFetch);
+        if (!res.ok) {
+          set({
+            sheetsSyncStatus: 'error',
+            lastSheetsSyncError: res.error || 'Failed to sync with Google Sheets',
+          });
+          return {
+            ok: false,
+            error: res.error || 'Failed to sync with Google Sheets',
+          };
+        }
+
+        const syncedIds = currentState.sessions
+          .filter((s) => {
+            if (s.deletedAt) return false;
+            const k =
+              extractDateKey(s.date) ||
+              extractDateKey(s.startedAt) ||
+              extractDateKey(s.createdAt);
+            return k === dateKey;
+          })
+          .map((s) => s.id);
+
+        if (syncedIds.length > 0) {
+          await adapter.markSessionsSynced(syncedIds);
+        }
+
+        const syncedIdSet = new Set(syncedIds);
+        const remainingPending = get().pendingSheetDates.filter(
+          (d) => d !== dateKey,
+        );
+        const nowIso = new Date().toISOString();
+
+        await adapter.setSetting(
+          PENDING_DATES_SETTING_KEY,
+          JSON.stringify(remainingPending),
+        );
+        await adapter.setSetting(LAST_SYNC_SETTING_KEY, nowIso);
+
+        const updatedSessions = get().sessions.map((s) =>
+          syncedIdSet.has(s.id) ? { ...s, syncStatus: 'synced' as const } : s,
+        );
+        const todayKey = getLocalDateKey();
+
+        set({
+          pendingSheetDates: remainingPending,
+          lastSheetsSyncAt: nowIso,
+          sessions: updatedSessions,
+          todaySessions: filterSessionsForDate(updatedSessions, todayKey),
+        });
+      }
+
+      set({
+        sheetsSyncStatus: 'synced',
+        lastSheetsSyncError: null,
+      });
+      return { ok: true };
+    } finally {
+      isFlushingSheets = false;
+    }
+  },
+
+  async syncDateToSheetsNow(date: string, fetchImpl?: FetchLike) {
+    const dateKey = extractDateKey(date);
+    if (!dateKey) {
+      return { ok: false, error: 'Invalid date' };
+    }
+
+    const state = get();
+    if (!state.pendingSheetDates.includes(dateKey)) {
+      const nextPending = [dateKey, ...state.pendingSheetDates];
+      set({ pendingSheetDates: nextPending });
+      await getPlatformAdapter().setSetting(
+        PENDING_DATES_SETTING_KEY,
+        JSON.stringify(nextPending),
+      );
+    }
+
+    return get().flushPendingSheetSyncs(fetchImpl);
+  },
+
+  async syncRecentDaysToSheets(days: number = 7, fetchImpl?: FetchLike) {
+    const todayKey = getLocalDateKey();
+    const minKey = shiftLocalDateKey(todayKey, -(Math.max(1, days) - 1));
+    const state = get();
+
+    const dateSet = new Set<string>(state.pendingSheetDates);
+    dateSet.add(todayKey);
+
+    for (const s of state.sessions) {
+      if (s.deletedAt) continue;
+      const key =
+        extractDateKey(s.date) ||
+        extractDateKey(s.startedAt) ||
+        extractDateKey(s.createdAt);
+      if (key && key >= minKey && key <= todayKey) {
+        dateSet.add(key);
+      }
+    }
+
+    const nextPending = Array.from(dateSet).sort((a, b) => b.localeCompare(a));
+    set({ pendingSheetDates: nextPending });
+    await getPlatformAdapter().setSetting(
+      PENDING_DATES_SETTING_KEY,
+      JSON.stringify(nextPending),
+    );
+
+    return get().flushPendingSheetSyncs(fetchImpl);
+  },
+
+  async testSheetsConnection(fetchImpl?: FetchLike) {
+    const state = get();
+    const webhookUrl = (state.settings.sheets_webhook_url || '').trim();
+    const secret = state.settings.sheets_webhook_secret || '';
+    const resolvedFetch = fetchImpl ?? customSheetsFetchImpl ?? undefined;
+    const res = await testSheetsWebhook(webhookUrl, secret, resolvedFetch);
+    if (res.ok) {
+      set({
+        lastSheetsSyncError: null,
+        sheetsSyncStatus:
+          state.pendingSheetDates.length > 0
+            ? 'idle'
+            : state.lastSheetsSyncAt
+              ? 'synced'
+              : 'idle',
+      });
+    } else {
+      set({
+        sheetsSyncStatus: webhookUrl ? 'error' : 'unconfigured',
+        lastSheetsSyncError: res.error || 'Connection test failed',
+      });
+    }
+    return res;
+  },
+
+  async connectCloudSync() {
+    const state = get();
+    const enabled = state.settings.firebase_sync_enabled === 'true';
+    const rawConfig = state.settings.firebase_config_json || '';
+    const roomId = (state.settings.firebase_room_id || '').trim();
+
+    if (!enabled) {
+      if (cachedFirebaseClient) {
+        await cachedFirebaseClient.stop();
+      }
+      set({ cloudSyncStatus: 'unconfigured', cloudSyncError: null });
+      return;
+    }
+
+    const config = parseFirebaseConfig(rawConfig);
+    if (!config) {
+      if (cachedFirebaseClient) {
+        await cachedFirebaseClient.stop();
+      }
+      set({
+        cloudSyncStatus: rawConfig.trim() ? 'error' : 'unconfigured',
+        cloudSyncError: rawConfig.trim()
+          ? 'Invalid Firebase Config JSON (requires apiKey, projectId, appId)'
+          : null,
+      });
+      return;
+    }
+
+    if (!roomId) {
+      if (cachedFirebaseClient) {
+        await cachedFirebaseClient.stop();
+      }
+      set({ cloudSyncStatus: 'unconfigured', cloudSyncError: null });
+      return;
+    }
+
+    if (roomId.length < 16) {
+      if (cachedFirebaseClient) {
+        await cachedFirebaseClient.stop();
+      }
+      set({
+        cloudSyncStatus: 'error',
+        cloudSyncError: 'Sync Room Key must be at least 16 characters',
+      });
+      return;
+    }
+
+    set({ cloudSyncStatus: 'connecting', cloudSyncError: null });
+
+    const client = await getFirebaseSyncClient();
+    await client.start(config, roomId, {
+      onRemoteTimer: async (remoteTimer) => {
+        await get().applyRemoteTimerState(remoteTimer);
+      },
+      onRemoteSessions: async (remoteSessions) => {
+        await get().applyRemoteSessions(remoteSessions);
+      },
+      onStatusChange: (clientStatus, error) => {
+        const isStillEnabled = get().settings.firebase_sync_enabled === 'true';
+        const nextStatus = mapFirebaseStatus(clientStatus, isStillEnabled);
+        set((prev) => ({
+          cloudSyncStatus: nextStatus,
+          cloudSyncError: error ?? (nextStatus === 'connected' ? null : prev.cloudSyncError),
+          lastCloudSyncAt:
+            nextStatus === 'connected'
+              ? new Date().toISOString()
+              : prev.lastCloudSyncAt,
+        }));
+      },
+    });
+  },
+
+  async disconnectCloudSync() {
+    if (cachedFirebaseClient) {
+      await cachedFirebaseClient.stop();
+    }
+    set({
+      cloudSyncStatus: 'unconfigured',
+      cloudSyncError: null,
+    });
+  },
+
+  async syncNowWithCloud() {
+    if (!cachedFirebaseClient?.isConnected()) {
+      await get().connectCloudSync();
+    }
+    const client = cachedFirebaseClient;
+    if (!client?.isConnected()) {
+      return {
+        ok: false,
+        error: get().cloudSyncError || 'Cloud sync is not configured or disabled',
+      };
+    }
+
+    try {
+      const adapter = getPlatformAdapter();
+      const allLocal = await adapter.getAllSessionsIncludingDeleted();
+      const cutoff = shiftLocalDateKey(getLocalDateKey(), -30);
+
+      client.pushActiveTimer(get().activeTimer);
+
+      let pushedCount = 0;
+      for (const s of allLocal) {
+        const dateKey =
+          extractDateKey(s.date) ||
+          extractDateKey(s.startedAt) ||
+          extractDateKey(s.createdAt);
+        if ((dateKey && dateKey >= cutoff) || s.syncStatus !== 'synced') {
+          await client.pushSession(s);
+          pushedCount++;
+        }
+      }
+
+      const remoteAll = await client.pullAllSessions();
+      const mergedCount = await get().applyRemoteSessions(remoteAll);
+
+      set({
+        cloudSyncStatus: 'connected',
+        cloudSyncError: null,
+        lastCloudSyncAt: new Date().toISOString(),
+      });
+
+      return { ok: true, count: pushedCount + mergedCount };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      set({ cloudSyncStatus: 'error', cloudSyncError: msg });
+      return { ok: false, error: msg };
+    }
+  },
+
+  async pullFullCloudHistory() {
+    if (!cachedFirebaseClient?.isConnected()) {
+      await get().connectCloudSync();
+    }
+    const client = cachedFirebaseClient;
+    if (!client?.isConnected()) {
+      return {
+        ok: false,
+        error: get().cloudSyncError || 'Cloud sync is not connected',
+      };
+    }
+
+    try {
+      const remoteAll = await client.pullAllSessions();
+      const mergedCount = await get().applyRemoteSessions(remoteAll);
+      set({
+        cloudSyncStatus: 'connected',
+        cloudSyncError: null,
+        lastCloudSyncAt: new Date().toISOString(),
+      });
+      return { ok: true, count: mergedCount };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      set({ cloudSyncStatus: 'error', cloudSyncError: msg });
+      return { ok: false, error: msg };
+    }
+  },
+
+  async testCloudSyncConnection() {
+    const state = get();
+    const config = parseFirebaseConfig(state.settings.firebase_config_json || '');
+    const roomId = (state.settings.firebase_room_id || '').trim();
+    if (!config) {
+      return {
+        ok: false,
+        error: 'Invalid Firebase Config JSON (requires apiKey, projectId, appId)',
+      };
+    }
+    const client = await getFirebaseSyncClient();
+    return client.testConnection(config, roomId);
+  },
+
+  async startVoiceListening() {
+    const wakeWord = (get().settings.voice_wake_word || 'timer').trim() || 'timer';
+    set({ voiceStatus: 'starting', voiceError: null });
+
+    await getVoiceController().start(wakeWord, (ev) => {
+      if (ev.type === 'status') {
+        set({
+          voiceStatus: ev.status || 'off',
+          voiceLocale: ev.locale ?? get().voiceLocale,
+          voiceError: ev.status === 'listening' ? null : get().voiceError,
+        });
+      } else if (ev.type === 'error') {
+        set({
+          voiceStatus: 'error',
+          voiceError: ev.message || 'Voice engine error',
+        });
+      } else if (ev.type === 'transcript' && ev.text) {
+        void get().processVoiceTranscript(ev.text, {
+          confidence: ev.confidence,
+        });
+      }
+    });
+  },
+
+  async stopVoiceListening() {
+    await getVoiceController().stop();
+    set({
+      voiceStatus: 'off',
+      voiceError: null,
+    });
+  },
+
+  async toggleVoiceListening() {
+    const current = get().voiceStatus;
+    if (current === 'listening' || current === 'starting') {
+      await get().stopVoiceListening();
+    } else {
+      await get().startVoiceListening();
+    }
+  },
+
+  async processVoiceTranscript(
+    transcript: string,
+    options?: { ignoreEchoSuppression?: boolean; confidence?: number },
+  ) {
+    const state = get();
+    const wakeWord =
+      (state.settings.voice_wake_word || 'timer').trim() || 'timer';
+    const command = parseVoiceTranscript(transcript, wakeWord);
+
+    set({
+      lastVoiceTranscript: transcript,
+      lastVoiceConfidence: options?.confidence ?? null,
+    });
+
+    const result = await executeVoiceCommand(command, get(), {
+      ignoreEchoSuppression: options?.ignoreEchoSuppression,
+    });
+
+    if (result.toastMessage) {
+      set({
+        lastVoiceAction: result.toastMessage,
+        lastVoiceToast: {
+          id: ++voiceToastCounter,
+          message: result.toastMessage,
+          tone: result.tone,
+        },
+      });
+    }
+
+    return { command, result };
+  },
+}));
+
+export const DEFAULT_WEEKDAY_GOAL_HOURS = 5;
+export const DEFAULT_WEEKEND_GOAL_HOURS = 10;
+
+export function getDailyGoalMs(
+  settings: Record<string, string>,
+  date: Date = new Date(),
+): number {
+  const day = date.getDay();
+  const isWeekend = day === 0 || day === 6;
+  const rawHours = isWeekend
+    ? Number(settings.weekend_goal_hours ?? DEFAULT_WEEKEND_GOAL_HOURS)
+    : Number(settings.weekday_goal_hours ?? DEFAULT_WEEKDAY_GOAL_HOURS);
+  const safeHours =
+    Number.isFinite(rawHours) && rawHours > 0
+      ? rawHours
+      : isWeekend
+        ? DEFAULT_WEEKEND_GOAL_HOURS
+        : DEFAULT_WEEKDAY_GOAL_HOURS;
+  return Math.round(safeHours * 3_600_000);
+}
+
+export function getTodaySessions(
+  state: Pick<StudyStoreState, 'sessions'>,
+  dateKey: string = getLocalDateKey(),
+): StudySession[] {
+  return filterSessionsForDate(state.sessions, dateKey);
+}
+
+export function getTodayTotalMs(
+  state: Pick<StudyStoreState, 'sessions'>,
+  dateKey: string = getLocalDateKey(),
+): number {
+  return getTodaySessions(state, dateKey).reduce(
+    (sum, session) => sum + Math.max(0, session.totalMs),
+    0,
+  );
+}
+
+export function getTodayBreakdownBySubject(
+  state: Pick<StudyStoreState, 'sessions'>,
+  dateKey: string = getLocalDateKey(),
+): Record<string, number> {
+  return getTodaySessions(state, dateKey).reduce<Record<string, number>>(
+    (acc, session) => {
+      const subject = session.subject || 'General';
+      acc[subject] = (acc[subject] || 0) + Math.max(0, session.totalMs);
+      return acc;
+    },
+    {},
+  );
+}
