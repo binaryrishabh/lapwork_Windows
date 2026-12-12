@@ -16,6 +16,7 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -23,6 +24,8 @@ import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -40,6 +43,8 @@ public class LapworkUpdaterPlugin extends Plugin {
     private volatile String readyApkPath = null;
     private volatile String readyVersion = null;
     private volatile String readyReleaseNotes = null;
+    private volatile String downloadingVersion = null;
+    private volatile int downloadingPercent = 0;
 
     @PluginMethod
     public void getAppVersion(PluginCall call) {
@@ -68,25 +73,15 @@ public class LapworkUpdaterPlugin extends Plugin {
                 ? requestedUrl.trim()
                 : DEFAULT_FEED_URL;
 
-        if (readyApkPath != null && readyVersion != null) {
-            File cached = new File(readyApkPath);
-            if (cached.exists() && cached.isFile() && cached.length() > 0) {
-                emitReady(readyVersion, readyReleaseNotes, readyApkPath, manual);
-                JSObject res = new JSObject();
-                res.put("status", "ready");
-                res.put("version", readyVersion);
-                res.put("apkPath", readyApkPath);
-                call.resolve(res);
-                return;
-            }
-            readyApkPath = null;
-            readyVersion = null;
-            readyReleaseNotes = null;
-        }
-
         if (!checkInFlight.compareAndSet(false, true)) {
             JSObject res = new JSObject();
-            res.put("status", "checking");
+            if (downloadingVersion != null) {
+                res.put("status", "downloading");
+                res.put("version", downloadingVersion);
+                res.put("percent", downloadingPercent);
+            } else {
+                res.put("status", "checking");
+            }
             call.resolve(res);
             return;
         }
@@ -111,6 +106,7 @@ public class LapworkUpdaterPlugin extends Plugin {
                 long remoteCode = manifest.optLong("versionCode", 0L);
                 String apkUrl = manifest.optString("apkUrl", "").trim();
                 String releaseNotes = manifest.optString("releaseNotes", "").trim();
+                String expectedSha256 = manifest.optString("sha256", "").trim().toLowerCase();
 
                 if (remoteVersion.isEmpty() || apkUrl.isEmpty()) {
                     throw new IOException("Invalid update manifest missing version or apkUrl.");
@@ -118,6 +114,9 @@ public class LapworkUpdaterPlugin extends Plugin {
 
                 boolean newer = remoteCode > installedCode || isNewerSemver(remoteVersion, installedName);
                 if (!newer) {
+                    readyApkPath = null;
+                    readyVersion = null;
+                    readyReleaseNotes = null;
                     emitUpToDate(installedName, manual);
                     JSObject res = new JSObject();
                     res.put("status", "up-to-date");
@@ -126,7 +125,30 @@ public class LapworkUpdaterPlugin extends Plugin {
                     return;
                 }
 
-                File apkFile = downloadApk(apkUrl, remoteVersion, releaseNotes, manual);
+                // If same version is already verified and cached locally, reuse it;
+                // if a strictly newer remote version exists, download the newer APK instead.
+                if (readyApkPath != null && readyVersion != null && !isNewerSemver(remoteVersion, readyVersion)) {
+                    File cached = new File(readyApkPath);
+                    if (
+                        cached.exists() &&
+                        cached.isFile() &&
+                        cached.length() > 0 &&
+                        (expectedSha256.isEmpty() || expectedSha256.equalsIgnoreCase(computeSha256(cached)))
+                    ) {
+                        emitReady(readyVersion, readyReleaseNotes, readyApkPath, manual);
+                        JSObject res = new JSObject();
+                        res.put("status", "ready");
+                        res.put("version", readyVersion);
+                        res.put("apkPath", readyApkPath);
+                        call.resolve(res);
+                        return;
+                    }
+                    readyApkPath = null;
+                    readyVersion = null;
+                    readyReleaseNotes = null;
+                }
+
+                File apkFile = downloadApk(apkUrl, remoteVersion, expectedSha256, releaseNotes, manual);
                 readyApkPath = apkFile.getAbsolutePath();
                 readyVersion = remoteVersion;
                 readyReleaseNotes = releaseNotes.isEmpty() ? null : releaseNotes;
@@ -147,6 +169,8 @@ public class LapworkUpdaterPlugin extends Plugin {
                 res.put("message", msg);
                 call.resolve(res);
             } finally {
+                downloadingVersion = null;
+                downloadingPercent = 0;
                 checkInFlight.set(false);
             }
         });
@@ -272,7 +296,13 @@ public class LapworkUpdaterPlugin extends Plugin {
         }
     }
 
-    private File downloadApk(String apkUrl, String version, String releaseNotes, boolean manual)
+    private File downloadApk(
+        String apkUrl,
+        String version,
+        String expectedSha256,
+        String releaseNotes,
+        boolean manual
+    )
         throws IOException {
         File updatesDir = new File(getContext().getCacheDir(), "updates");
         if (!updatesDir.exists() && !updatesDir.mkdirs()) {
@@ -285,14 +315,31 @@ public class LapworkUpdaterPlugin extends Plugin {
 
         cleanupOldUpdateFiles(updatesDir, targetApk.getName());
 
+        if (targetApk.exists() && targetApk.isFile() && targetApk.length() > 0) {
+            if (!expectedSha256.isEmpty()) {
+                if (expectedSha256.equalsIgnoreCase(computeSha256(targetApk))) {
+                    return targetApk;
+                }
+                targetApk.delete();
+            }
+        }
+
         HttpURLConnection conn = openWithRedirects(apkUrl, "application/vnd.android.package-archive");
         long totalBytes = conn.getContentLengthLong();
 
-        if (targetApk.exists() && targetApk.isFile() && totalBytes > 0 && targetApk.length() == totalBytes) {
+        if (
+            expectedSha256.isEmpty() &&
+            targetApk.exists() &&
+            targetApk.isFile() &&
+            totalBytes > 0 &&
+            targetApk.length() == totalBytes
+        ) {
             conn.disconnect();
             return targetApk;
         }
 
+        downloadingVersion = version;
+        downloadingPercent = 0;
         emitDownloading(version, 0, releaseNotes, manual);
 
         long downloaded = 0L;
@@ -314,6 +361,7 @@ public class LapworkUpdaterPlugin extends Plugin {
                     long now = System.currentTimeMillis();
                     if (percent >= lastPercent + 2 || now - lastEmitMs >= 300L) {
                         lastPercent = percent;
+                        downloadingPercent = percent;
                         lastEmitMs = now;
                         emitDownloading(version, percent, releaseNotes, manual);
                     }
@@ -329,6 +377,15 @@ public class LapworkUpdaterPlugin extends Plugin {
             throw new IOException("Incomplete APK download (" + downloaded + "/" + totalBytes + " bytes).");
         }
 
+        if (!expectedSha256.isEmpty()) {
+            String actualSha = computeSha256(partFile);
+            if (!expectedSha256.equalsIgnoreCase(actualSha)) {
+                if (partFile.exists()) partFile.delete();
+                if (targetApk.exists()) targetApk.delete();
+                throw new IOException("Downloaded APK failed SHA-256 integrity verification.");
+            }
+        }
+
         if (targetApk.exists()) {
             targetApk.delete();
         }
@@ -336,8 +393,32 @@ public class LapworkUpdaterPlugin extends Plugin {
             throw new IOException("Failed to finalize downloaded APK.");
         }
 
+        downloadingPercent = 100;
         emitDownloading(version, 100, releaseNotes, manual);
         return targetApk;
+    }
+
+    private static String computeSha256(File file) throws IOException {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] buffer = new byte[16 * 1024];
+            try (InputStream fis = new FileInputStream(file)) {
+                int read;
+                while ((read = fis.read(buffer)) != -1) {
+                    digest.update(buffer, 0, read);
+                }
+            }
+            byte[] hash = digest.digest();
+            StringBuilder hex = new StringBuilder(hash.length * 2);
+            for (byte b : hash) {
+                int v = b & 0xff;
+                if (v < 16) hex.append('0');
+                hex.append(Integer.toHexString(v));
+            }
+            return hex.toString();
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IOException("SHA-256 algorithm unavailable.", ex);
+        }
     }
 
     private void cleanupOldUpdateFiles(File updatesDir, String keepName) {

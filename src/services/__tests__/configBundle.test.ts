@@ -22,6 +22,9 @@ describe('1-Click Setup Bundle (configBundle)', () => {
       weekend_goal_hours: '10',
       voice_wake_word: 'timer',
       voice_tts_enabled: 'true',
+      custom_tags_json: JSON.stringify([
+        { code: 'Py', label: 'Python', colorToken: 'subject-os', custom: true },
+      ]),
       // Unlisted / internal keys must NOT be exported
       device_id: 'win-private-id',
       sheets_pending_dates: '["2026-12-12"]',
@@ -43,6 +46,7 @@ describe('1-Click Setup Bundle (configBundle)', () => {
       weekend_goal_hours: '10',
       voice_wake_word: 'timer',
       voice_tts_enabled: 'true',
+      custom_tags_json: inputSettings.custom_tags_json,
     });
     expect(decoded?.device_id).toBeUndefined();
     expect(decoded?.sheets_pending_dates).toBeUndefined();

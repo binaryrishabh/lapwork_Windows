@@ -58,7 +58,7 @@ function serializeTimerForFirestore(timer: ActiveTimerState): Record<string, unk
 function serializeSessionForFirestore(session: StudySession): Record<string, unknown> {
   return {
     id: session.id,
-    name: session.name || 'Untitled Lecture',
+    name: session.name || 'Untitled Session',
     subject: session.subject || 'General',
     date: session.date,
     startedAt: session.startedAt || '',
@@ -106,7 +106,7 @@ function normalizeRemoteSession(
 ): StudySession {
   return {
     id: typeof raw.id === 'string' && raw.id ? raw.id : id,
-    name: typeof raw.name === 'string' ? raw.name : 'Untitled Lecture',
+    name: typeof raw.name === 'string' ? raw.name : 'Untitled Session',
     subject:
       typeof raw.subject === 'string' && raw.subject ? raw.subject : 'General',
     date: typeof raw.date === 'string' ? raw.date : '',

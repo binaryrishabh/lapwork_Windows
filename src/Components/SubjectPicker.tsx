@@ -291,8 +291,21 @@ const SubjectPicker: React.FC<SubjectPickerProps> = ({
                   key={s.code}
                   role="option"
                   aria-selected={isSelected}
+                  tabIndex={0}
                   className={`subject-option ${isSelected ? 'selected' : ''}`}
                   onClick={() => handleSelect(s.code)}
+                  onKeyDown={(e) => {
+                    if (
+                      e.target !== e.currentTarget &&
+                      (e.target as HTMLElement | null)?.closest('button')
+                    ) {
+                      return;
+                    }
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      handleSelect(s.code);
+                    }
+                  }}
                 >
                   <span
                     className="subject-pill"

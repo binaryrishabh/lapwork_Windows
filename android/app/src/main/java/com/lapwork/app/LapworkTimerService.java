@@ -85,7 +85,7 @@ public class LapworkTimerService extends Service {
         );
 
         NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(getApplicationInfo().icon)
+            .setSmallIcon(R.drawable.ic_stat_lapwork)
             .setContentTitle(title)
             .setContentText(body)
             .setContentIntent(contentPendingIntent)

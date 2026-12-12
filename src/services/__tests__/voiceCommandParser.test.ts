@@ -216,6 +216,42 @@ describe('Voice Command Parser & Executor', () => {
       type: 'start',
       lectureName: 'System design',
     });
+
+    // Added universal aliases: begin, session, today's total, save and next, custom tags
+    expect(parseVoiceTranscript('Timer begin coding')).toEqual({
+      type: 'start',
+      lectureName: 'Coding',
+      subject: 'Code',
+    });
+
+    expect(parseVoiceTranscript('Timer start session 7B')).toEqual({
+      type: 'start',
+      lectureName: 'Lec 7B',
+    });
+
+    expect(parseVoiceTranscript('Timer start session')).toEqual({
+      type: 'start',
+      lectureName: '',
+    });
+
+    expect(
+      parseVoiceTranscript('Timer start Python', 'timer', [
+        { code: 'Py', label: 'Python' },
+      ]),
+    ).toEqual({
+      type: 'start',
+      lectureName: 'Python',
+      subject: 'Py',
+    });
+
+    expect(parseVoiceTranscript("Timer today's total")).toEqual({
+      type: 'total',
+    });
+
+    expect(parseVoiceTranscript('Timer save and next 7B')).toEqual({
+      type: 'next',
+      lectureName: 'Lec 7B',
+    });
   });
 
   test('3. Subtract commands parse spoken numbers, hours, half hours, and clamp 1..720', () => {

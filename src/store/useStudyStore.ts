@@ -217,6 +217,7 @@ export interface StudyStoreState {
   activeTimer: ActiveTimerState;
   sessions: StudySession[];
   todaySessions: StudySession[];
+  currentDateKey: string;
   settings: Record<string, string>;
   deviceId: string;
   isHydrated: boolean;
@@ -239,6 +240,7 @@ export interface StudyStoreState {
   lastVoiceToast: VoiceToastNotice | null;
 
   hydrate: () => Promise<void>;
+  refreshTodayBucket: (nowMs?: number) => boolean;
   setLectureMeta: (name: string, subject: string, note?: string) => Promise<void>;
   start: (lectureName?: string, subject?: string, nowMs?: number) => Promise<void>;
   pause: (nowMs?: number) => Promise<void>;
@@ -324,6 +326,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
   activeTimer: createIdleTimerState('', 0, 0),
   sessions: [],
   todaySessions: [],
+  currentDateKey: getLocalDateKey(),
   settings: {},
   deviceId: '',
   isHydrated: false,
@@ -376,6 +379,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       activeTimer: remoteTimer ?? createIdleTimerState(deviceId, 0),
       sessions: cleanSessions,
       todaySessions,
+      currentDateKey: todayKey,
       settings,
       isHydrated: true,
       pendingSheetDates,
@@ -383,6 +387,26 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       lastSheetsSyncError: null,
       sheetsSyncStatus,
     });
+  },
+
+  refreshTodayBucket(nowMs: number = Date.now()) {
+    const state = get();
+    const nextKey = getLocalDateKey(new Date(nowMs));
+    const expected = filterSessionsForDate(state.sessions, nextKey);
+    const sameKey = state.currentDateKey === nextKey;
+    const sameIds =
+      expected.length === state.todaySessions.length &&
+      expected.every((s, idx) => s.id === state.todaySessions[idx]?.id);
+
+    if (sameKey && sameIds) {
+      return false;
+    }
+
+    set({
+      currentDateKey: nextKey,
+      todaySessions: expected,
+    });
+    return true;
   },
 
   async setLectureMeta(name: string, subject: string, note?: string) {
@@ -555,6 +579,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     set({
       sessions: nextSessions,
       todaySessions: filterSessionsForDate(nextSessions, todayKey),
+      currentDateKey: todayKey,
       activeTimer: nextIdle,
     });
 
@@ -606,6 +631,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     set({
       sessions: nextSessions,
       todaySessions: filterSessionsForDate(nextSessions, todayKey),
+      currentDateKey: todayKey,
       activeTimer: nextTimer,
     });
 
@@ -687,6 +713,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     set({
       sessions: nextSessions,
       todaySessions: filterSessionsForDate(nextSessions, todayKey),
+      currentDateKey: todayKey,
     });
 
     const updatedSession = nextSessions.find((s) => s.id === id);
@@ -743,6 +770,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     set({
       sessions: nextSessions,
       todaySessions: filterSessionsForDate(nextSessions, todayKey),
+      currentDateKey: todayKey,
     });
 
     const updatedSession = nextSessions.find((s) => s.id === id);
@@ -772,6 +800,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     set({
       sessions: nextSessions,
       todaySessions: filterSessionsForDate(nextSessions, todayKey),
+      currentDateKey: todayKey,
     });
 
     if (existing) {
@@ -841,6 +870,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       set({
         sessions: nextSessions,
         todaySessions: filterSessionsForDate(nextSessions, todayKey),
+        currentDateKey: todayKey,
         lastCloudSyncAt: new Date().toISOString(),
       });
     }
@@ -1281,27 +1311,41 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
   },
 
   async startVoiceListening() {
-    const wakeWord = (get().settings.voice_wake_word || 'timer').trim() || 'timer';
+    const settings = get().settings;
+    const wakeWord = (settings.voice_wake_word || 'timer').trim() || 'timer';
+    const activeTags = getActiveTagsFromSettings(settings.custom_tags_json);
+    const extraTags = Array.from(
+      new Set(
+        activeTags
+          .flatMap((t) => [t.code, t.label])
+          .map((s) => s.trim())
+          .filter((s) => s.length > 0),
+      ),
+    );
     set({ voiceStatus: 'starting', voiceError: null });
 
-    await getVoiceController().start(wakeWord, (ev) => {
-      if (ev.type === 'status') {
-        set({
-          voiceStatus: ev.status || 'off',
-          voiceLocale: ev.locale ?? get().voiceLocale,
-          voiceError: ev.status === 'listening' ? null : get().voiceError,
-        });
-      } else if (ev.type === 'error') {
-        set({
-          voiceStatus: 'error',
-          voiceError: ev.message || 'Voice engine error',
-        });
-      } else if (ev.type === 'transcript' && ev.text) {
-        void get().processVoiceTranscript(ev.text, {
-          confidence: ev.confidence,
-        });
-      }
-    });
+    await getVoiceController().start(
+      wakeWord,
+      (ev) => {
+        if (ev.type === 'status') {
+          set({
+            voiceStatus: ev.status || 'off',
+            voiceLocale: ev.locale ?? get().voiceLocale,
+            voiceError: ev.status === 'listening' ? null : get().voiceError,
+          });
+        } else if (ev.type === 'error') {
+          set({
+            voiceStatus: 'error',
+            voiceError: ev.message || 'Voice engine error',
+          });
+        } else if (ev.type === 'transcript' && ev.text) {
+          void get().processVoiceTranscript(ev.text, {
+            confidence: ev.confidence,
+          });
+        }
+      },
+      { extraTags },
+    );
   },
 
   async stopVoiceListening() {
@@ -1328,7 +1372,10 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     const state = get();
     const wakeWord =
       (state.settings.voice_wake_word || 'timer').trim() || 'timer';
-    const command = parseVoiceTranscript(transcript, wakeWord);
+    const activeTags = getActiveTagsFromSettings(
+      state.settings.custom_tags_json,
+    );
+    const command = parseVoiceTranscript(transcript, wakeWord, activeTags);
 
     set({
       lastVoiceTranscript: transcript,

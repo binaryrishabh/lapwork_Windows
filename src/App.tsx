@@ -48,6 +48,7 @@ function App() {
   const { theme, toggleTheme } = useTheme();
   const activeTimer = useStudyStore((s) => s.activeTimer);
   const hydrate = useStudyStore((s) => s.hydrate);
+  const refreshTodayBucket = useStudyStore((s) => s.refreshTodayBucket);
   const start = useStudyStore((s) => s.start);
   const pause = useStudyStore((s) => s.pause);
   const resume = useStudyStore((s) => s.resume);
@@ -101,6 +102,26 @@ function App() {
       void stopVoiceListening();
     };
   }, [hydrate, connectCloudSync, disconnectCloudSync, stopVoiceListening]);
+
+  // Midnight local-date rollover check (30s interval + focus/visibility changes)
+  useEffect(() => {
+    const checkRollover = () => {
+      refreshTodayBucket();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        refreshTodayBucket();
+      }
+    };
+    const timerId = window.setInterval(checkRollover, 30_000);
+    window.addEventListener('focus', checkRollover);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.clearInterval(timerId);
+      window.removeEventListener('focus', checkRollover);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [refreshTodayBucket]);
 
   // Global Ctrl+Shift+V voice toggle shortcut from Electron main
   useEffect(() => {

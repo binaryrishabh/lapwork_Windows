@@ -19,6 +19,7 @@ export class VoiceEngineManager {
   private child: ChildProcessWithoutNullStreams | null = null;
   private status: VoiceEngineStatus = "off";
   private wakeWord: string = "timer";
+  private extraTagsCsv: string = "";
   private locale: string | undefined;
   private lastError: string | undefined;
   private stdoutBuffer = "";
@@ -64,7 +65,27 @@ export class VoiceEngineManager {
     };
   }
 
-  async start(options?: { wakeWord?: string }): Promise<{
+  private sanitizeExtraTagsCsv(extraTags?: string[]): string {
+    if (!Array.isArray(extraTags) || extraTags.length === 0) return "";
+    const seen = new Set<string>();
+    const clean: string[] = [];
+    for (const raw of extraTags) {
+      if (typeof raw !== "string") continue;
+      const normalized = raw
+        .replace(/[^a-zA-Z0-9\s\-]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (!normalized || normalized.length > 40) continue;
+      const key = normalized.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      clean.push(normalized);
+      if (clean.length >= 60) break;
+    }
+    return clean.join(",");
+  }
+
+  async start(options?: { wakeWord?: string; extraTags?: string[] }): Promise<{
     success: boolean;
     status: VoiceEngineStatus;
     error?: string;
@@ -78,11 +99,13 @@ export class VoiceEngineManager {
     }
 
     const nextWakeWord = (options?.wakeWord || "timer").trim() || "timer";
+    const nextExtraTagsCsv = this.sanitizeExtraTagsCsv(options?.extraTags);
 
     if (
       this.child &&
       (this.status === "listening" || this.status === "starting") &&
-      this.wakeWord === nextWakeWord
+      this.wakeWord === nextWakeWord &&
+      this.extraTagsCsv === nextExtraTagsCsv
     ) {
       return { success: true, status: this.status };
     }
@@ -99,6 +122,7 @@ export class VoiceEngineManager {
     }
 
     this.wakeWord = nextWakeWord;
+    this.extraTagsCsv = nextExtraTagsCsv;
     this.locale = undefined;
     this.lastError = undefined;
     this.stdoutBuffer = "";
@@ -116,20 +140,25 @@ export class VoiceEngineManager {
           )
         : "powershell.exe";
 
+      const psArgs = [
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        scriptPath,
+        "-WakeWord",
+        nextWakeWord,
+        "-ParentPid",
+        String(process.pid),
+      ];
+      if (nextExtraTagsCsv.length > 0) {
+        psArgs.push("-ExtraTags", nextExtraTagsCsv);
+      }
+
       const proc = spawn(
         fs.existsSync(psExe) ? psExe : "powershell.exe",
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-ExecutionPolicy",
-          "Bypass",
-          "-File",
-          scriptPath,
-          "-WakeWord",
-          nextWakeWord,
-          "-ParentPid",
-          String(process.pid),
-        ],
+        psArgs,
         {
           windowsHide: true,
           stdio: ["pipe", "pipe", "pipe"],
@@ -265,5 +294,32 @@ export class VoiceEngineManager {
       this.onEvent({ type: "status", status: "off" });
     }
     return { success: true };
+  }
+
+  /**
+   * Synchronously terminates the speech sidecar during app quit so no orphan
+   * timeout or child handle blocks process teardown or Squirrel/NSIS installs.
+   */
+  forceStopSync(): void {
+    const proc = this.child;
+    this.child = null;
+    this.stdoutBuffer = "";
+    this.status = "off";
+
+    if (!proc) return;
+    try {
+      if (proc.stdin.writable) {
+        proc.stdin.end("quit\n");
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      if (!proc.killed) {
+        proc.kill();
+      }
+    } catch {
+      // ignore
+    }
   }
 }

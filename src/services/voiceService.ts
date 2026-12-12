@@ -26,7 +26,11 @@ export interface VoiceControllerEvent {
 }
 
 export interface VoiceController {
-  start: (wakeWord: string, onEvent: (ev: VoiceControllerEvent) => void) => Promise<void>;
+  start: (
+    wakeWord: string,
+    onEvent: (ev: VoiceControllerEvent) => void,
+    options?: { extraTags?: string[] },
+  ) => Promise<void>;
   stop: () => Promise<void>;
 }
 
@@ -411,6 +415,7 @@ class ElectronSpeechController implements VoiceController {
   async start(
     wakeWord: string,
     onEvent: (ev: VoiceControllerEvent) => void,
+    options?: { extraTags?: string[] },
   ): Promise<void> {
     const api = window.electronAPI;
     if (!api?.voiceStart) return;
@@ -433,7 +438,10 @@ class ElectronSpeechController implements VoiceController {
     this.subscribed = true;
 
     onEvent({ type: 'status', status: 'starting' });
-    const res = await api.voiceStart({ wakeWord });
+    const res = await api.voiceStart({
+      wakeWord,
+      extraTags: options?.extraTags,
+    });
     if (!res.success && res.error) {
       onEvent({ type: 'error', message: res.error });
     }

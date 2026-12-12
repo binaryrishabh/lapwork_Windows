@@ -41,7 +41,9 @@ public class LapworkVoicePlugin extends Plugin {
 
     private volatile boolean isListening = false;
     private volatile boolean isTtsSpeaking = false;
+    private volatile boolean resumeListeningOnResume = false;
     private boolean askedNotificationPerm = false;
+    private int consecutiveNoMatchCount = 0;
 
     private final Runnable restartRunnable = new Runnable() {
         @Override
@@ -83,6 +85,8 @@ public class LapworkVoicePlugin extends Plugin {
             }
 
             isListening = true;
+            resumeListeningOnResume = false;
+            consecutiveNoMatchCount = 0;
             mainHandler.removeCallbacks(restartRunnable);
             startRecognizerSession();
             emitStatus("listening", "en-IN");
@@ -128,15 +132,32 @@ public class LapworkVoicePlugin extends Plugin {
                     return;
                 }
 
-                // Transient error (no match, speech timeout, busy, client) -> backoff restart
+                // Transient error (no match, speech timeout, busy, client) -> progressive backoff
+                if (
+                    error == SpeechRecognizer.ERROR_NO_MATCH ||
+                    error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                ) {
+                    consecutiveNoMatchCount = Math.min(consecutiveNoMatchCount + 1, 3);
+                } else {
+                    consecutiveNoMatchCount = 1;
+                }
+                long delayMs;
+                if (consecutiveNoMatchCount >= 3) {
+                    delayMs = 3000L;
+                } else if (consecutiveNoMatchCount == 2) {
+                    delayMs = 1800L;
+                } else {
+                    delayMs = 900L;
+                }
                 mainHandler.removeCallbacks(restartRunnable);
                 if (!isTtsSpeaking) {
-                    mainHandler.postDelayed(restartRunnable, 600);
+                    mainHandler.postDelayed(restartRunnable, delayMs);
                 }
             }
 
             @Override
             public void onResults(Bundle results) {
+                consecutiveNoMatchCount = 0;
                 if (results != null && !isTtsSpeaking) {
                     ArrayList<String> matches = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
                     float[] scores = results.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES);
@@ -168,6 +189,8 @@ public class LapworkVoicePlugin extends Plugin {
         intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false);
         intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN");
         intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+        intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L);
+        intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L);
         intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getContext().getPackageName());
 
         try {
@@ -183,6 +206,8 @@ public class LapworkVoicePlugin extends Plugin {
     public void stopListening(PluginCall call) {
         mainHandler.post(() -> {
             isListening = false;
+            resumeListeningOnResume = false;
+            consecutiveNoMatchCount = 0;
             mainHandler.removeCallbacks(restartRunnable);
             destroyRecognizer();
             emitStatus("off", null);
@@ -318,8 +343,7 @@ public class LapworkVoicePlugin extends Plugin {
     ) {
         Intent serviceIntent = new Intent(getContext(), LapworkTimerService.class);
         if ("idle".equals(status)) {
-            serviceIntent.setAction(LapworkTimerService.ACTION_STOP);
-            getContext().startService(serviceIntent);
+            getContext().stopService(serviceIntent);
             return;
         }
 
@@ -389,8 +413,43 @@ public class LapworkVoicePlugin extends Plugin {
     }
 
     @Override
+    protected void handleOnPause() {
+        mainHandler.post(() -> {
+            if (isListening) {
+                resumeListeningOnResume = true;
+                isListening = false;
+                mainHandler.removeCallbacks(restartRunnable);
+                destroyRecognizer();
+                emitStatus("off", null);
+            }
+        });
+        super.handleOnPause();
+    }
+
+    @Override
+    protected void handleOnResume() {
+        super.handleOnResume();
+        mainHandler.post(() -> {
+            if (
+                resumeListeningOnResume &&
+                !isListening &&
+                getPermissionState("microphone") == PermissionState.GRANTED &&
+                SpeechRecognizer.isRecognitionAvailable(getContext())
+            ) {
+                resumeListeningOnResume = false;
+                consecutiveNoMatchCount = 0;
+                isListening = true;
+                mainHandler.removeCallbacks(restartRunnable);
+                startRecognizerSession();
+                emitStatus("listening", "en-IN");
+            }
+        });
+    }
+
+    @Override
     protected void handleOnDestroy() {
         isListening = false;
+        resumeListeningOnResume = false;
         isTtsSpeaking = false;
         mainHandler.removeCallbacks(restartRunnable);
         destroyRecognizer();

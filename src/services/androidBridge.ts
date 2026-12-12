@@ -50,6 +50,7 @@ export interface LapworkUpdaterPluginInterface {
     status: string;
     version?: string;
     currentVersion?: string;
+    percent?: number;
     apkPath?: string;
     message?: string;
   }>;

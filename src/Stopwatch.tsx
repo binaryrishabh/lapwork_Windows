@@ -16,6 +16,7 @@ import {
 import { getLocalDateKey } from './types/study';
 import {
   formatClock,
+  formatGoalHours,
   formatMinutesRounded,
   formatMs,
   formatShortDate,
@@ -48,6 +49,7 @@ function Stopwatch() {
   const activeTimer = useStudyStore((s) => s.activeTimer);
   const sessions = useStudyStore((s) => s.sessions);
   const todaySessions = useStudyStore((s) => s.todaySessions);
+  const currentDateKey = useStudyStore((s) => s.currentDateKey);
   const settings = useStudyStore((s) => s.settings);
   const deviceId = useStudyStore((s) => s.deviceId);
   const isHydrated = useStudyStore((s) => s.isHydrated);
@@ -83,22 +85,25 @@ function Stopwatch() {
   );
   const syncNowWithCloud = useStudyStore((s) => s.syncNowWithCloud);
   const toggleVoiceListening = useStudyStore((s) => s.toggleVoiceListening);
+  const refreshTodayBucket = useStudyStore((s) => s.refreshTodayBucket);
 
-  // Smooth rAF wall-clock tick for zero-drift display
+  // Lightweight 250ms wall-clock tick while running (CSS transitions smooth out dial sweep)
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
+    setNowMs(Date.now());
     if (activeTimer.status !== 'running') {
-      setNowMs(Date.now());
       return;
     }
-    let rafId = 0;
-    const tick = () => {
-      setNowMs(Date.now());
-      rafId = requestAnimationFrame(tick);
-    };
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [activeTimer.status, activeTimer.startedAtEpochMs, activeTimer.version]);
+    const id = window.setInterval(() => {
+      const tickNow = Date.now();
+      setNowMs(tickNow);
+      const tickKey = getLocalDateKey(new Date(tickNow));
+      if (tickKey !== useStudyStore.getState().currentDateKey) {
+        refreshTodayBucket(tickNow);
+      }
+    }, 250);
+    return () => window.clearInterval(id);
+  }, [activeTimer.status, activeTimer.startedAtEpochMs, activeTimer.version, refreshTodayBucket]);
 
   // Controlled lecture title & note synced safely with store
   const [lectureInput, setLectureInput] = useState(activeTimer.lectureName);
@@ -208,6 +213,11 @@ function Stopwatch() {
   const [nextSubject, setNextSubject] = useState(selectedSubject);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [zenMode, setZenMode] = useState(false);
+  const [zenControlsVisible, setZenControlsVisible] = useState(false);
+
+  useEffect(() => {
+    setZenControlsVisible(false);
+  }, [zenMode]);
 
   const nextInputRef = useRef<HTMLInputElement>(null);
   const customInputRef = useRef<HTMLInputElement>(null);
@@ -238,7 +248,7 @@ function Stopwatch() {
   const canSaveOrDiscard =
     activeTimer.status !== 'idle' || rawElapsedMs >= 1000;
 
-  const todayKey = getLocalDateKey(new Date(nowMs));
+  const todayKey = currentDateKey || getLocalDateKey(new Date(nowMs));
   const savedTodayTotalMs = useMemo(
     () => getTodayTotalMs({ sessions }, todayKey),
     [sessions, todayKey],
@@ -528,9 +538,27 @@ function Stopwatch() {
         : 'Start offline hands-free voice control (Ctrl+Shift+V)';
 
   return (
-    <div className={`focus-layout ${zenMode ? 'zen-active' : ''}`}>
+    <div
+      className={`focus-layout ${
+        zenMode ? (zenControlsVisible ? 'zen-active zen-revealed' : 'zen-active') : ''
+      }`}
+    >
       {/* Left 62% — Living Atmospheric Chronograph Stage */}
-      <section className={`focus-canvas state-${activeTimer.status}`}>
+      <section
+        className={`focus-canvas state-${activeTimer.status}`}
+        onClick={(e) => {
+          if (!zenMode) return;
+          const target = e.target as HTMLElement | null;
+          if (
+            target?.closest(
+              'button, input, textarea, select, a, form, .subject-picker, .subject-popover',
+            )
+          ) {
+            return;
+          }
+          setZenControlsVisible((v) => !v);
+        }}
+      >
         <div className="focus-aurora-stage" aria-hidden="true">
           <span className="aurora-orb primary" />
           <span className="aurora-orb secondary" />
@@ -884,7 +912,7 @@ function Stopwatch() {
               {formatMs(savedTodayTotalMs, true)}
             </span>
             <span className="today-goal-caption mono">
-              / {Math.round(dailyGoalMs / 3_600_000)}h goal ({goalProgressPct}%)
+              / {formatGoalHours(dailyGoalMs)} goal ({goalProgressPct}%)
             </span>
           </div>
         </div>

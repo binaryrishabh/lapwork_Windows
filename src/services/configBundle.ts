@@ -11,6 +11,7 @@ export const ALLOWED_BUNDLE_KEYS = [
   'weekend_goal_hours',
   'voice_wake_word',
   'voice_tts_enabled',
+  'custom_tags_json',
 ] as const;
 
 const ALLOWED_KEY_SET = new Set<string>(ALLOWED_BUNDLE_KEYS);

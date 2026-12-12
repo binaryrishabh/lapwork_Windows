@@ -111,7 +111,7 @@ export function buildDaySyncPayload(
     const rawMs =
       Number(s.rawMs || 0) > 0 ? Number(s.rawMs) : netMs + subMs;
     const subject = s.subject || 'General';
-    const lectureName = s.name || 'Untitled Lecture';
+    const lectureName = s.name || 'Untitled Session';
     const netFormatted = formatMs(netMs, true);
 
     totalMs += netMs;

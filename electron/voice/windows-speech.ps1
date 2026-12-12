@@ -1,7 +1,8 @@
 param(
   [string]$WakeWord = "timer",
   [double]$MinConfidence = 0.62,
-  [int]$ParentPid = 0
+  [int]$ParentPid = 0,
+  [string]$ExtraTags = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -87,8 +88,8 @@ try {
     "pause", "hold",
     "resume", "continue", "unpause",
     "save", "save and reset", "finish", "done",
-    "total", "daily total", "how much today", "status",
-    "start", "next", "save and start next"
+    "total", "daily total", "today total", "today's total", "how much today", "status",
+    "start", "begin", "next", "save and start", "save and start next", "save and next"
   )
   $gbSimple = New-Object System.Speech.Recognition.GrammarBuilder
   $gbSimple.Append($wakeChoices)
@@ -132,16 +133,49 @@ try {
   $gbSubSpecial.Append($specialDurations)
   Add-BuiltGrammar $engine $gbSubSpecial "sub-special"
 
-  # 3. Start & Next lecture commands (with optional GATE subject & lecture codes)
-  $lecVerbs = New-Choices @("start", "next", "save and start", "save and start next")
-  $subjects = New-Choices @(
-    "EM", "DM", "GA", "OS", "DBMS", "CN", "COA", "TOC", "CD", "DL", "DS", "Algo", "Revision",
-    "engineering math", "discrete math", "aptitude", "operating system", "database",
-    "networks", "digital logic", "data structures", "algorithms", "compiler", "c programming"
+  # 3. Start & Next session/lecture commands (with universal focus phrases, GATE subjects, custom tags, and lecture codes)
+  $lecVerbs = New-Choices @("start", "begin", "next", "save and start", "save and start next", "save and next")
+  $baseSubjects = @(
+    # Universal Focus presets & common focus targets
+    "deep work", "work", "coding", "programming", "code",
+    "reading", "read", "writing", "write",
+    "planning", "plan", "study", "studying",
+    "system design", "dsa", "practice", "notes", "general",
+    # GATE CS subjects & aliases
+    "EM", "DM", "GA", "OS", "DBMS", "CN", "COA", "TOC", "CD", "DL", "DS", "Algo", "Revision", "Rev", "C",
+    "engineering math", "engineering mathematics", "discrete math", "discrete mathematics",
+    "aptitude", "general aptitude", "operating system", "operating systems", "database", "databases",
+    "networks", "computer networks", "computer organization", "theory of computation",
+    "digital logic", "data structures", "algorithms", "compiler", "compiler design", "c programming"
   )
+  $seenSubjects = @{}
+  $subjectList = New-Object System.Collections.Generic.List[string]
+  foreach ($s in $baseSubjects) {
+    $norm = ($s -replace '\s+', ' ').Trim()
+    if (-not [string]::IsNullOrWhiteSpace($norm)) {
+      $key = $norm.ToLowerInvariant()
+      if (-not $seenSubjects.ContainsKey($key)) {
+        $seenSubjects[$key] = $true
+        $subjectList.Add($norm)
+      }
+    }
+  }
+  if (-not [string]::IsNullOrWhiteSpace($ExtraTags)) {
+    foreach ($rawTag in ($ExtraTags -split ',')) {
+      $cleanTag = ($rawTag -replace '[^a-zA-Z0-9\s\-]', ' ' -replace '\s+', ' ').Trim()
+      if (-not [string]::IsNullOrWhiteSpace($cleanTag) -and $cleanTag.Length -le 40) {
+        $key = $cleanTag.ToLowerInvariant()
+        if (-not $seenSubjects.ContainsKey($key)) {
+          $seenSubjects[$key] = $true
+          $subjectList.Add($cleanTag)
+        }
+      }
+    }
+  }
+  $subjects = New-Choices ($subjectList.ToArray())
   $lecNums = New-Choices (1..60 | ForEach-Object { [string]$_ })
   $lecLetters = New-Choices @("A", "B", "C", "D", "E", "F", "G", "H")
-  $lecWord = New-Choices @("lecture")
+  $lecWord = New-Choices @("lecture", "session")
 
   # "$wake start/next <subject>"
   $gbVerbSubj = New-Object System.Speech.Recognition.GrammarBuilder
@@ -226,10 +260,16 @@ try {
   exit 0
 }
 
-$script:minConf = $MinConfidence
-$eventSub = Register-ObjectEvent -InputObject $engine -EventName SpeechRecognized -Action {
+$sharedState = [hashtable]::Synchronized(@{
+  minConf = [double]$MinConfidence
+  shuttingDown = $false
+  stoppedUnexpectedly = $false
+})
+
+$eventSub = Register-ObjectEvent -InputObject $engine -EventName SpeechRecognized -MessageData $sharedState -Action {
   $res = $EventArgs.Result
-  if ($res -and $res.Confidence -ge $script:minConf -and -not [string]::IsNullOrWhiteSpace($res.Text)) {
+  $state = $Event.MessageData
+  if ($res -and $res.Confidence -ge $state.minConf -and -not [string]::IsNullOrWhiteSpace($res.Text)) {
     $payload = @{
       type = "transcript"
       text = $res.Text
@@ -237,6 +277,24 @@ $eventSub = Register-ObjectEvent -InputObject $engine -EventName SpeechRecognize
     } | ConvertTo-Json -Compress
     [Console]::Out.WriteLine($payload)
     [Console]::Out.Flush()
+  }
+}
+
+$completedSub = Register-ObjectEvent -InputObject $engine -EventName RecognizeCompleted -MessageData $sharedState -Action {
+  $state = $Event.MessageData
+  if (-not $state.shuttingDown) {
+    $errMsg = "Microphone disconnected or audio input stopped."
+    if ($EventArgs -and $EventArgs.Error -and -not [string]::IsNullOrWhiteSpace($EventArgs.Error.Message)) {
+      $errMsg = "Audio input stopped: $($EventArgs.Error.Message)"
+    }
+    $payload = @{
+      type = "error"
+      code = "MIC_DISCONNECTED"
+      message = $errMsg
+    } | ConvertTo-Json -Compress
+    [Console]::Out.WriteLine($payload)
+    [Console]::Out.Flush()
+    $state.stoppedUnexpectedly = $true
   }
 }
 
@@ -255,9 +313,14 @@ try {
   while ($true) {
     Start-Sleep -Milliseconds 250
 
+    if ($sharedState.stoppedUnexpectedly) {
+      break
+    }
+
     if ($stdinTask -ne $null -and $stdinTask.IsCompleted) {
       $line = $stdinTask.Result
       if ($null -eq $line -or $line.Trim() -eq "quit") {
+        $sharedState.shuttingDown = $true
         break
       }
       $stdinTask = [Console]::In.ReadLineAsync()
@@ -266,14 +329,19 @@ try {
     if ($ParentPid -gt 0) {
       $parentAlive = Get-Process -Id $ParentPid -ErrorAction SilentlyContinue
       if (-not $parentAlive) {
+        $sharedState.shuttingDown = $true
         break
       }
     }
   }
 } finally {
+  $sharedState.shuttingDown = $true
   try { $engine.RecognizeAsyncCancel() } catch {}
   if ($eventSub) {
     try { Unregister-Event -SubscriptionId $eventSub.Id -ErrorAction SilentlyContinue } catch {}
+  }
+  if ($completedSub) {
+    try { Unregister-Event -SubscriptionId $completedSub.Id -ErrorAction SilentlyContinue } catch {}
   }
   try { $engine.Dispose() } catch {}
 }

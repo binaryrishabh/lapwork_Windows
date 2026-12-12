@@ -1,6 +1,10 @@
 import React, { useMemo } from 'react';
 import type { StudyTag, TimerStatus } from '../types/study';
-import { formatClock, formatMinutesRounded } from '../utils/formatTime';
+import {
+  formatClock,
+  formatGoalHours,
+  formatMinutesRounded,
+} from '../utils/formatTime';
 
 interface FocusRingProps {
   status: TimerStatus;
@@ -55,12 +59,10 @@ const FocusRing: React.FC<FocusRingProps> = ({
   const goalPct = Math.min(100, Math.round(goalRatio * 100));
   const dashOffset = GOAL_CIRCUMFERENCE * (1 - goalRatio);
 
-  const sweepPosition = useMemo(() => {
+  const { sweepAngleDeg, activeTick } = useMemo(() => {
     const secondsInMinute = (elapsedMs % 60_000) / 1000;
-    const angle = (secondsInMinute / 60) * 2 * Math.PI - Math.PI / 2;
     return {
-      x: DIAL_CENTER + SWEEP_DOT_R * Math.cos(angle),
-      y: DIAL_CENTER + SWEEP_DOT_R * Math.sin(angle),
+      sweepAngleDeg: (elapsedMs / 1000) * 6,
       activeTick: Math.floor(secondsInMinute) % 60,
     };
   }, [elapsedMs]);
@@ -103,7 +105,7 @@ const FocusRing: React.FC<FocusRingProps> = ({
         {/* Outer 60-tick precision bezel */}
         <g aria-hidden="true">
           {BEZEL_TICKS.map((t) => {
-            const isLit = status !== 'idle' && t.index === sweepPosition.activeTick;
+            const isLit = status !== 'idle' && t.index === activeTick;
             return (
               <line
                 key={t.index}
@@ -151,17 +153,25 @@ const FocusRing: React.FC<FocusRingProps> = ({
 
         {/* Second-sweep orbital beacon */}
         {status !== 'idle' && (
-          <g aria-hidden="true">
+          <g
+            aria-hidden="true"
+            className={
+              status === 'running' && elapsedMs >= 250
+                ? 'dial-sweep-arm smooth'
+                : 'dial-sweep-arm'
+            }
+            style={{ transform: `rotate(${sweepAngleDeg}deg)` }}
+          >
             <circle
-              cx={sweepPosition.x}
-              cy={sweepPosition.y}
+              cx={DIAL_CENTER}
+              cy={DIAL_CENTER - SWEEP_DOT_R}
               r={7.5}
               fill={accentStroke}
               opacity={status === 'running' ? 0.24 : 0.14}
             />
             <circle
-              cx={sweepPosition.x}
-              cy={sweepPosition.y}
+              cx={DIAL_CENTER}
+              cy={DIAL_CENTER - SWEEP_DOT_R}
               r={3.2}
               fill={accentStroke}
             />
@@ -192,7 +202,7 @@ const FocusRing: React.FC<FocusRingProps> = ({
               {tagMeta.label}
             </span>
             <span className="dial-goal-meta mono">
-              {goalPct}% of {Math.round(safeGoalMs / 3_600_000)}h
+              {goalPct}% of {formatGoalHours(safeGoalMs)}
             </span>
           </div>
         )}

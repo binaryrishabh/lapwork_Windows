@@ -64,7 +64,7 @@ const TimeChart: React.FC<TimeChartProps> = ({
     <div className="time-chart-box">
       <div className="time-chart-header">
         <div>
-          <h3 className="card-heading">Study Hours Trend</h3>
+          <h3 className="card-heading">Focus Hours Trend</h3>
           <p className="card-subheading">{periodLabel}</p>
         </div>
 
@@ -73,7 +73,7 @@ const TimeChart: React.FC<TimeChartProps> = ({
             <span>{hoveredPoint.label}</span>
             <strong>{formatMs(hoveredPoint.totalMs, true)}</strong>
             <span className="muted">
-              ({hoveredPoint.sessionCount} lecture
+              ({hoveredPoint.sessionCount} session
               {hoveredPoint.sessionCount === 1 ? '' : 's'})
             </span>
           </div>
@@ -90,7 +90,7 @@ const TimeChart: React.FC<TimeChartProps> = ({
           viewBox={`0 0 ${SVG_WIDTH} ${SVG_HEIGHT}`}
           className="time-chart-svg"
           role="img"
-          aria-label="Study hours bar chart"
+          aria-label="Focus hours bar chart"
         >
           {/* Y-axis gridlines */}
           {yTicks.map((tick, idx) => (

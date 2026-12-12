@@ -171,4 +171,67 @@ describe('Update Service & Release Version Bump', () => {
 
     unsubscribe();
   });
+
+  test('4. Discovers newer updates after an earlier download and does not overwrite active download state', async () => {
+    let listener: ((e: AndroidUpdateEventPayload) => void) | null = null;
+    let checkCalls = 0;
+    let stage: 'ready-301' | 'downloading-302' | 'ready-302' = 'ready-301';
+
+    const fakeUpdater: LapworkUpdaterPluginInterface = {
+      async getAppVersion() {
+        return { versionName: '3.0.0', versionCode: 3 };
+      },
+      async checkAndDownloadUpdate(options) {
+        checkCalls++;
+        const manual = Boolean(options?.manual);
+        if (stage === 'ready-301') {
+          listener?.({ status: 'ready', version: '3.0.1', apkPath: '/a/301.apk', manual });
+          return { status: 'ready', version: '3.0.1', apkPath: '/a/301.apk' };
+        }
+        if (stage === 'downloading-302') {
+          listener?.({ status: 'downloading', version: '3.0.2', percent: 42, manual });
+          return { status: 'downloading', version: '3.0.2', percent: 42 };
+        }
+        listener?.({ status: 'ready', version: '3.0.2', apkPath: '/a/302.apk', manual });
+        return { status: 'ready', version: '3.0.2', apkPath: '/a/302.apk' };
+      },
+      async installDownloadedUpdate() {
+        return { status: 'launching' };
+      },
+      async addListener(_eventName, fn) {
+        listener = fn;
+        return { remove: async () => { listener = null; } };
+      },
+    };
+
+    setAndroidBridgeForTesting({ isAndroid: true, updaterPlugin: fakeUpdater });
+    const unsub = subscribeUpdateEvents(() => {});
+
+    // 1) Initial 3.0.1 ready
+    const s1 = await checkForUpdates(false);
+    expect(s1.status).toBe('ready');
+    expect(s1.version).toBe('3.0.1');
+
+    // 2) Later manual check discovers newer 3.0.2 download instead of short-circuiting on 3.0.1
+    stage = 'downloading-302';
+    const s2 = await checkForUpdates(true);
+    expect(s2.status).toBe('downloading');
+    expect(s2.version).toBe('3.0.2');
+    expect(s2.percent).toBe(42);
+    expect(checkCalls).toBe(2);
+
+    // 3) Re-checking mid-download does NOT trigger a concurrent native check or overwrite downloading
+    const s3 = await checkForUpdates(true);
+    expect(s3.status).toBe('downloading');
+    expect(s3.percent).toBe(42);
+    expect(checkCalls).toBe(2);
+
+    // 4) Download finishes
+    listener?.({ status: 'ready', version: '3.0.2', apkPath: '/a/302.apk', manual: true });
+    const s4 = await checkForUpdates(true);
+    expect(s4.status).toBe('ready');
+    expect(s4.version).toBe('3.0.2');
+
+    unsub();
+  });
 });

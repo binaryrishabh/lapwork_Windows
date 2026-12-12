@@ -83,6 +83,7 @@ let isRunning = false;
 let isMinimizingFromMini = false;
 let isInstallingUpdate = false;
 let isManualUpdateCheck = false;
+let isDownloadingUpdate = false;
 let currentUpdateStatus:
   | "idle"
   | "checking"
@@ -91,10 +92,37 @@ let currentUpdateStatus:
   | "ready"
   | "up-to-date"
   | "error" = "idle";
+let activeDownloadInfo: { version: string; releaseNotes?: string } | null = null;
+let lastDownloadPercent = 0;
 let downloadedUpdateInfo: { version: string; releaseNotes?: string } | null =
   null;
 let updateStartupTimer: NodeJS.Timeout | null = null;
 let updateInterval: NodeJS.Timeout | null = null;
+
+function isNewerUpdateVersion(
+  candidate: string | undefined,
+  baseline: string | undefined,
+): boolean {
+  if (!candidate || !baseline) return false;
+  const parse = (raw: string) => {
+    const cleaned = raw.trim().replace(/^v/i, "");
+    const [core, pre = ""] = cleaned.split("-", 2);
+    const parts = core.split(".").map((n) => Number.parseInt(n, 10));
+    if (parts.length < 3 || parts.some((n) => !Number.isFinite(n) || n < 0)) {
+      return null;
+    }
+    return { major: parts[0], minor: parts[1], patch: parts[2], pre };
+  };
+  const a = parse(candidate);
+  const b = parse(baseline);
+  if (!a || !b) return false;
+  if (a.major !== b.major) return a.major > b.major;
+  if (a.minor !== b.minor) return a.minor > b.minor;
+  if (a.patch !== b.patch) return a.patch > b.patch;
+  if (a.pre === "" && b.pre !== "") return true;
+  if (a.pre !== "" && b.pre === "") return false;
+  return a.pre > b.pre;
+}
 
 function formatReleaseNotes(notes: unknown): string | undefined {
   if (typeof notes === "string") {
@@ -375,7 +403,7 @@ function updateTrayMenu() {
   if (!tray) return;
   const contextMenu = Menu.buildFromTemplate([
     {
-      label: isRunning ? "Pause Study" : "Start / Resume Study",
+      label: isRunning ? "Pause Focus" : "Start / Resume Focus",
       click: () => safeSend(mainWindow, "global-shortcut", "toggle"),
     },
     {
@@ -945,7 +973,7 @@ function setupIpcHandlers() {
 
   ipcMain.handle(
     "voice:start",
-    async (_event, options?: { wakeWord?: string }) => {
+    async (_event, options?: { wakeWord?: string; extraTags?: string[] }) => {
       return voiceEngine.start(options);
     },
   );
@@ -960,8 +988,13 @@ function setupIpcHandlers() {
 
   ipcMain.handle("get-update-state", () => ({
     status: currentUpdateStatus,
-    version: downloadedUpdateInfo?.version,
-    releaseNotes: downloadedUpdateInfo?.releaseNotes,
+    version: isDownloadingUpdate
+      ? activeDownloadInfo?.version
+      : downloadedUpdateInfo?.version,
+    releaseNotes: isDownloadingUpdate
+      ? activeDownloadInfo?.releaseNotes
+      : downloadedUpdateInfo?.releaseNotes,
+    percent: isDownloadingUpdate ? lastDownloadPercent : undefined,
   }));
 
   ipcMain.handle("check-for-updates", async () => {
@@ -973,9 +1006,19 @@ function setupIpcHandlers() {
       };
     }
 
-    if (downloadedUpdateInfo) {
-      safeSend(mainWindow, "update-downloaded", downloadedUpdateInfo);
-      return { ok: true, packaged: true };
+    if (isDownloadingUpdate) {
+      isManualUpdateCheck = true;
+      safeSend(mainWindow, "update-available", {
+        version: activeDownloadInfo?.version ?? "",
+        releaseNotes: activeDownloadInfo?.releaseNotes,
+      });
+      if (lastDownloadPercent > 0) {
+        safeSend(mainWindow, "update-progress", {
+          percent: lastDownloadPercent,
+          version: activeDownloadInfo?.version,
+        });
+      }
+      return { ok: true, packaged: true, downloading: true };
     }
 
     isManualUpdateCheck = true;
@@ -987,7 +1030,11 @@ function setupIpcHandlers() {
       if (isManualUpdateCheck) {
         isManualUpdateCheck = false;
         currentUpdateStatus = downloadedUpdateInfo ? "ready" : "error";
-        safeSend(mainWindow, "update-error", { message });
+        if (downloadedUpdateInfo) {
+          safeSend(mainWindow, "update-downloaded", downloadedUpdateInfo);
+        } else {
+          safeSend(mainWindow, "update-error", { message });
+        }
       }
       return { ok: false, packaged: true, message };
     }
@@ -1004,7 +1051,7 @@ function setupIpcHandlers() {
       writeCrashLog(`Pre-update DB save failed: ${err}`);
     }
 
-    void voiceEngine.stop().catch(() => {});
+    voiceEngine.forceStopSync();
 
     try {
       if (miniWindow && !miniWindow.isDestroyed()) {
@@ -1026,6 +1073,9 @@ function setupIpcHandlers() {
   });
 
   ipcMain.on("download-update", () => {
+    if (isDownloadingUpdate) {
+      return;
+    }
     if (downloadedUpdateInfo) {
       safeSend(mainWindow, "update-downloaded", downloadedUpdateInfo);
       return;
@@ -1033,6 +1083,7 @@ function setupIpcHandlers() {
     autoUpdater.downloadUpdate().catch((err) => {
       console.warn("[UPDATER] Download failed:", err);
       writeCrashLog(`Download update failed: ${err}`);
+      isDownloadingUpdate = false;
       if (isManualUpdateCheck) {
         isManualUpdateCheck = false;
         safeSend(mainWindow, "update-error", {
@@ -1244,10 +1295,10 @@ app.whenReady().then(async () => {
 
       autoUpdater.on("checking-for-update", () => {
         console.log("[UPDATER] Checking for updates...");
-        if (!downloadedUpdateInfo) {
+        if (!downloadedUpdateInfo && !isDownloadingUpdate) {
           currentUpdateStatus = "checking";
         }
-        if (isManualUpdateCheck) {
+        if (isManualUpdateCheck && !downloadedUpdateInfo && !isDownloadingUpdate) {
           safeSend(mainWindow, "update-checking", {});
         }
       });
@@ -1255,20 +1306,38 @@ app.whenReady().then(async () => {
       autoUpdater.on("update-available", (info) => {
         console.log("[UPDATER] Update available:", info.version);
         const releaseNotes = formatReleaseNotes(info.releaseNotes);
-        currentUpdateStatus = "available";
+        const supersedesReady =
+          !downloadedUpdateInfo ||
+          isNewerUpdateVersion(info.version, downloadedUpdateInfo.version);
+
+        if (!supersedesReady && downloadedUpdateInfo) {
+          if (isManualUpdateCheck) {
+            isManualUpdateCheck = false;
+            safeSend(mainWindow, "update-downloaded", downloadedUpdateInfo);
+          }
+          return;
+        }
+
+        isDownloadingUpdate = true;
+        lastDownloadPercent = 0;
+        activeDownloadInfo = {
+          version: info.version,
+          releaseNotes,
+        };
+        currentUpdateStatus = "downloading";
         if (isManualUpdateCheck) {
-          safeSend(mainWindow, "update-available", {
-            version: info.version,
-            releaseNotes,
-          });
+          safeSend(mainWindow, "update-available", activeDownloadInfo);
         }
       });
 
       autoUpdater.on("download-progress", (progress) => {
+        if (!isDownloadingUpdate) return;
         currentUpdateStatus = "downloading";
+        lastDownloadPercent = Math.round(progress.percent);
         if (isManualUpdateCheck) {
           safeSend(mainWindow, "update-progress", {
-            percent: Math.round(progress.percent),
+            percent: lastDownloadPercent,
+            version: activeDownloadInfo?.version,
           });
         }
       });
@@ -1279,6 +1348,9 @@ app.whenReady().then(async () => {
           version: info.version,
           releaseNotes: formatReleaseNotes(info.releaseNotes),
         };
+        isDownloadingUpdate = false;
+        activeDownloadInfo = null;
+        lastDownloadPercent = 100;
         downloadedUpdateInfo = payload;
         currentUpdateStatus = "ready";
         isManualUpdateCheck = false;
@@ -1287,25 +1359,33 @@ app.whenReady().then(async () => {
 
       autoUpdater.on("update-not-available", () => {
         console.log("[UPDATER] Already on latest version.");
+        isDownloadingUpdate = false;
+        activeDownloadInfo = null;
         if (!downloadedUpdateInfo) {
           currentUpdateStatus = "up-to-date";
         }
         const wasManual = isManualUpdateCheck;
         isManualUpdateCheck = false;
         if (wasManual) {
-          safeSend(mainWindow, "update-not-available", {
-            version: app.getVersion(),
-          });
+          if (downloadedUpdateInfo) {
+            safeSend(mainWindow, "update-downloaded", downloadedUpdateInfo);
+          } else {
+            safeSend(mainWindow, "update-not-available", {
+              version: app.getVersion(),
+            });
+          }
         }
       });
 
       autoUpdater.on("error", (err) => {
         console.warn("[UPDATER] Error:", err);
         writeCrashLog(`Updater error: ${err}`);
+        isDownloadingUpdate = false;
+        activeDownloadInfo = null;
         currentUpdateStatus = downloadedUpdateInfo ? "ready" : "error";
         const wasManual = isManualUpdateCheck;
         isManualUpdateCheck = false;
-        if (wasManual) {
+        if (wasManual && !downloadedUpdateInfo) {
           safeSend(mainWindow, "update-error", {
             message: err?.message || String(err),
           });
@@ -1317,20 +1397,22 @@ app.whenReady().then(async () => {
         mainWindow.webContents.once("did-finish-load", () => {
           updateStartupTimer = setTimeout(() => {
             updateStartupTimer = null;
-            autoUpdater.checkForUpdates().catch((err) => {
-              console.warn("[UPDATER] Initial update check failed:", err);
-            });
+            if (!isDownloadingUpdate) {
+              autoUpdater.checkForUpdates().catch((err) => {
+                console.warn("[UPDATER] Initial update check failed:", err);
+              });
+            }
           }, 5000);
         });
       }
 
-      // Silent periodic background check every 4 hours
+      // Silent periodic background check every 4 hours (still discovers newer releases after dismissal)
       updateInterval = setInterval(
         () => {
           if (
+            isDownloadingUpdate ||
             currentUpdateStatus === "checking" ||
-            currentUpdateStatus === "downloading" ||
-            currentUpdateStatus === "ready"
+            currentUpdateStatus === "downloading"
           ) {
             return;
           }
@@ -1350,7 +1432,7 @@ app.whenReady().then(async () => {
 
 app.on("before-quit", () => {
   app.isQuitting = true;
-  void voiceEngine.stop();
+  voiceEngine.forceStopSync();
   if (updateStartupTimer) {
     clearTimeout(updateStartupTimer);
     updateStartupTimer = null;
@@ -1359,17 +1441,28 @@ app.on("before-quit", () => {
     clearInterval(updateInterval);
     updateInterval = null;
   }
-  if (miniWindow && !miniWindow.isDestroyed()) miniWindow.close();
-
   try {
-    saveDatabase();
-  } catch (err) {
-    writeCrashLog(
-      `Final save on quit failed: ${err instanceof Error ? err.stack : String(err)}`,
-    );
-  }
+    if (miniWindow && !miniWindow.isDestroyed()) {
+      miniWindow.destroy();
+      miniWindow = null;
+    }
+  } catch {}
+  try {
+    if (tray) {
+      tray.destroy();
+      tray = null;
+    }
+  } catch {}
 
   if (db) {
+    try {
+      saveDatabase();
+    } catch (err) {
+      writeCrashLog(
+        `Final save on quit failed: ${err instanceof Error ? err.stack : String(err)}`,
+      );
+    }
+
     try {
       db.close();
     } catch {}

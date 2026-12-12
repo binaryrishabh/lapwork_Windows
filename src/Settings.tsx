@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { useTheme } from './hooks/useTheme';
 import { exportSetupBundle, parseSetupBundle } from './services/configBundle';
+import { isAndroidNative } from './services/androidBridge';
 import { generateSyncRoomId, parseFirebaseConfig } from './services/syncConflict';
 import {
   checkForUpdates,
@@ -1093,7 +1094,11 @@ function Settings() {
               </p>
             </div>
             <span className="status-tag configured">
-              {isElectron ? 'SQLite Active' : 'Web Fallback'}
+              {isElectron
+                ? 'SQLite Active'
+                : isAndroidNative() || typeof indexedDB !== 'undefined'
+                  ? 'IndexedDB Active'
+                  : 'Web Fallback'}
             </span>
           </div>
 

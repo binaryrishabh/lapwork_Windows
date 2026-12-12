@@ -197,7 +197,10 @@ function ensureNativeListeners(): void {
     if (api.onUpdateChecking) {
       nativeUnsubs.push(
         api.onUpdateChecking(() => {
-          if (currentSnapshot.status !== 'ready') {
+          if (
+            currentSnapshot.status !== 'ready' &&
+            currentSnapshot.status !== 'downloading'
+          ) {
             emitSnapshot({ status: 'checking', manual: true, error: undefined });
           }
         }),
@@ -207,11 +210,21 @@ function ensureNativeListeners(): void {
     if (api.onUpdateAvailable) {
       nativeUnsubs.push(
         api.onUpdateAvailable((data) => {
+          const nextVer = data.version ? normalizeVersion(data.version) : undefined;
+          const supersedesReady =
+            currentSnapshot.status !== 'ready' ||
+            !currentSnapshot.version ||
+            (Boolean(nextVer) && isNewerVersion(nextVer!, currentSnapshot.version));
+          if (!supersedesReady) return;
+
           emitSnapshot({
             status: 'downloading',
-            version: data.version ? normalizeVersion(data.version) : undefined,
+            version: nextVer,
             releaseNotes: data.releaseNotes,
-            percent: 0,
+            percent:
+              currentSnapshot.status === 'downloading'
+                ? currentSnapshot.percent ?? 0
+                : 0,
             manual: true,
             error: undefined,
           });
@@ -222,8 +235,12 @@ function ensureNativeListeners(): void {
     if (api.onUpdateProgress) {
       nativeUnsubs.push(
         api.onUpdateProgress((data) => {
+          if (currentSnapshot.status === 'ready') return;
           emitSnapshot({
             status: 'downloading',
+            version: data.version
+              ? normalizeVersion(data.version)
+              : currentSnapshot.version,
             percent: Math.max(0, Math.min(100, Math.round(data.percent ?? 0))),
             manual: true,
             error: undefined,
@@ -249,7 +266,10 @@ function ensureNativeListeners(): void {
     if (api.onUpdateNotAvailable) {
       nativeUnsubs.push(
         api.onUpdateNotAvailable((data) => {
-          if (currentSnapshot.status !== 'ready') {
+          if (
+            currentSnapshot.status !== 'ready' &&
+            currentSnapshot.status !== 'downloading'
+          ) {
             emitSnapshot({
               status: 'up-to-date',
               version: data?.version ? normalizeVersion(data.version) : undefined,
@@ -264,7 +284,10 @@ function ensureNativeListeners(): void {
     if (api.onUpdateError) {
       nativeUnsubs.push(
         api.onUpdateError((data) => {
-          if (currentSnapshot.status !== 'ready') {
+          if (
+            currentSnapshot.status !== 'ready' &&
+            currentSnapshot.status !== 'downloading'
+          ) {
             emitSnapshot({
               status: 'error',
               error: data?.message || 'Update check failed.',
@@ -288,6 +311,16 @@ function ensureNativeListeners(): void {
               percent: 100,
               error: undefined,
             });
+          } else if (persisted?.status === 'downloading') {
+            emitSnapshot({
+              status: 'downloading',
+              version: persisted.version
+                ? normalizeVersion(persisted.version)
+                : undefined,
+              releaseNotes: persisted.releaseNotes,
+              percent: persisted.percent ?? 0,
+              error: undefined,
+            });
           }
         })
         .catch(() => {
@@ -305,7 +338,11 @@ function ensureNativeListeners(): void {
       .addListener('updateEvent', (event) => {
         const isManual = Boolean(event.manual);
         if (event.status === 'checking') {
-          if (isManual && currentSnapshot.status !== 'ready') {
+          if (
+            isManual &&
+            currentSnapshot.status !== 'ready' &&
+            currentSnapshot.status !== 'downloading'
+          ) {
             emitSnapshot({
               status: 'checking',
               manual: true,
@@ -313,10 +350,17 @@ function ensureNativeListeners(): void {
             });
           }
         } else if (event.status === 'downloading') {
-          if (currentSnapshot.status !== 'ready') {
+          const nextVer = event.version
+            ? normalizeVersion(event.version)
+            : undefined;
+          const supersedesReady =
+            currentSnapshot.status !== 'ready' ||
+            !currentSnapshot.version ||
+            (Boolean(nextVer) && isNewerVersion(nextVer!, currentSnapshot.version));
+          if (supersedesReady) {
             emitSnapshot({
               status: 'downloading',
-              version: event.version ? normalizeVersion(event.version) : undefined,
+              version: nextVer ?? currentSnapshot.version,
               percent: Math.max(0, Math.min(100, Math.round(event.percent ?? 0))),
               releaseNotes: event.releaseNotes,
               manual: isManual,
@@ -333,7 +377,11 @@ function ensureNativeListeners(): void {
             error: undefined,
           });
         } else if (event.status === 'up-to-date') {
-          if (isManual && currentSnapshot.status !== 'ready') {
+          if (
+            isManual &&
+            currentSnapshot.status !== 'ready' &&
+            currentSnapshot.status !== 'downloading'
+          ) {
             emitSnapshot({
               status: 'up-to-date',
               version: event.currentVersion
@@ -344,7 +392,11 @@ function ensureNativeListeners(): void {
             });
           }
         } else if (event.status === 'error') {
-          if (isManual && currentSnapshot.status !== 'ready') {
+          if (
+            isManual &&
+            currentSnapshot.status !== 'ready' &&
+            currentSnapshot.status !== 'downloading'
+          ) {
             emitSnapshot({
               status: 'error',
               error: event.message || 'Update check failed.',
@@ -398,17 +450,21 @@ export async function checkForUpdates(manual = true): Promise<UpdateSnapshot> {
   ensureNativeListeners();
   const platform = getUpdatePlatform();
 
-  if (currentSnapshot.status === 'ready' && currentSnapshot.version) {
-    return emitSnapshot({ status: 'ready', manual });
+  // Never fire a concurrent check or clobber active download progress
+  if (currentSnapshot.status === 'downloading') {
+    return emitSnapshot({ manual });
   }
 
   if (platform === 'windows' && window.electronAPI?.checkForUpdates) {
-    if (manual) {
+    if (manual && currentSnapshot.status !== 'ready') {
       emitSnapshot({ status: 'checking', manual: true, error: undefined });
     }
     try {
       const res = await window.electronAPI.checkForUpdates();
       if (!res.ok) {
+        if (currentSnapshot.status === 'ready') {
+          return currentSnapshot;
+        }
         return emitSnapshot({
           status: 'error',
           manual,
@@ -421,6 +477,9 @@ export async function checkForUpdates(manual = true): Promise<UpdateSnapshot> {
       }
       return currentSnapshot;
     } catch (err) {
+      if (currentSnapshot.status === 'ready') {
+        return currentSnapshot;
+      }
       return emitSnapshot({
         status: 'error',
         manual,
@@ -430,13 +489,21 @@ export async function checkForUpdates(manual = true): Promise<UpdateSnapshot> {
   }
 
   if (platform === 'android') {
-    if (manual) {
+    if (manual && currentSnapshot.status !== 'ready') {
       emitSnapshot({ status: 'checking', manual: true, error: undefined });
     }
     try {
       const res = await getLapworkUpdaterPlugin().checkAndDownloadUpdate({
         manual,
       });
+      if (res.status === 'downloading' && currentSnapshot.status !== 'ready') {
+        return emitSnapshot({
+          status: 'downloading',
+          version: res.version ? normalizeVersion(res.version) : currentSnapshot.version,
+          manual,
+          error: undefined,
+        });
+      }
       if (res.status === 'ready' && res.version) {
         return emitSnapshot({
           status: 'ready',
@@ -447,6 +514,9 @@ export async function checkForUpdates(manual = true): Promise<UpdateSnapshot> {
         });
       }
       if (res.status === 'up-to-date') {
+        if (currentSnapshot.status === 'ready') {
+          return currentSnapshot;
+        }
         if (manual) {
           return emitSnapshot({
             status: 'up-to-date',
@@ -460,6 +530,9 @@ export async function checkForUpdates(manual = true): Promise<UpdateSnapshot> {
         return currentSnapshot;
       }
       if (res.status === 'error') {
+        if (currentSnapshot.status === 'ready') {
+          return currentSnapshot;
+        }
         if (manual) {
           return emitSnapshot({
             status: 'error',
@@ -471,6 +544,9 @@ export async function checkForUpdates(manual = true): Promise<UpdateSnapshot> {
       }
       return currentSnapshot;
     } catch (err) {
+      if (currentSnapshot.status === 'ready') {
+        return currentSnapshot;
+      }
       if (manual) {
         return emitSnapshot({
           status: 'error',

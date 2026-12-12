@@ -63,9 +63,6 @@ jobs:
       - name: Run unit tests
         run: bun test
 
-      - name: Build Electron main process
-        run: bun run build:electron
-
       - name: Package Windows installer
         run: bun run dist
 
@@ -204,6 +201,7 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '21'
+          cache: 'gradle'
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -244,6 +242,7 @@ jobs:
             SIGNED="false"
           fi
 
+          APK_SHA256=$(sha256sum "android-dist/$APK_NAME" | awk '{print $1}')
           PUBLISHED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           node -e '
             const fs = require("fs");
@@ -252,11 +251,12 @@ jobs:
               versionCode: Number(process.argv[2]),
               apkFileName: process.argv[3],
               apkUrl: `https://github.com/binaryrishabh/lapwork_Windows/releases/download/${process.argv[4]}/${process.argv[3]}`,
-              signed: process.argv[5] === "true",
-              publishedAt: process.argv[6],
+              sha256: process.argv[5],
+              signed: process.argv[6] === "true",
+              publishedAt: process.argv[7],
             };
             fs.writeFileSync("android-dist/android-latest.json", JSON.stringify(payload, null, 2) + "\n");
-          ' "$VERSION" "$VERSION_CODE" "$APK_NAME" "$TAG" "$SIGNED" "$PUBLISHED_AT"
+          ' "$VERSION" "$VERSION_CODE" "$APK_NAME" "$TAG" "$APK_SHA256" "$SIGNED" "$PUBLISHED_AT"
 
       - name: Upload Android release artifacts
         uses: actions/upload-artifact@v4

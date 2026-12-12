@@ -1,5 +1,6 @@
 import { beforeEach, afterEach, describe, expect, test } from 'bun:test';
 import { setPlatformAdapter, type PlatformAdapter } from '../../platform';
+import { formatGoalHours } from '../../utils/formatTime';
 import {
   getLocalDateKey,
   type ActiveTimerState,
@@ -371,5 +372,36 @@ describe('useStudyStore', () => {
     );
     expect(useStudyStore.getState().activeTimer.status).toBe('paused');
     expect(useStudyStore.getState().activeTimer.accumulatedMs).toBe(120_000);
+  });
+
+  test('7. refreshTodayBucket updates todaySessions across local midnight rollover and formatGoalHours handles fractions', async () => {
+    const day1Evening = new Date(2026, 11, 12, 23, 30, 0, 0).getTime();
+    const day2Morning = new Date(2026, 11, 13, 0, 5, 0, 0).getTime();
+
+    await useStudyStore.getState().start('Late Night DSA', 'DS', day1Evening);
+    const saved = await useStudyStore
+      .getState()
+      .saveAndReset(day1Evening + 20 * 60_000);
+    expect(saved?.date).toBe('2026-12-12');
+
+    // Simulate store hydrated/operating on 2026-12-12
+    useStudyStore.getState().refreshTodayBucket(day1Evening + 25 * 60_000);
+    expect(useStudyStore.getState().currentDateKey).toBe('2026-12-12');
+    expect(useStudyStore.getState().todaySessions).toHaveLength(1);
+
+    // Roll over across midnight to 2026-12-13
+    const rolled = useStudyStore.getState().refreshTodayBucket(day2Morning);
+    expect(rolled).toBe(true);
+    expect(useStudyStore.getState().currentDateKey).toBe('2026-12-13');
+    expect(useStudyStore.getState().todaySessions).toHaveLength(0);
+
+    // Calling again on the same date with unchanged sessions returns false (no churn)
+    expect(useStudyStore.getState().refreshTodayBucket(day2Morning + 30_000)).toBe(false);
+
+    // Fractional goal formatting
+    expect(formatGoalHours(5 * 3_600_000)).toBe('5h');
+    expect(formatGoalHours(5.5 * 3_600_000)).toBe('5.5h');
+    expect(formatGoalHours(10 * 3_600_000)).toBe('10h');
+    expect(formatGoalHours(7.25 * 3_600_000)).toBe('7.3h');
   });
 });

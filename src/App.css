@@ -508,6 +508,11 @@ textarea.input-field {
   transition: opacity 220ms var(--ease-ui);
 }
 
+.focus-layout.zen-active.zen-revealed .focus-topbar,
+.focus-layout.zen-active.zen-revealed .lecture-context-bar,
+.focus-layout.zen-active.zen-revealed .lecture-note-bar,
+.focus-layout.zen-active.zen-revealed .subtract-dock,
+.focus-layout.zen-active.zen-revealed .focus-shortcuts,
 .focus-layout.zen-active .focus-topbar:hover,
 .focus-layout.zen-active .lecture-context-bar:hover,
 .focus-layout.zen-active .lecture-context-bar:focus-within,
@@ -1043,9 +1048,15 @@ textarea.input-field {
   transition: background var(--duration-fast) var(--ease-ui);
 }
 
-.subject-option:hover {
+.subject-option:hover,
+.subject-option:focus-visible {
   background: var(--bg-hover);
   color: var(--text-primary);
+}
+
+.subject-option:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: -2px;
 }
 
 .subject-option.selected {
@@ -1112,6 +1123,15 @@ textarea.input-field {
   transition:
     stroke-dashoffset 280ms var(--ease-ui),
     stroke 280ms var(--ease-ui);
+}
+
+.dial-sweep-arm {
+  transform-box: view-box;
+  transform-origin: 180px 180px;
+}
+
+.dial-sweep-arm.smooth {
+  transition: transform 240ms linear;
 }
 
 .focus-dial-inner {
@@ -2720,8 +2740,8 @@ textarea.input-field {
 
   .toast-container {
     right: auto;
-    bottom: auto;
-    top: 14px;
+    top: auto;
+    bottom: calc(74px + env(safe-area-inset-bottom, 0px));
     left: 50%;
     transform: translateX(-50%);
     width: calc(100% - 32px);
@@ -2736,5 +2756,11 @@ textarea.input-field {
     width: calc(100% - 24px);
     max-width: 420px;
     animation: none;
+  }
+}
+
+@media (max-width: 479px) {
+  .lecture-context-bar .subject-trigger-label {
+    display: none;
   }
 }

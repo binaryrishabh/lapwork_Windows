@@ -49,6 +49,13 @@ export function formatHoursDecimal(ms: number): string {
   return `${(ms / 3_600_000).toFixed(1)}h`;
 }
 
+export function formatGoalHours(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms) || ms <= 0) return '0h';
+  const hours = ms / 3_600_000;
+  const rounded = Math.round(hours * 10) / 10;
+  return `${rounded}h`;
+}
+
 export function formatShortDate(dateKey: string): string {
   const clean = dateKey.split('T')[0];
   const d = new Date(`${clean}T00:00:00`);

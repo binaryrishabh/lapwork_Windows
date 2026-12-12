@@ -98,6 +98,7 @@ const SUBJECT_ALIASES: Array<{
   { alias: 'data structures', code: 'DS' },
   { alias: 'c programming', code: 'C' },
   { alias: 'c prog', code: 'C' },
+  { alias: 'c', code: 'C' },
 
   // Single-word subject / focus aliases
   { alias: 'aptitude', code: 'GA' },
@@ -243,12 +244,28 @@ function clampMinutes(value: number): number | null {
   return Math.min(720, Math.max(1, Math.round(value)));
 }
 
-function extractSubjectAndLecture(argText: string): {
+export interface VoiceCustomTagInput {
+  code: string;
+  label: string;
+}
+
+function extractSubjectAndLecture(
+  argText: string,
+  customTags?: VoiceCustomTagInput[],
+): {
   lectureName: string;
   subject?: string;
 } {
   let rest = argText.trim();
   if (!rest) return { lectureName: '' };
+
+  if (rest === 'session') {
+    return { lectureName: '' };
+  }
+  if (rest.startsWith('session ')) {
+    rest = rest.slice('session '.length).trim();
+    if (!rest) return { lectureName: '' };
+  }
 
   let detectedSubject: string | undefined;
   let defaultTitle: string | undefined;
@@ -267,6 +284,36 @@ function extractSubjectAndLecture(argText: string): {
     }
   }
 
+  // Fallback to user-defined custom tags if no built-in alias matched
+  if (!detectedSubject && Array.isArray(customTags) && customTags.length > 0) {
+    const candidates: Array<{ phrase: string; code: string; title: string }> = [];
+    for (const t of customTags) {
+      const codeNorm = normalizeText(t.code);
+      const labelNorm = normalizeText(t.label);
+      if (labelNorm) {
+        candidates.push({ phrase: labelNorm, code: t.code, title: t.label });
+      }
+      if (codeNorm && codeNorm !== labelNorm) {
+        candidates.push({ phrase: codeNorm, code: t.code, title: t.label });
+      }
+    }
+    candidates.sort((a, b) => b.phrase.length - a.phrase.length);
+
+    for (const c of candidates) {
+      if (rest === c.phrase) {
+        detectedSubject = c.code;
+        defaultTitle = c.title;
+        rest = '';
+        break;
+      }
+      if (rest.startsWith(`${c.phrase} `)) {
+        detectedSubject = c.code;
+        rest = rest.slice(c.phrase.length).trim();
+        break;
+      }
+    }
+  }
+
   if (!rest) {
     return {
       lectureName: defaultTitle ?? '',
@@ -282,10 +329,16 @@ function extractSubjectAndLecture(argText: string): {
 }
 
 function normalizeLectureCode(rawRest: string): string {
-  const withoutPrefix = rawRest
-    .replace(/^(?:lecture|lec)\s+/, '')
-    .trim();
-  const hadLecPrefix = withoutPrefix !== rawRest;
+  const lecPrefixMatch = rawRest.match(/^(?:lecture|lec)\b\s*(.*)$/);
+  const sessionPrefixMatch = rawRest.match(/^session\b\s*(.*)$/);
+  const hadLecPrefix = Boolean(lecPrefixMatch);
+  const withoutPrefix = (
+    lecPrefixMatch
+      ? lecPrefixMatch[1]
+      : sessionPrefixMatch
+        ? sessionPrefixMatch[1]
+        : rawRest
+  ).trim();
 
   if (!withoutPrefix) {
     return '';
@@ -325,6 +378,7 @@ function normalizeLectureCode(rawRest: string): string {
 export function parseVoiceTranscript(
   transcript: string,
   wakeWord: string = 'timer',
+  customTags?: VoiceCustomTagInput[],
 ): VoiceCommand {
   const raw = transcript || '';
   const normalized = normalizeText(raw);
@@ -402,7 +456,7 @@ export function parseVoiceTranscript(
     }
     if (remainder.startsWith(`${prefix} `)) {
       const arg = remainder.slice(prefix.length).trim();
-      const { lectureName, subject } = extractSubjectAndLecture(arg);
+      const { lectureName, subject } = extractSubjectAndLecture(arg, customTags);
       return {
         type: 'next',
         lectureName,
@@ -411,18 +465,20 @@ export function parseVoiceTranscript(
     }
   }
 
-  // Start
+  // Start / Begin
   if (remainder === 'start' || remainder === 'begin') {
     return { type: 'start', lectureName: '' };
   }
-  if (remainder.startsWith('start ')) {
-    const arg = remainder.slice('start '.length).trim();
-    const { lectureName, subject } = extractSubjectAndLecture(arg);
-    return {
-      type: 'start',
-      lectureName,
-      ...(subject ? { subject } : {}),
-    };
+  for (const startPrefix of ['start ', 'begin ']) {
+    if (remainder.startsWith(startPrefix)) {
+      const arg = remainder.slice(startPrefix.length).trim();
+      const { lectureName, subject } = extractSubjectAndLecture(arg, customTags);
+      return {
+        type: 'start',
+        lectureName,
+        ...(subject ? { subject } : {}),
+      };
+    }
   }
 
   // Subtract forgotten time

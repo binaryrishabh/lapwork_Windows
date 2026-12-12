@@ -48,6 +48,7 @@ export interface PersistedUpdateState {
     | 'error';
   version?: string;
   releaseNotes?: string;
+  percent?: number;
 }
 
 export interface ElectronAPI {
@@ -104,7 +105,12 @@ export interface ElectronAPI {
   setMiniMaxSize: (width: number, height: number) => Promise<void>;
   setMiniMinSize: (width: number, height: number) => Promise<void>;
 
-  checkForUpdates: () => Promise<{ ok: boolean; packaged: boolean; message?: string }>;
+  checkForUpdates: () => Promise<{
+    ok: boolean;
+    packaged: boolean;
+    downloading?: boolean;
+    message?: string;
+  }>;
   getUpdateState: () => Promise<PersistedUpdateState>;
   onUpdateChecking: (callback: (data: UpdateInfoPayload) => void) => () => void;
   onUpdateAvailable: (callback: (data: { version: string; releaseNotes?: string }) => void) => () => void;
@@ -115,7 +121,7 @@ export interface ElectronAPI {
   installUpdateAndRestart: () => void;
   downloadUpdate: () => void;
 
-  voiceStart: (options?: { wakeWord?: string }) => Promise<{
+  voiceStart: (options?: { wakeWord?: string; extraTags?: string[] }) => Promise<{
     success: boolean;
     status: 'off' | 'starting' | 'listening' | 'error';
     error?: string;
