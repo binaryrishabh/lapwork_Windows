@@ -15,22 +15,19 @@ contextBridge.exposeInMainWorld("electronAPI", {
   deleteSession: (id) => ipcRenderer.invoke("db:delete-session", id),
   getSessionsByDate: (date) =>
     ipcRenderer.invoke("db:get-sessions-by-date", date),
+  updateSession: (id, patch) =>
+    ipcRenderer.invoke("db:update-session", id, patch),
+  softDeleteSession: (id) =>
+    ipcRenderer.invoke("db:soft-delete-session", id),
+  markSessionsSynced: (ids) =>
+    ipcRenderer.invoke("db:mark-sessions-synced", ids),
+  getSettings: () => ipcRenderer.invoke("settings:get-all"),
+  setSetting: (key, value) => ipcRenderer.invoke("settings:set", key, value),
+  getTimerState: () => ipcRenderer.invoke("timer-state:get"),
+  saveTimerState: (payload) => ipcRenderer.invoke("timer-state:save", payload),
 
-  updateRunningState: (
-    running,
-    elapsedMs,
-    isDistracted,
-    distractionName,
-    distractionElapsed,
-  ) =>
-    ipcRenderer.send(
-      "update-running-state",
-      running,
-      elapsedMs,
-      isDistracted,
-      distractionName,
-      distractionElapsed,
-    ),
+  updateRunningState: (snapshotOrRunning, elapsedMs) =>
+    ipcRenderer.send("update-running-state", snapshotOrRunning, elapsedMs),
 
   onBeforeClose: (callback) => ipcRenderer.on("before-close", () => callback()),
   removeBeforeCloseListener: () =>

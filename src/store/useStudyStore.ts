@@ -1,0 +1,588 @@
+import { create } from 'zustand';
+import { v4 as uuidv4 } from 'uuid';
+import { getPlatformAdapter } from '../platform';
+import {
+  getLocalDateKey,
+  type ActiveTimerState,
+  type SessionUpdatePatch,
+  type StudySession,
+} from '../types/study';
+
+export function computeNetElapsedMs(
+  timer: ActiveTimerState,
+  nowMs: number = Date.now(),
+): number {
+  if (timer.status === 'running' && timer.startedAtEpochMs !== null) {
+    return Math.max(
+      0,
+      timer.accumulatedMs + Math.max(0, nowMs - timer.startedAtEpochMs),
+    );
+  }
+  return Math.max(0, timer.accumulatedMs);
+}
+
+export function computeRawElapsedMs(
+  timer: ActiveTimerState,
+  nowMs: number = Date.now(),
+): number {
+  return computeNetElapsedMs(timer, nowMs) + Math.max(0, timer.subtractedMs);
+}
+
+export function createIdleTimerState(
+  deviceId: string = '',
+  version: number = 0,
+  nowMs: number = Date.now(),
+): ActiveTimerState {
+  return {
+    status: 'idle',
+    sessionId: null,
+    lectureName: '',
+    subject: 'General',
+    note: '',
+    startedAtEpochMs: null,
+    sessionStartedAtIso: null,
+    accumulatedMs: 0,
+    subtractedMs: 0,
+    version,
+    updatedAtEpochMs: nowMs,
+    updatedByDeviceId: deviceId,
+  };
+}
+
+function filterSessionsForDate(
+  sessions: StudySession[],
+  dateKey: string,
+): StudySession[] {
+  return sessions.filter(
+    (s) => !s.deletedAt && (s.date || '').startsWith(dateKey),
+  );
+}
+
+export interface SubtractResult {
+  deductedMs: number;
+  remainingMs: number;
+}
+
+export interface StudyStoreState {
+  activeTimer: ActiveTimerState;
+  sessions: StudySession[];
+  todaySessions: StudySession[];
+  settings: Record<string, string>;
+  deviceId: string;
+  isHydrated: boolean;
+
+  hydrate: () => Promise<void>;
+  setLectureMeta: (name: string, subject: string, note?: string) => Promise<void>;
+  start: (lectureName?: string, subject?: string, nowMs?: number) => Promise<void>;
+  pause: (nowMs?: number) => Promise<void>;
+  resume: (nowMs?: number) => Promise<void>;
+  subtractActiveTime: (minutes: number, nowMs?: number) => Promise<SubtractResult>;
+  saveAndReset: (nowMs?: number) => Promise<StudySession | null>;
+  saveAndStartNext: (
+    nextLectureName: string,
+    nextSubject?: string,
+    nowMs?: number,
+  ) => Promise<StudySession | null>;
+  resetTimer: (nowMs?: number) => Promise<void>;
+  editSavedSession: (
+    id: string,
+    patch: { name?: string; subject?: string; note?: string; totalMs?: number },
+  ) => Promise<void>;
+  subtractFromSavedSession: (
+    id: string,
+    minutes: number,
+  ) => Promise<SubtractResult>;
+  deleteSavedSession: (id: string) => Promise<void>;
+  applyRemoteTimerState: (remote: ActiveTimerState) => Promise<boolean>;
+  setSetting: (key: string, value: string) => Promise<void>;
+}
+
+function buildSavedSession(
+  timer: ActiveTimerState,
+  deviceId: string,
+  nowMs: number,
+): StudySession {
+  const netMs = Math.round(computeNetElapsedMs(timer, nowMs));
+  const rawMs = Math.round(computeRawElapsedMs(timer, nowMs));
+  const nowIso = new Date(nowMs).toISOString();
+  const dateKey = getLocalDateKey(new Date(nowMs));
+
+  return {
+    id: timer.sessionId || uuidv4(),
+    name: timer.lectureName.trim() || 'Untitled Lecture',
+    subject: timer.subject || 'General',
+    date: dateKey,
+    startedAt: timer.sessionStartedAtIso || nowIso,
+    endedAt: nowIso,
+    rawMs,
+    subtractedMs: Math.round(Math.max(0, timer.subtractedMs)),
+    totalMs: netMs,
+    note: timer.note || '',
+    laps: [],
+    distractions: [],
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    deletedAt: null,
+    syncStatus: 'pending',
+    deviceId,
+  };
+}
+
+export const useStudyStore = create<StudyStoreState>((set, get) => ({
+  activeTimer: createIdleTimerState('', 0, 0),
+  sessions: [],
+  todaySessions: [],
+  settings: {},
+  deviceId: '',
+  isHydrated: false,
+
+  async hydrate() {
+    const adapter = getPlatformAdapter();
+    const todayKey = getLocalDateKey();
+    const [deviceId, remoteTimer, allSessions, todayFromAdapter, settings] =
+      await Promise.all([
+        adapter.getDeviceId(),
+        adapter.getActiveTimerState(),
+        adapter.getSessions(),
+        adapter.getSessionsByDate(todayKey),
+        adapter.getSettings(),
+      ]);
+
+    const cleanSessions = allSessions.filter((s) => !s.deletedAt);
+    const todaySessions =
+      todayFromAdapter.length > 0
+        ? todayFromAdapter.filter((s) => !s.deletedAt)
+        : filterSessionsForDate(cleanSessions, todayKey);
+
+    set({
+      deviceId,
+      activeTimer: remoteTimer ?? createIdleTimerState(deviceId, 0),
+      sessions: cleanSessions,
+      todaySessions,
+      settings,
+      isHydrated: true,
+    });
+  },
+
+  async setLectureMeta(name: string, subject: string, note?: string) {
+    const nowMs = Date.now();
+    const state = get();
+    const timer = state.activeTimer;
+    const nextTimer: ActiveTimerState = {
+      ...timer,
+      lectureName: name,
+      subject: subject || 'General',
+      note: note !== undefined ? note : timer.note,
+      version: timer.version + 1,
+      updatedAtEpochMs: nowMs,
+      updatedByDeviceId: state.deviceId,
+    };
+
+    set({ activeTimer: nextTimer });
+    await getPlatformAdapter().saveActiveTimerState(nextTimer);
+  },
+
+  async start(
+    lectureName?: string,
+    subject?: string,
+    nowMs: number = Date.now(),
+  ) {
+    const state = get();
+    const timer = state.activeTimer;
+
+    if (timer.status === 'running') {
+      if (lectureName !== undefined || subject !== undefined) {
+        const nextTimer: ActiveTimerState = {
+          ...timer,
+          lectureName: lectureName ?? timer.lectureName,
+          subject: subject ?? timer.subject,
+          version: timer.version + 1,
+          updatedAtEpochMs: nowMs,
+          updatedByDeviceId: state.deviceId,
+        };
+        set({ activeTimer: nextTimer });
+        await getPlatformAdapter().saveActiveTimerState(nextTimer);
+      }
+      return;
+    }
+
+    if (timer.status === 'paused') {
+      const nextTimer: ActiveTimerState = {
+        ...timer,
+        status: 'running',
+        lectureName: lectureName ?? timer.lectureName,
+        subject: subject ?? timer.subject,
+        startedAtEpochMs: nowMs,
+        version: timer.version + 1,
+        updatedAtEpochMs: nowMs,
+        updatedByDeviceId: state.deviceId,
+      };
+      set({ activeTimer: nextTimer });
+      await getPlatformAdapter().saveActiveTimerState(nextTimer);
+      return;
+    }
+
+    const nextTimer: ActiveTimerState = {
+      status: 'running',
+      sessionId: uuidv4(),
+      lectureName: lectureName ?? timer.lectureName,
+      subject: subject ?? (timer.subject || 'General'),
+      note: timer.note,
+      startedAtEpochMs: nowMs,
+      sessionStartedAtIso: new Date(nowMs).toISOString(),
+      accumulatedMs: 0,
+      subtractedMs: 0,
+      version: timer.version + 1,
+      updatedAtEpochMs: nowMs,
+      updatedByDeviceId: state.deviceId,
+    };
+
+    set({ activeTimer: nextTimer });
+    await getPlatformAdapter().saveActiveTimerState(nextTimer);
+  },
+
+  async pause(nowMs: number = Date.now()) {
+    const state = get();
+    const timer = state.activeTimer;
+    if (timer.status !== 'running') return;
+
+    const bankedMs = computeNetElapsedMs(timer, nowMs);
+    const nextTimer: ActiveTimerState = {
+      ...timer,
+      status: 'paused',
+      startedAtEpochMs: null,
+      accumulatedMs: bankedMs,
+      version: timer.version + 1,
+      updatedAtEpochMs: nowMs,
+      updatedByDeviceId: state.deviceId,
+    };
+
+    set({ activeTimer: nextTimer });
+    await getPlatformAdapter().saveActiveTimerState(nextTimer);
+  },
+
+  async resume(nowMs: number = Date.now()) {
+    const state = get();
+    const timer = state.activeTimer;
+    if (timer.status !== 'paused') return;
+
+    const nextTimer: ActiveTimerState = {
+      ...timer,
+      status: 'running',
+      startedAtEpochMs: nowMs,
+      version: timer.version + 1,
+      updatedAtEpochMs: nowMs,
+      updatedByDeviceId: state.deviceId,
+    };
+
+    set({ activeTimer: nextTimer });
+    await getPlatformAdapter().saveActiveTimerState(nextTimer);
+  },
+
+  async subtractActiveTime(minutes: number, nowMs: number = Date.now()) {
+    const state = get();
+    const timer = state.activeTimer;
+    const currentNet = computeNetElapsedMs(timer, nowMs);
+    const requestedMs = Math.max(0, minutes) * 60_000;
+    const deductedMs = Math.min(currentNet, requestedMs);
+    const remainingMs = currentNet - deductedMs;
+
+    const nextTimer: ActiveTimerState = {
+      ...timer,
+      accumulatedMs: remainingMs,
+      startedAtEpochMs: timer.status === 'running' ? nowMs : null,
+      subtractedMs: timer.subtractedMs + deductedMs,
+      version: timer.version + 1,
+      updatedAtEpochMs: nowMs,
+      updatedByDeviceId: state.deviceId,
+    };
+
+    set({ activeTimer: nextTimer });
+    await getPlatformAdapter().saveActiveTimerState(nextTimer);
+    return { deductedMs, remainingMs };
+  },
+
+  async saveAndReset(nowMs: number = Date.now()) {
+    const state = get();
+    const timer = state.activeTimer;
+    const rawMs = computeRawElapsedMs(timer, nowMs);
+
+    if (rawMs < 1000) {
+      return null;
+    }
+
+    const adapter = getPlatformAdapter();
+    const session = buildSavedSession(timer, state.deviceId, nowMs);
+    const nextIdle = createIdleTimerState(
+      state.deviceId,
+      timer.version + 1,
+      nowMs,
+    );
+    const nextSessions = [session, ...state.sessions];
+    const todayKey = getLocalDateKey(new Date(nowMs));
+
+    await adapter.saveSession(session);
+    await adapter.saveActiveTimerState(nextIdle);
+
+    set({
+      sessions: nextSessions,
+      todaySessions: filterSessionsForDate(nextSessions, todayKey),
+      activeTimer: nextIdle,
+    });
+
+    return session;
+  },
+
+  async saveAndStartNext(
+    nextLectureName: string,
+    nextSubject?: string,
+    nowMs: number = Date.now(),
+  ) {
+    const state = get();
+    const timer = state.activeTimer;
+    const adapter = getPlatformAdapter();
+    const rawMs = computeRawElapsedMs(timer, nowMs);
+
+    let savedSession: StudySession | null = null;
+    let nextSessions = state.sessions;
+
+    if (rawMs >= 1000) {
+      savedSession = buildSavedSession(timer, state.deviceId, nowMs);
+      await adapter.saveSession(savedSession);
+      nextSessions = [savedSession, ...state.sessions];
+    }
+
+    const resolvedSubject = nextSubject ?? (timer.subject || 'General');
+    const nextTimer: ActiveTimerState = {
+      status: 'running',
+      sessionId: uuidv4(),
+      lectureName: nextLectureName,
+      subject: resolvedSubject,
+      note: '',
+      startedAtEpochMs: nowMs,
+      sessionStartedAtIso: new Date(nowMs).toISOString(),
+      accumulatedMs: 0,
+      subtractedMs: 0,
+      version: timer.version + 1,
+      updatedAtEpochMs: nowMs,
+      updatedByDeviceId: state.deviceId,
+    };
+
+    await adapter.saveActiveTimerState(nextTimer);
+
+    const todayKey = getLocalDateKey(new Date(nowMs));
+    set({
+      sessions: nextSessions,
+      todaySessions: filterSessionsForDate(nextSessions, todayKey),
+      activeTimer: nextTimer,
+    });
+
+    return savedSession;
+  },
+
+  async resetTimer(nowMs: number = Date.now()) {
+    const state = get();
+    const nextIdle = createIdleTimerState(
+      state.deviceId,
+      state.activeTimer.version + 1,
+      nowMs,
+    );
+
+    set({ activeTimer: nextIdle });
+    await getPlatformAdapter().saveActiveTimerState(nextIdle);
+  },
+
+  async editSavedSession(
+    id: string,
+    patch: { name?: string; subject?: string; note?: string; totalMs?: number },
+  ) {
+    const state = get();
+    const existing = state.sessions.find((s) => s.id === id);
+    if (!existing) return;
+
+    const nowIso = new Date().toISOString();
+    const updatePatch: SessionUpdatePatch = {};
+
+    if (patch.name !== undefined) updatePatch.name = patch.name;
+    if (patch.subject !== undefined) updatePatch.subject = patch.subject;
+    if (patch.note !== undefined) updatePatch.note = patch.note;
+
+    if (patch.totalMs !== undefined) {
+      const nextTotalMs = Math.max(0, Math.round(patch.totalMs));
+      const baseRawMs =
+        existing.rawMs > 0 ? existing.rawMs : existing.totalMs + existing.subtractedMs;
+
+      if (nextTotalMs < existing.totalMs) {
+        const diff = existing.totalMs - nextTotalMs;
+        const nextSubtractedMs = existing.subtractedMs + diff;
+        updatePatch.totalMs = nextTotalMs;
+        updatePatch.subtractedMs = nextSubtractedMs;
+        updatePatch.rawMs = Math.max(baseRawMs, nextTotalMs + nextSubtractedMs);
+      } else if (nextTotalMs > existing.totalMs) {
+        const increase = nextTotalMs - existing.totalMs;
+        const restoredFromSubtracted = Math.min(existing.subtractedMs, increase);
+        const nextSubtractedMs = existing.subtractedMs - restoredFromSubtracted;
+        updatePatch.totalMs = nextTotalMs;
+        updatePatch.subtractedMs = nextSubtractedMs;
+        updatePatch.rawMs =
+          baseRawMs + (increase - restoredFromSubtracted);
+      } else {
+        updatePatch.totalMs = nextTotalMs;
+      }
+    }
+
+    await getPlatformAdapter().updateSession(id, updatePatch);
+
+    const nextSessions = state.sessions.map((s) =>
+      s.id === id
+        ? {
+            ...s,
+            ...updatePatch,
+            updatedAt: nowIso,
+            syncStatus: 'pending' as const,
+          }
+        : s,
+    );
+    const todayKey = getLocalDateKey();
+
+    set({
+      sessions: nextSessions,
+      todaySessions: filterSessionsForDate(nextSessions, todayKey),
+    });
+  },
+
+  async subtractFromSavedSession(id: string, minutes: number) {
+    const state = get();
+    const existing = state.sessions.find((s) => s.id === id);
+    if (!existing) {
+      return { deductedMs: 0, remainingMs: 0 };
+    }
+
+    const requestedMs = Math.max(0, minutes) * 60_000;
+    const deductedMs = Math.min(existing.totalMs, requestedMs);
+    const remainingMs = existing.totalMs - deductedMs;
+    const nextSubtractedMs = existing.subtractedMs + deductedMs;
+    const nextRawMs =
+      existing.rawMs > 0 ? existing.rawMs : existing.totalMs + existing.subtractedMs;
+    const nowIso = new Date().toISOString();
+
+    const updatePatch: SessionUpdatePatch = {
+      totalMs: remainingMs,
+      rawMs: nextRawMs,
+      subtractedMs: nextSubtractedMs,
+    };
+
+    await getPlatformAdapter().updateSession(id, updatePatch);
+
+    const nextSessions = state.sessions.map((s) =>
+      s.id === id
+        ? {
+            ...s,
+            totalMs: remainingMs,
+            rawMs: nextRawMs,
+            subtractedMs: nextSubtractedMs,
+            updatedAt: nowIso,
+            syncStatus: 'pending' as const,
+          }
+        : s,
+    );
+    const todayKey = getLocalDateKey();
+
+    set({
+      sessions: nextSessions,
+      todaySessions: filterSessionsForDate(nextSessions, todayKey),
+    });
+
+    return { deductedMs, remainingMs };
+  },
+
+  async deleteSavedSession(id: string) {
+    await getPlatformAdapter().softDeleteSession(id);
+    const state = get();
+    const nextSessions = state.sessions.filter((s) => s.id !== id);
+    const todayKey = getLocalDateKey();
+
+    set({
+      sessions: nextSessions,
+      todaySessions: filterSessionsForDate(nextSessions, todayKey),
+    });
+  },
+
+  async applyRemoteTimerState(remote: ActiveTimerState) {
+    const local = get().activeTimer;
+    const isNewer =
+      remote.updatedAtEpochMs > local.updatedAtEpochMs ||
+      (remote.updatedAtEpochMs === local.updatedAtEpochMs &&
+        remote.version > local.version);
+
+    if (!isNewer) {
+      return false;
+    }
+
+    set({ activeTimer: remote });
+    await getPlatformAdapter().saveActiveTimerState(remote);
+    return true;
+  },
+
+  async setSetting(key: string, value: string) {
+    await getPlatformAdapter().setSetting(key, value);
+    set((state) => ({
+      settings: {
+        ...state.settings,
+        [key]: value,
+      },
+    }));
+  },
+}));
+
+export const DEFAULT_WEEKDAY_GOAL_HOURS = 5;
+export const DEFAULT_WEEKEND_GOAL_HOURS = 10;
+
+export function getDailyGoalMs(
+  settings: Record<string, string>,
+  date: Date = new Date(),
+): number {
+  const day = date.getDay();
+  const isWeekend = day === 0 || day === 6;
+  const rawHours = isWeekend
+    ? Number(settings.weekend_goal_hours ?? DEFAULT_WEEKEND_GOAL_HOURS)
+    : Number(settings.weekday_goal_hours ?? DEFAULT_WEEKDAY_GOAL_HOURS);
+  const safeHours =
+    Number.isFinite(rawHours) && rawHours > 0
+      ? rawHours
+      : isWeekend
+        ? DEFAULT_WEEKEND_GOAL_HOURS
+        : DEFAULT_WEEKDAY_GOAL_HOURS;
+  return Math.round(safeHours * 3_600_000);
+}
+
+export function getTodaySessions(
+  state: Pick<StudyStoreState, 'sessions'>,
+  dateKey: string = getLocalDateKey(),
+): StudySession[] {
+  return filterSessionsForDate(state.sessions, dateKey);
+}
+
+export function getTodayTotalMs(
+  state: Pick<StudyStoreState, 'sessions'>,
+  dateKey: string = getLocalDateKey(),
+): number {
+  return getTodaySessions(state, dateKey).reduce(
+    (sum, session) => sum + Math.max(0, session.totalMs),
+    0,
+  );
+}
+
+export function getTodayBreakdownBySubject(
+  state: Pick<StudyStoreState, 'sessions'>,
+  dateKey: string = getLocalDateKey(),
+): Record<string, number> {
+  return getTodaySessions(state, dateKey).reduce<Record<string, number>>(
+    (acc, session) => {
+      const subject = session.subject || 'General';
+      acc[subject] = (acc[subject] || 0) + Math.max(0, session.totalMs);
+      return acc;
+    },
+    {},
+  );
+}

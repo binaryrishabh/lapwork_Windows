@@ -1,647 +1,199 @@
-import React, {
-  useMemo,
-  useState,
-  useCallback,
-  useRef,
-  useEffect,
-} from "react";
-import { formatMs } from "../utils/formatTime";
+import React, { useState } from 'react';
+import { formatMs } from '../utils/formatTime';
 
-function TimeChart({ sessions, chartType, setChartType, stats }) {
-  const [tooltip, setTooltip] = useState(null); // { x, y, data } or null
+export interface ChartBarPoint {
+  key: string;
+  label: string;
+  shortLabel: string;
+  totalMs: number;
+  hours: number;
+  sessionCount: number;
+  targetHours?: number;
+}
 
-  const chartScrollRef = useRef(null);
-  const tooltipRef = useRef(null);
-  const [chartWidth, setChartWidth] = useState(800);
+interface TimeChartProps {
+  points: ChartBarPoint[];
+  targetHours: number | null;
+  periodLabel: string;
+}
 
-  useEffect(() => {
-    const updateWidth = () => {
-      if (chartScrollRef.current) {
-        setChartWidth(chartScrollRef.current.clientWidth);
-      }
-    };
-    updateWidth();
-    const observer = new ResizeObserver(updateWidth);
-    if (chartScrollRef.current) {
-      observer.observe(chartScrollRef.current);
-    }
-    window.addEventListener("resize", updateWidth);
-    return () => {
-      observer.disconnect();
-      window.removeEventListener("resize", updateWidth);
-    };
-  }, []);
+const SVG_WIDTH = 760;
+const SVG_HEIGHT = 240;
+const PAD_TOP = 20;
+const PAD_BOTTOM = 32;
+const PAD_LEFT = 40;
+const PAD_RIGHT = 16;
 
-  const views = [
-    { key: "weekly", label: "Week" },
-    { key: "monthly", label: "Month" },
-    { key: "yearly", label: "Year" },
-  ];
+const TimeChart: React.FC<TimeChartProps> = ({
+  points,
+  targetHours,
+  periodLabel,
+}) => {
+  const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
-  const { bars, displayTotalMs } = useMemo(() => {
-    const now = new Date();
-    now.setHours(23, 59, 59, 999);
-    const todayStr = now.toISOString().split("T")[0];
-
-    const normalizedSessions = [];
-    sessions.forEach((s) => {
-      let dateStr = null;
-      if (s.date) {
-        if (s.date.includes("T")) dateStr = s.date.split("T")[0];
-        else if (s.date.includes(" ")) dateStr = s.date.split(" ")[0];
-        else dateStr = s.date;
-      }
-      if (dateStr && dateStr.match(/^\d{4}-\d{2}-\d{2}$/)) {
-        normalizedSessions.push({
-          dateStr,
-          totalMs: Number(s.totalMs || s.total_ms || 0),
-          distractions: (s.distractions || []).map((d) => ({
-            durationMs: Number(d.durationMs || d.duration_ms || 0),
-          })),
-        });
-      }
-    });
-
-    if (chartType === "weekly") {
-      const dayOfWeek = now.getDay();
-      const mondayOffset = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
-      const monday = new Date(now);
-      monday.setDate(now.getDate() + mondayOffset);
-      monday.setHours(0, 0, 0, 0);
-
-      const bars = [];
-      const dayNames = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-      let weekTotalMs = 0;
-
-      for (let i = 0; i < 7; i++) {
-        const date = new Date(monday);
-        date.setDate(monday.getDate() + i);
-        const yyyy = date.getFullYear();
-        const mm = String(date.getMonth() + 1).padStart(2, "0");
-        const dd = String(date.getDate()).padStart(2, "0");
-        const dateStr = `${yyyy}-${mm}-${dd}`;
-        const monthNames = [
-          "Jan",
-          "Feb",
-          "Mar",
-          "Apr",
-          "May",
-          "Jun",
-          "Jul",
-          "Aug",
-          "Sep",
-          "Oct",
-          "Nov",
-          "Dec",
-        ];
-
-        let dayProductiveMs = 0;
-        let dayDistractedMs = 0;
-        let daySessions = 0;
-
-        normalizedSessions.forEach((s) => {
-          if (s.dateStr === dateStr) {
-            dayProductiveMs += s.totalMs;
-            dayDistractedMs += s.distractions.reduce(
-              (sum, d) => sum + d.durationMs,
-              0,
-            );
-            daySessions++;
-          }
-        });
-
-        if (!(date > now)) {
-          weekTotalMs += dayProductiveMs;
-        }
-
-        const dayTotalMs = dayProductiveMs + dayDistractedMs;
-        const dayFocusRate =
-          dayTotalMs > 0 ? Math.round((dayProductiveMs / dayTotalMs) * 100) : 0;
-        const dayAvgSession =
-          daySessions > 0 ? dayProductiveMs / daySessions : 0;
-
-        bars.push({
-          label: dayNames[i],
-          sublabel: `${dd} ${monthNames[date.getMonth()]}`,
-          ms: dayProductiveMs,
-          hours: Math.round((dayProductiveMs / 3600000) * 100) / 100,
-          isToday: dateStr === todayStr,
-          isFuture: date > now,
-          // Tooltip data
-          tooltipData: {
-            dateLabel: `${dayNames[i]}, ${dd} ${monthNames[date.getMonth()]}`,
-            totalMs: dayTotalMs,
-            productiveMs: dayProductiveMs,
-            distractedMs: dayDistractedMs,
-            avgSessionMs: dayAvgSession,
-            focusRate: dayFocusRate,
-            sessions: daySessions,
-          },
-        });
-      }
-
-      return { bars, displayTotalMs: weekTotalMs };
-    }
-
-    if (chartType === "monthly") {
-      const year = now.getFullYear();
-      const month = now.getMonth();
-      const daysInMonth = new Date(year, month + 1, 0).getDate();
-      const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-      const monthNames = [
-        "Jan",
-        "Feb",
-        "Mar",
-        "Apr",
-        "May",
-        "Jun",
-        "Jul",
-        "Aug",
-        "Sep",
-        "Oct",
-        "Nov",
-        "Dec",
-      ];
-
-      const bars = [];
-      let monthTotalMs = 0;
-
-      for (let day = 1; day <= daysInMonth; day++) {
-        const mm = String(month + 1).padStart(2, "0");
-        const dd = String(day).padStart(2, "0");
-        const dateStr = `${year}-${mm}-${dd}`;
-        const date = new Date(year, month, day);
-
-        let dayProductiveMs = 0;
-        let dayDistractedMs = 0;
-        let daySessions = 0;
-
-        normalizedSessions.forEach((s) => {
-          if (s.dateStr === dateStr) {
-            dayProductiveMs += s.totalMs;
-            dayDistractedMs += s.distractions.reduce(
-              (sum, d) => sum + d.durationMs,
-              0,
-            );
-            daySessions++;
-          }
-        });
-
-        if (!(date > now)) {
-          monthTotalMs += dayProductiveMs;
-        }
-
-        const dayTotalMs = dayProductiveMs + dayDistractedMs;
-        const dayFocusRate =
-          dayTotalMs > 0 ? Math.round((dayProductiveMs / dayTotalMs) * 100) : 0;
-        const dayAvgSession =
-          daySessions > 0 ? dayProductiveMs / daySessions : 0;
-
-        bars.push({
-          label: String(day),
-          sublabel: dayNames[date.getDay()],
-          ms: dayProductiveMs,
-          hours: Math.round((dayProductiveMs / 3600000) * 100) / 100,
-          isToday: dateStr === todayStr,
-          isFuture: date > now,
-          tooltipData: {
-            dateLabel: `${dayNames[date.getDay()]}, ${dd} ${monthNames[month]}`,
-            totalMs: dayTotalMs,
-            productiveMs: dayProductiveMs,
-            distractedMs: dayDistractedMs,
-            avgSessionMs: dayAvgSession,
-            focusRate: dayFocusRate,
-            sessions: daySessions,
-          },
-        });
-      }
-
-      return { bars, displayTotalMs: monthTotalMs };
-    }
-
-    if (chartType === "yearly") {
-      const year = now.getFullYear();
-      const monthNames = [
-        "Jan",
-        "Feb",
-        "Mar",
-        "Apr",
-        "May",
-        "Jun",
-        "Jul",
-        "Aug",
-        "Sep",
-        "Oct",
-        "Nov",
-        "Dec",
-      ];
-      const currentMonth = now.getMonth();
-
-      const bars = [];
-      let yearTotalMs = 0;
-
-      for (let month = 0; month < 12; month++) {
-        let monthProductiveMs = 0;
-        let monthDistractedMs = 0;
-        let monthSessions = 0;
-
-        normalizedSessions.forEach((s) => {
-          const parts = s.dateStr.split("-");
-          if (parts.length === 3) {
-            if (
-              parseInt(parts[0], 10) === year &&
-              parseInt(parts[1], 10) - 1 === month
-            ) {
-              monthProductiveMs += s.totalMs;
-              monthDistractedMs += s.distractions.reduce(
-                (sum, d) => sum + d.durationMs,
-                0,
-              );
-              monthSessions++;
-            }
-          }
-        });
-
-        if (month <= currentMonth) {
-          yearTotalMs += monthProductiveMs;
-        }
-
-        const monthTotalMs = monthProductiveMs + monthDistractedMs;
-        const monthFocusRate =
-          monthTotalMs > 0
-            ? Math.round((monthProductiveMs / monthTotalMs) * 100)
-            : 0;
-        const monthAvgSession =
-          monthSessions > 0 ? monthProductiveMs / monthSessions : 0;
-
-        bars.push({
-          label: monthNames[month],
-          ms: monthProductiveMs,
-          hours: Math.round((monthProductiveMs / 3600000) * 100) / 100,
-          isCurrent: month === currentMonth,
-          isFuture: month > currentMonth,
-          tooltipData: {
-            dateLabel: monthNames[month] + " " + year,
-            totalMs: monthTotalMs,
-            productiveMs: monthProductiveMs,
-            distractedMs: monthDistractedMs,
-            avgSessionMs: monthAvgSession,
-            focusRate: monthFocusRate,
-            sessions: monthSessions,
-          },
-        });
-      }
-
-      return { bars, displayTotalMs: yearTotalMs };
-    }
-
-    return { bars: [], displayTotalMs: 0 };
-  }, [sessions, chartType]);
-
-  // Bar hover handlers
-  const handleBarEnter = useCallback((e, bar) => {
-    const rect = e.currentTarget
-      .closest(".chart-scroll")
-      .getBoundingClientRect();
-    setTooltip({
-      x: e.clientX - rect.left + 16,
-      y: e.clientY - rect.top - 10,
-      data: bar.tooltipData,
-    });
-  }, []);
-
-  const handleBarMove = useCallback(
-    (e) => {
-      if (!tooltip) return;
-      const container = e.currentTarget.closest(".chart-scroll");
-      const containerRect = container.getBoundingClientRect();
-
-      const tooltipHeight = tooltipRef.current
-        ? tooltipRef.current.offsetHeight
-        : 100;
-      const tooltipWidth = tooltipRef.current
-        ? tooltipRef.current.offsetWidth
-        : 180;
-      const mouseY = e.clientY - containerRect.top;
-      const containerHeight = containerRect.height;
-
-      const gap = 10; // gap between cursor and tooltip
-
-      let tooltipY;
-      let flipped = false;
-
-      // Check if showing above cursor would overflow top
-      if (mouseY - tooltipHeight - gap < 0) {
-        // Show below cursor
-        tooltipY = mouseY + gap;
-        flipped = true;
-
-        // But if showing below overflows bottom, clamp to bottom
-        if (tooltipY + tooltipHeight > containerHeight - 4) {
-          tooltipY = containerHeight - tooltipHeight - 4;
-        }
-      } else {
-        // Show above cursor
-        tooltipY = mouseY - gap;
-        flipped = false;
-
-        // Clamp to top if needed
-        if (tooltipY < 4) {
-          tooltipY = 4;
-        }
-      }
-
-      // Horizontal: always show to the right of cursor
-      let tooltipX = e.clientX - containerRect.left + gap;
-
-      // If tooltip overflows right edge, flip to left side of cursor
-      if (tooltipX + tooltipWidth > containerRect.width - 4) {
-        tooltipX = e.clientX - containerRect.left - tooltipWidth - gap;
-      }
-
-      // Clamp to left edge
-      if (tooltipX < 4) {
-        tooltipX = 4;
-      }
-
-      setTooltip((prev) => ({
-        ...prev,
-        x: tooltipX,
-        y: tooltipY,
-        flipped,
-      }));
-    },
-    [tooltip],
+  const maxBarHours = points.reduce(
+    (max, p) => (p.hours > max ? p.hours : max),
+    0,
   );
-
-  const handleBarLeave = useCallback(() => {
-    setTooltip(null);
-  }, []);
-
-  // Chart dimensions
-  const chartHeight = 180;
-  const containerPadding = 40;
-  const paddingX = 50;
-  const paddingBottom = 40;
-  const paddingTop = 24;
-  const svgHeight = chartHeight + paddingBottom + paddingTop;
-
-  const plotWidth = Math.max(chartWidth - paddingX - containerPadding, 200);
-  const totalBars = bars.length;
-  const totalGaps = totalBars - 1;
-
-  let barWidth, barGap;
-  if (chartType === "monthly") {
-    barGap = 2;
-    barWidth = Math.max(
-      6,
-      Math.floor((plotWidth - totalGaps * barGap) / totalBars),
-    );
-  } else if (chartType === "yearly") {
-    barGap = 24;
-    barWidth = Math.max(
-      20,
-      Math.floor((plotWidth - totalGaps * barGap) / totalBars),
-    );
-  } else {
-    barGap = 16;
-    barWidth = Math.max(
-      30,
-      Math.floor((plotWidth - totalGaps * barGap) / totalBars),
-    );
-  }
-
-  const totalWidth =
-    totalBars * barWidth + totalGaps * barGap + paddingX + containerPadding;
-
-  // Y-axis
-  const maxHours = Math.max(
-    ...bars.filter((b) => !b.isFuture).map((b) => b.hours),
-    0.1,
+  const maxAxisHours = Math.max(
+    targetHours ? targetHours * 1.2 : 4,
+    maxBarHours * 1.15,
+    2,
   );
-  const yLabels = [];
-  if (maxHours <= 0.5) {
-    for (let i = 0; i <= 4; i++) {
-      yLabels.push(Math.round((maxHours / 4) * i * 60));
-    }
-  } else {
-    for (let i = 0; i <= 4; i++) {
-      yLabels.push(Math.round((maxHours / 4) * i * 10) / 10);
-    }
-  }
+  const niceMax = Math.ceil(maxAxisHours);
 
-  const formatYLabel = (val) => (maxHours <= 0.5 ? val + "m" : val + "h");
+  const plotW = SVG_WIDTH - PAD_LEFT - PAD_RIGHT;
+  const plotH = SVG_HEIGHT - PAD_TOP - PAD_BOTTOM;
 
-  const getXLabel = (bar, i) => {
-    if (chartType === "weekly") return bar.label;
-    if (chartType === "yearly") return bar.label;
-    if (chartType === "monthly") return bar.label;
-    return "";
-  };
+  const yTicks = [0, 0.25, 0.5, 0.75, 1].map((t) => ({
+    value: Math.round(niceMax * t * 10) / 10,
+    y: PAD_TOP + plotH * (1 - t),
+  }));
+
+  const targetY =
+    targetHours && targetHours <= niceMax
+      ? PAD_TOP + plotH * (1 - targetHours / niceMax)
+      : null;
+
+  const slotW = points.length > 0 ? plotW / points.length : plotW;
+  const barW = Math.min(34, Math.max(8, slotW * 0.56));
+
+  const hoveredPoint = hoveredIdx !== null ? points[hoveredIdx] : null;
 
   return (
-    <div className="chart-container">
-      <div className="chart-header">
-        <h3 className="chart-title">
-          {chartType === "weekly"
-            ? "This Week"
-            : chartType === "monthly"
-              ? "This Month"
-              : "This Year"}
-          <span className="chart-total-badge">{formatMs(displayTotalMs)}</span>
-        </h3>
-        <div className="chart-toggle-group">
-          {views.map((v) => (
-            <button
-              key={v.key}
-              className={`chart-toggle-btn ${chartType === v.key ? "active" : ""}`}
-              onClick={() => {
-                setChartType(v.key);
-                setTooltip(null);
-              }}
-            >
-              {v.label}
-            </button>
-          ))}
+    <div className="time-chart-box">
+      <div className="time-chart-header">
+        <div>
+          <h3 className="card-heading">Study Hours Trend</h3>
+          <p className="card-subheading">{periodLabel}</p>
         </div>
+
+        {hoveredPoint ? (
+          <div className="chart-hover-readout mono">
+            <span>{hoveredPoint.label}</span>
+            <strong>{formatMs(hoveredPoint.totalMs, true)}</strong>
+            <span className="muted">
+              ({hoveredPoint.sessionCount} lecture
+              {hoveredPoint.sessionCount === 1 ? '' : 's'})
+            </span>
+          </div>
+        ) : targetHours ? (
+          <div className="chart-target-legend mono">
+            <span className="chart-target-dash" />
+            Target {targetHours}h/day
+          </div>
+        ) : null}
       </div>
 
-      <div className="chart-scroll" ref={chartScrollRef}>
+      <div className="time-chart-svg-wrap">
         <svg
-          width="100%"
-          height={svgHeight}
-          viewBox={`0 0 ${totalWidth} ${svgHeight}`}
-          preserveAspectRatio="xMidYMid meet"
-          className="timechart-svg"
+          viewBox={`0 0 ${SVG_WIDTH} ${SVG_HEIGHT}`}
+          className="time-chart-svg"
+          role="img"
+          aria-label="Study hours bar chart"
         >
-          {yLabels.map((val, i) => {
-            const ratio =
-              maxHours <= 0.5 ? val / 60 / maxHours : val / maxHours;
-            const y = chartHeight - ratio * chartHeight + paddingTop;
-            return (
-              <g key={i}>
-                <line
-                  x1={paddingX - 10}
-                  y1={y}
-                  x2={totalWidth - 20}
-                  y2={y}
-                  stroke="var(--border-subtle)"
-                  strokeDasharray="4 4"
-                />
-                <text
-                  x={paddingX - 14}
-                  y={y + 4}
-                  className="chart-axis-label"
-                  textAnchor="end"
-                >
-                  {formatYLabel(val)}
-                </text>
-              </g>
+          {/* Y-axis gridlines */}
+          {yTicks.map((tick, idx) => (
+            <g key={idx}>
+              <line
+                x1={PAD_LEFT}
+                y1={tick.y}
+                x2={SVG_WIDTH - PAD_RIGHT}
+                y2={tick.y}
+                className="chart-grid-line"
+              />
+              <text
+                x={PAD_LEFT - 8}
+                y={tick.y + 4}
+                textAnchor="end"
+                className="chart-axis-text mono"
+              >
+                {tick.value}h
+              </text>
+            </g>
+          ))}
+
+          {/* Target dashed reference line */}
+          {targetY !== null && (
+            <line
+              x1={PAD_LEFT}
+              y1={targetY}
+              x2={SVG_WIDTH - PAD_RIGHT}
+              y2={targetY}
+              className="chart-target-line"
+            />
+          )}
+
+          {/* Bars */}
+          {points.map((pt, idx) => {
+            const xCenter = PAD_LEFT + slotW * idx + slotW / 2;
+            const barH = Math.max(
+              pt.hours > 0 ? 4 : 0,
+              (pt.hours / niceMax) * plotH,
             );
-          })}
-          <line
-            x1={paddingX - 10}
-            y1={chartHeight + paddingTop}
-            x2={totalWidth - 20}
-            y2={chartHeight + paddingTop}
-            stroke="var(--border-subtle)"
-          />
-          {bars.map((bar, i) => {
-            const x = i * (barWidth + barGap) + paddingX;
-            let barH;
-            if (bar.isFuture) barH = 0;
-            else if (bar.hours <= 0) barH = 0;
-            else barH = Math.max((bar.hours / maxHours) * chartHeight, 4);
-            const y = chartHeight - barH + paddingTop;
-            const isHighlighted = bar.isToday || bar.isCurrent;
-            const showValue =
-              bar.hours > 0 && !(chartType === "monthly" && barWidth < 12);
-            const xLabel = getXLabel(bar, i);
+            const x = xCenter - barW / 2;
+            const y = PAD_TOP + plotH - barH;
+            const isHovered = hoveredIdx === idx;
+            const hitTarget = pt.targetHours ? pt.hours >= pt.targetHours : false;
+
+            const showLabel =
+              points.length <= 14 ||
+              idx === 0 ||
+              idx === points.length - 1 ||
+              idx % 5 === 0;
+
             return (
-              <g key={i}>
-                {bar.isFuture ? (
+              <g
+                key={pt.key}
+                className="chart-bar-group"
+                onMouseEnter={() => setHoveredIdx(idx)}
+                onMouseLeave={() => setHoveredIdx(null)}
+              >
+                <rect
+                  x={PAD_LEFT + slotW * idx}
+                  y={PAD_TOP}
+                  width={slotW}
+                  height={plotH}
+                  fill="transparent"
+                />
+                {barH > 0 ? (
                   <rect
                     x={x}
-                    y={chartHeight + paddingTop - 1}
-                    width={barWidth}
-                    height={1}
-                    rx={0}
-                    className="chart-bar-zero"
+                    y={y}
+                    width={barW}
+                    height={barH}
+                    rx={Math.min(6, barW / 2)}
+                    className={`chart-bar ${hitTarget ? 'hit' : ''} ${
+                      isHovered ? 'hovered' : ''
+                    }`}
                   />
                 ) : (
                   <rect
                     x={x}
-                    y={y}
-                    width={barWidth}
-                    height={barH}
-                    rx={chartType === "monthly" ? 1 : 4}
-                    className={`chart-bar ${isHighlighted ? "highlighted" : ""}`}
-                    onMouseEnter={(e) =>
-                      bar.tooltipData &&
-                      bar.tooltipData.totalMs > 0 &&
-                      handleBarEnter(e, bar)
-                    }
-                    onMouseMove={(e) => tooltip && handleBarMove(e)}
-                    onMouseLeave={handleBarLeave}
-                    style={{
-                      cursor:
-                        bar.tooltipData && bar.tooltipData.totalMs > 0
-                          ? "pointer"
-                          : "default",
-                    }}
+                    y={PAD_TOP + plotH - 2}
+                    width={barW}
+                    height={2}
+                    rx={1}
+                    className="chart-bar-empty"
                   />
                 )}
-                {xLabel !== "" && (
+                {showLabel && (
                   <text
-                    x={x + barWidth / 2}
-                    y={chartHeight + paddingTop + 16}
-                    className={`chart-bar-label ${isHighlighted ? "highlighted" : ""}`}
+                    x={xCenter}
+                    y={SVG_HEIGHT - 8}
                     textAnchor="middle"
+                    className={`chart-axis-text ${isHovered ? 'active' : ''}`}
                   >
-                    {xLabel}
-                  </text>
-                )}
-                {chartType === "monthly" && bar.isToday && (
-                  <text
-                    x={x + barWidth / 2}
-                    y={chartHeight + paddingTop + 28}
-                    className="chart-bar-sublabel"
-                    textAnchor="middle"
-                  >
-                    {bar.sublabel}
-                  </text>
-                )}
-                {showValue && (
-                  <text
-                    x={x + barWidth / 2}
-                    y={y - 6}
-                    className={`chart-bar-value ${isHighlighted ? "highlighted" : ""}`}
-                    textAnchor="middle"
-                    fontSize={chartType === "monthly" ? "8" : "10"}
-                  >
-                    {formatMs(bar.ms)}
+                    {pt.shortLabel}
                   </text>
                 )}
               </g>
             );
           })}
         </svg>
-
-        {/* Floating Tooltip */}
-        {tooltip && tooltip.data && (
-          <div
-            className={`chart-tooltip-floating ${tooltip.flipped ? "flipped" : ""}`}
-            ref={tooltipRef}
-            style={{
-              left: tooltip.x + "px",
-              top: tooltip.y + "px",
-              transform: tooltip.flipped
-                ? "translateY(0)"
-                : "translateY(-100%)",
-            }}
-          >
-            <div className="tooltip-date-header">{tooltip.data.dateLabel}</div>
-            <div className="tooltip-stats">
-              <div className="tooltip-stat-row">
-                <span className="tooltip-stat-label">Total</span>
-                <span className="tooltip-stat-value">
-                  {formatMs(tooltip.data.totalMs)}
-                </span>
-              </div>
-              <div className="tooltip-stat-row">
-                <span className="tooltip-stat-label">Avg Session</span>
-                <span className="tooltip-stat-value">
-                  {formatMs(tooltip.data.avgSessionMs)}
-                </span>
-              </div>
-              <div className="tooltip-stat-row">
-                <span className="tooltip-stat-label">Focus</span>
-                <span
-                  className="tooltip-stat-value"
-                  style={{
-                    color:
-                      tooltip.data.focusRate >= 80
-                        ? "var(--success)"
-                        : tooltip.data.focusRate >= 60
-                          ? "var(--warning)"
-                          : "var(--error)",
-                  }}
-                >
-                  {tooltip.data.focusRate}%
-                </span>
-              </div>
-            </div>
-            {tooltip.data.sessions > 0 && (
-              <div className="tooltip-sessions">
-                {tooltip.data.sessions} session
-                {tooltip.data.sessions !== 1 ? "s" : ""}
-              </div>
-            )}
-          </div>
-        )}
       </div>
     </div>
   );
-}
+};
 
 export default TimeChart;

@@ -1,0 +1,157 @@
+import { v4 as uuidv4 } from 'uuid';
+import type {
+  ActiveTimerState,
+  SessionUpdatePatch,
+  StudySession,
+} from '../types/study';
+import type { PlatformAdapter } from './types';
+
+const SESSIONS_KEY = 'lapwork:v3:sessions';
+const ACTIVE_TIMER_KEY = 'lapwork:v3:activeTimer';
+const SETTINGS_KEY = 'lapwork:v3:settings';
+const DEVICE_ID_KEY = 'lapwork:v3:deviceId';
+
+const memoryStorage = new Map<string, string>();
+
+function readRaw(key: string): string | null {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      return localStorage.getItem(key);
+    }
+  } catch {
+    // fallback to memoryStorage
+  }
+  return memoryStorage.get(key) ?? null;
+}
+
+function writeRaw(key: string, value: string): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(key, value);
+      return;
+    }
+  } catch {
+    // fallback to memoryStorage
+  }
+  memoryStorage.set(key, value);
+}
+
+function readJson<T>(key: string, fallback: T): T {
+  const raw = readRaw(key);
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJson(key: string, value: unknown): void {
+  writeRaw(key, JSON.stringify(value));
+}
+
+export const webFallbackAdapter: PlatformAdapter = {
+  async getSessions(): Promise<StudySession[]> {
+    const all = readJson<StudySession[]>(SESSIONS_KEY, []);
+    return all
+      .filter((s) => !s.deletedAt)
+      .sort((a, b) => {
+        const dateCmp = (b.date || '').localeCompare(a.date || '');
+        if (dateCmp !== 0) return dateCmp;
+        return (b.createdAt || '').localeCompare(a.createdAt || '');
+      });
+  },
+
+  async getSessionsByDate(dateKey: string): Promise<StudySession[]> {
+    const all = readJson<StudySession[]>(SESSIONS_KEY, []);
+    return all
+      .filter((s) => !s.deletedAt && (s.date || '').startsWith(dateKey))
+      .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  },
+
+  async saveSession(session: StudySession): Promise<void> {
+    const all = readJson<StudySession[]>(SESSIONS_KEY, []);
+    const idx = all.findIndex((s) => s.id === session.id);
+    if (idx >= 0) {
+      all[idx] = session;
+    } else {
+      all.push(session);
+    }
+    writeJson(SESSIONS_KEY, all);
+  },
+
+  async updateSession(id: string, patch: SessionUpdatePatch): Promise<void> {
+    const all = readJson<StudySession[]>(SESSIONS_KEY, []);
+    const idx = all.findIndex((s) => s.id === id);
+    if (idx < 0) return;
+
+    const existing = all[idx];
+    const nowIso = new Date().toISOString();
+    all[idx] = {
+      ...existing,
+      ...(patch.name !== undefined ? { name: patch.name } : {}),
+      ...(patch.subject !== undefined ? { subject: patch.subject } : {}),
+      ...(patch.note !== undefined ? { note: patch.note } : {}),
+      ...(patch.totalMs !== undefined ? { totalMs: Math.max(0, Math.round(patch.totalMs)) } : {}),
+      ...(patch.rawMs !== undefined ? { rawMs: Math.max(0, Math.round(patch.rawMs)) } : {}),
+      ...(patch.subtractedMs !== undefined
+        ? { subtractedMs: Math.max(0, Math.round(patch.subtractedMs)) }
+        : {}),
+      updatedAt: nowIso,
+      syncStatus: 'pending',
+    };
+    writeJson(SESSIONS_KEY, all);
+  },
+
+  async softDeleteSession(id: string): Promise<void> {
+    const all = readJson<StudySession[]>(SESSIONS_KEY, []);
+    const idx = all.findIndex((s) => s.id === id);
+    if (idx < 0) return;
+
+    const nowIso = new Date().toISOString();
+    all[idx] = {
+      ...all[idx],
+      deletedAt: nowIso,
+      updatedAt: nowIso,
+      syncStatus: 'pending',
+    };
+    writeJson(SESSIONS_KEY, all);
+  },
+
+  async markSessionsSynced(ids: string[]): Promise<void> {
+    if (ids.length === 0) return;
+    const idSet = new Set(ids);
+    const all = readJson<StudySession[]>(SESSIONS_KEY, []);
+    const updated = all.map((s) =>
+      idSet.has(s.id) ? { ...s, syncStatus: 'synced' as const } : s,
+    );
+    writeJson(SESSIONS_KEY, updated);
+  },
+
+  async getActiveTimerState(): Promise<ActiveTimerState | null> {
+    return readJson<ActiveTimerState | null>(ACTIVE_TIMER_KEY, null);
+  },
+
+  async saveActiveTimerState(state: ActiveTimerState): Promise<void> {
+    writeJson(ACTIVE_TIMER_KEY, state);
+  },
+
+  async getSettings(): Promise<Record<string, string>> {
+    return readJson<Record<string, string>>(SETTINGS_KEY, {});
+  },
+
+  async setSetting(key: string, value: string): Promise<void> {
+    const current = readJson<Record<string, string>>(SETTINGS_KEY, {});
+    current[key] = value;
+    writeJson(SETTINGS_KEY, current);
+  },
+
+  async getDeviceId(): Promise<string> {
+    let id = readRaw(DEVICE_ID_KEY);
+    if (!id) {
+      id = `web-${uuidv4()}`;
+      writeRaw(DEVICE_ID_KEY, id);
+    }
+    return id;
+  },
+};

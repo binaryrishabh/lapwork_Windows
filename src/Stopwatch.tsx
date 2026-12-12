@@ -1,304 +1,735 @@
-import React from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
-  IconPlay,
+  computeNetElapsedMs,
+  computeRawElapsedMs,
+  getDailyGoalMs,
+  getTodayTotalMs,
+  useStudyStore,
+} from './store/useStudyStore';
+import { getLocalDateKey } from './types/study';
+import {
+  formatClock,
+  formatMinutesRounded,
+  formatMs,
+  formatShortDate,
+} from './utils/formatTime';
+import { getSubjectMeta } from './utils/subjects';
+import SubjectPicker from './Components/SubjectPicker';
+import SessionRowCard from './Components/SessionRowCard';
+import { showToast } from './Components/Toast';
+import {
+  IconBookOpen,
+  IconCheck,
+  IconFileText,
+  IconMic,
   IconPause,
-  IconFlag,
-  IconReset,
+  IconPlay,
   IconSave,
+  IconSkipForward,
+  IconTrash,
   IconX,
-} from "./Components/icons";
+} from './Components/icons';
 
-interface Lap {
-  id: string;
-  number: number;
-  time: number;
-  split: number;
-  note: string;
-  flagged: boolean;
-  timestamp: string;
-}
+const SUBTRACT_PRESETS = [5, 15, 30, 60] as const;
 
-interface Distraction {
-  id: string;
-  name: string;
-  startMs: number;
-  durationMs: number;
-  note: string;
-  timestamp: string;
-}
+function Stopwatch() {
+  const activeTimer = useStudyStore((s) => s.activeTimer);
+  const sessions = useStudyStore((s) => s.sessions);
+  const todaySessions = useStudyStore((s) => s.todaySessions);
+  const settings = useStudyStore((s) => s.settings);
+  const deviceId = useStudyStore((s) => s.deviceId);
+  const isHydrated = useStudyStore((s) => s.isHydrated);
 
-interface StopwatchProps {
-  isRunning: boolean;
-  elapsedMs: number;
-  laps: Lap[];
-  currentNote: string;
-  sessionName: string;
-  setCurrentNote: (note: string) => void;
-  setSessionName: (name: string) => void;
-  toggleStopwatch: () => void;
-  addLap: (flagged?: boolean) => void;
-  toggleFlag: (id: string) => void;
-  updateLapNote: (id: string, note: string) => void;
-  resetStopwatch: () => void;
-  saveSession: () => void;
-  isDistracted: boolean;
-  distractionElapsed: number;
-  distractions: Distraction[];
-  currentDistractionName: string;
-  setCurrentDistractionName: (name: string) => void;
-  toggleDistraction: (nameOverride?: string) => void;
-  removeDistraction: (id: string) => void;
-  productiveMs: number;
-}
+  const setLectureMeta = useStudyStore((s) => s.setLectureMeta);
+  const setSetting = useStudyStore((s) => s.setSetting);
+  const start = useStudyStore((s) => s.start);
+  const pause = useStudyStore((s) => s.pause);
+  const resume = useStudyStore((s) => s.resume);
+  const subtractActiveTime = useStudyStore((s) => s.subtractActiveTime);
+  const saveAndReset = useStudyStore((s) => s.saveAndReset);
+  const saveAndStartNext = useStudyStore((s) => s.saveAndStartNext);
+  const resetTimer = useStudyStore((s) => s.resetTimer);
+  const editSavedSession = useStudyStore((s) => s.editSavedSession);
+  const subtractFromSavedSession = useStudyStore(
+    (s) => s.subtractFromSavedSession,
+  );
+  const deleteSavedSession = useStudyStore((s) => s.deleteSavedSession);
 
-function Stopwatch({
-  isRunning,
-  elapsedMs,
-  laps,
-  currentNote,
-  sessionName,
-  setCurrentNote,
-  setSessionName,
-  toggleStopwatch,
-  addLap,
-  toggleFlag,
-  updateLapNote,
-  resetStopwatch,
-  saveSession,
-  isDistracted,
-  distractionElapsed,
-  distractions,
-  currentDistractionName,
-  setCurrentDistractionName,
-  toggleDistraction,
-  removeDistraction,
-  productiveMs,
-}: StopwatchProps) {
-  const formatTime = (ms: number) => {
-    const hours = Math.floor(ms / 3600000);
-    const minutes = Math.floor((ms % 3600000) / 60000);
-    const seconds = Math.floor((ms % 60000) / 1000);
-    return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+  // Smooth rAF wall-clock tick for zero-drift display
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (activeTimer.status !== 'running') {
+      setNowMs(Date.now());
+      return;
+    }
+    let rafId = 0;
+    const tick = () => {
+      setNowMs(Date.now());
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [activeTimer.status, activeTimer.startedAtEpochMs, activeTimer.version]);
+
+  // Controlled lecture title & note synced safely with store
+  const [lectureInput, setLectureInput] = useState(activeTimer.lectureName);
+  const [noteInput, setNoteInput] = useState(activeTimer.note);
+  const [showNoteField, setShowNoteField] = useState(
+    Boolean(activeTimer.note),
+  );
+  const [selectedSubject, setSelectedSubject] = useState(
+    activeTimer.subject || 'General',
+  );
+
+  // Sync from store only on hydration, session boundary transitions, or remote updates
+  const wasHydratedRef = useRef(false);
+  const prevSessionIdRef = useRef(activeTimer.sessionId);
+  const prevStatusRef = useRef(activeTimer.status);
+  const prevVersionRef = useRef(activeTimer.version);
+
+  useEffect(() => {
+    const justHydrated = !wasHydratedRef.current && isHydrated;
+    const sessionChanged = activeTimer.sessionId !== prevSessionIdRef.current;
+    const becameIdle =
+      activeTimer.status === 'idle' && prevStatusRef.current !== 'idle';
+    const isRemoteUpdate =
+      activeTimer.version !== prevVersionRef.current &&
+      Boolean(activeTimer.updatedByDeviceId) &&
+      Boolean(deviceId) &&
+      activeTimer.updatedByDeviceId !== deviceId;
+
+    if (justHydrated || sessionChanged || becameIdle || isRemoteUpdate) {
+      setLectureInput(activeTimer.lectureName);
+      setNoteInput(activeTimer.note);
+      setShowNoteField(Boolean(activeTimer.note));
+      if (activeTimer.status !== 'idle' || activeTimer.subject !== 'General') {
+        setSelectedSubject(activeTimer.subject || 'General');
+      } else if (settings.last_subject) {
+        setSelectedSubject(settings.last_subject);
+      }
+    }
+
+    if (isHydrated) wasHydratedRef.current = true;
+    prevSessionIdRef.current = activeTimer.sessionId;
+    prevStatusRef.current = activeTimer.status;
+    prevVersionRef.current = activeTimer.version;
+  }, [
+    activeTimer.version,
+    activeTimer.sessionId,
+    activeTimer.status,
+    activeTimer.lectureName,
+    activeTimer.note,
+    activeTimer.subject,
+    activeTimer.updatedByDeviceId,
+    deviceId,
+    isHydrated,
+    settings.last_subject,
+  ]);
+
+  // Debounced metadata persistence while typing
+  const metaDebounceRef = useRef<number | null>(null);
+  const scheduleMetaSync = useCallback(
+    (nextName: string, nextSubject: string, nextNote: string) => {
+      if (metaDebounceRef.current) {
+        window.clearTimeout(metaDebounceRef.current);
+      }
+      metaDebounceRef.current = window.setTimeout(() => {
+        void setLectureMeta(nextName, nextSubject, nextNote);
+        metaDebounceRef.current = null;
+      }, 220);
+    },
+    [setLectureMeta],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (metaDebounceRef.current) {
+        window.clearTimeout(metaDebounceRef.current);
+      }
+    };
+  }, []);
+
+  const flushPendingMeta = useCallback(async () => {
+    if (metaDebounceRef.current) {
+      window.clearTimeout(metaDebounceRef.current);
+      metaDebounceRef.current = null;
+    }
+    if (
+      lectureInput !== activeTimer.lectureName ||
+      selectedSubject !== activeTimer.subject ||
+      noteInput !== activeTimer.note
+    ) {
+      await setLectureMeta(lectureInput, selectedSubject, noteInput);
+    }
+  }, [
+    lectureInput,
+    selectedSubject,
+    noteInput,
+    activeTimer.lectureName,
+    activeTimer.subject,
+    activeTimer.note,
+    setLectureMeta,
+  ]);
+
+  // Inline UI states
+  const [showCustomSub, setShowCustomSub] = useState(false);
+  const [customMinutes, setCustomMinutes] = useState('');
+  const [showNextPrompt, setShowNextPrompt] = useState(false);
+  const [nextLectureName, setNextLectureName] = useState('');
+  const [nextSubject, setNextSubject] = useState(selectedSubject);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+
+  const nextInputRef = useRef<HTMLInputElement>(null);
+  const customInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (showNextPrompt) {
+      setNextSubject(selectedSubject);
+      const t = window.setTimeout(() => nextInputRef.current?.focus(), 20);
+      return () => window.clearTimeout(t);
+    }
+  }, [showNextPrompt, selectedSubject]);
+
+  useEffect(() => {
+    if (showCustomSub) {
+      const t = window.setTimeout(() => customInputRef.current?.focus(), 20);
+      return () => window.clearTimeout(t);
+    }
+  }, [showCustomSub]);
+
+  useEffect(() => {
+    if (!confirmDiscard) return;
+    const t = window.setTimeout(() => setConfirmDiscard(false), 4000);
+    return () => window.clearTimeout(t);
+  }, [confirmDiscard]);
+
+  const netElapsedMs = computeNetElapsedMs(activeTimer, nowMs);
+  const rawElapsedMs = computeRawElapsedMs(activeTimer, nowMs);
+  const canSaveOrDiscard =
+    activeTimer.status !== 'idle' || rawElapsedMs >= 1000;
+
+  const todayKey = getLocalDateKey(new Date(nowMs));
+  const savedTodayTotalMs = useMemo(
+    () => getTodayTotalMs({ sessions }, todayKey),
+    [sessions, todayKey],
+  );
+  const liveTodayTotalMs = savedTodayTotalMs + netElapsedMs;
+  const dailyGoalMs = getDailyGoalMs(settings, new Date(nowMs));
+  const goalProgressPct = Math.min(
+    100,
+    Math.round((liveTodayTotalMs / Math.max(1, dailyGoalMs)) * 100),
+  );
+
+  // Actions
+  const handleSubjectChange = async (code: string) => {
+    setSelectedSubject(code);
+    await setSetting('last_subject', code);
+    await setLectureMeta(lectureInput, code, noteInput);
   };
 
-  const formatShort = (ms: number) => {
-    const minutes = Math.floor(ms / 60000);
-    const seconds = Math.floor((ms % 60000) / 1000);
-    return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+  const handlePrimaryToggle = useCallback(async () => {
+    await flushPendingMeta();
+    if (activeTimer.status === 'running') {
+      await pause();
+    } else if (activeTimer.status === 'paused') {
+      await resume();
+    } else {
+      await start(lectureInput, selectedSubject);
+    }
+  }, [
+    flushPendingMeta,
+    activeTimer.status,
+    pause,
+    resume,
+    start,
+    lectureInput,
+    selectedSubject,
+  ]);
+
+  const handleSaveAndReset = useCallback(async () => {
+    await flushPendingMeta();
+    const saved = await saveAndReset();
+    if (saved) {
+      setShowNextPrompt(false);
+      setConfirmDiscard(false);
+      setShowNoteField(false);
+      showToast(
+        `Saved "${saved.name}" (${formatMs(saved.totalMs, true)})`,
+        'success',
+      );
+    } else {
+      showToast('Track at least 1 second before saving', 'error');
+    }
+  }, [flushPendingMeta, saveAndReset]);
+
+  const handleConfirmNext = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await flushPendingMeta();
+    const trimmed = nextLectureName.trim();
+    const prevSaved = await saveAndStartNext(trimmed, nextSubject);
+    setShowNextPrompt(false);
+    setNextLectureName('');
+    setConfirmDiscard(false);
+    setShowNoteField(false);
+    if (prevSaved) {
+      showToast(
+        `Saved "${prevSaved.name}" · Started next lecture`,
+        'success',
+      );
+    } else {
+      showToast('Started next lecture', 'info');
+    }
   };
 
-  const formatLapTime = (ms: number) => {
-    const minutes = Math.floor(ms / 60000);
-    const seconds = Math.floor((ms % 60000) / 1000);
-    return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+  const handleSubtractActive = async (minutes: number) => {
+    if (!Number.isFinite(minutes) || minutes <= 0) return;
+    const res = await subtractActiveTime(minutes);
+    setShowCustomSub(false);
+    setCustomMinutes('');
+    if (res.deductedMs > 0) {
+      showToast(
+        `Subtracted ${formatMinutesRounded(res.deductedMs)} · Net ${formatClock(res.remainingMs)}`,
+        'info',
+      );
+    } else {
+      showToast('No elapsed time left to subtract', 'info');
+    }
   };
 
-  const totalDistractedMs =
-    distractions.reduce((sum, d) => sum + d.durationMs, 0) +
-    (isDistracted ? distractionElapsed : 0);
+  const handleCustomSubSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const mins = Number.parseFloat(customMinutes);
+    if (!Number.isFinite(mins) || mins <= 0) {
+      showToast('Enter a valid number of minutes', 'error');
+      return;
+    }
+    await handleSubtractActive(mins);
+  };
+
+  const handleDiscard = async () => {
+    if (!confirmDiscard) {
+      setConfirmDiscard(true);
+      return;
+    }
+    await resetTimer();
+    setConfirmDiscard(false);
+    setShowNextPrompt(false);
+    setShowNoteField(false);
+    showToast('Session discarded', 'info');
+  };
+
+  // Keyboard shortcuts (Space, Ctrl+S, Ctrl+Enter)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTyping =
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.tagName === 'SELECT' ||
+        target?.isContentEditable;
+
+      if (e.code === 'Space' && !isTyping) {
+        e.preventDefault();
+        void handlePrimaryToggle();
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        if (canSaveOrDiscard) {
+          e.preventDefault();
+          void handleSaveAndReset();
+        }
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        if (canSaveOrDiscard) {
+          e.preventDefault();
+          setShowNextPrompt(true);
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handlePrimaryToggle, handleSaveAndReset, canSaveOrDiscard]);
+
+  const subjectMeta = getSubjectMeta(selectedSubject);
+  const stateLabel =
+    activeTimer.status === 'running'
+      ? 'STUDYING'
+      : activeTimer.status === 'paused'
+        ? 'PAUSED'
+        : 'READY';
 
   return (
-    <div className="stopwatch-main">
-      {/* Main Timer */}
-      <div className={`stopwatch-display ${isRunning ? "running" : ""}`}>
-        <div className="stopwatch-time">{formatTime(elapsedMs)}</div>
-        <div className="stopwatch-status">
-          <span
-            className={`status-dot ${isDistracted ? "distracted" : isRunning ? "active" : ""}`}
-          />
-          {isDistracted ? "DISTRACTED" : isRunning ? "FOCUSING" : "STOPPED"}
-        </div>
-      </div>
+    <div className="focus-layout">
+      {/* Left 62% — Focus Canvas */}
+      <section className={`focus-canvas state-${activeTimer.status}`}>
+        <div className="focus-ambient-glow" aria-hidden="true" />
 
-      {/* Distraction Section */}
-      <div className={`distraction-section ${isDistracted ? "active" : ""}`}>
-        <div className="distraction-header">
-          <div className="distraction-info">
-            {isDistracted ? (
-              <>
-                <span className="distraction-label">Distraction running</span>
-                <span className="distraction-timer">
-                  {formatTime(distractionElapsed)}
-                </span>
-              </>
-            ) : totalDistractedMs > 0 ? (
-              <>
-                <span className="distraction-label">Distractions</span>
-                <span className="distraction-timer">
-                  {formatShort(totalDistractedMs)} total
-                </span>
-              </>
+        {/* Top Status Strip */}
+        <header className="focus-topbar">
+          <div className="focus-topbar-left">
+            <span className={`state-pill state-${activeTimer.status}`}>
+              <span className="state-dot" />
+              {stateLabel}
+            </span>
+
+            <span
+              className="meta-pill"
+              title="Saved locally to SQLite · Cloud sync ready in Steps 3–4"
+            >
+              <span className="sync-dot local" />
+              Local
+            </span>
+
+            <button
+              type="button"
+              className="meta-pill meta-pill-btn"
+              onClick={() =>
+                showToast(
+                  `Voice wake word "${settings.voice_wake_word || 'timer'}" ready for Step 5`,
+                  'info',
+                )
+              }
+              title="Voice commands (wired in Step 5)"
+            >
+              <IconMic size={13} />
+              Voice: Off
+            </button>
+          </div>
+
+          <div className="today-live-pill mono" title="Saved today + active session">
+            <span className="today-live-label">Today</span>
+            <strong>{formatMs(liveTodayTotalMs, true)}</strong>
+          </div>
+        </header>
+
+        {/* Hero Center Stage */}
+        <div className="focus-center">
+          {/* Lecture Context Bar */}
+          <div className="lecture-context-bar">
+            <SubjectPicker
+              value={selectedSubject}
+              onChange={(code) => void handleSubjectChange(code)}
+            />
+
+            <input
+              type="text"
+              className="lecture-title-input"
+              placeholder="What are you studying? e.g. Lec 7B — Eigenvalues"
+              value={lectureInput}
+              onChange={(e) => {
+                const v = e.target.value;
+                setLectureInput(v);
+                scheduleMetaSync(v, selectedSubject, noteInput);
+              }}
+              onBlur={() => void flushPendingMeta()}
+            />
+
+            <button
+              type="button"
+              className={`note-toggle-btn ${showNoteField ? 'active' : ''}`}
+              onClick={() => setShowNoteField((v) => !v)}
+              title="Toggle session note"
+            >
+              <IconFileText size={14} />
+              <span>Note</span>
+            </button>
+          </div>
+
+          {showNoteField && (
+            <div className="lecture-note-bar">
+              <input
+                type="text"
+                className="lecture-note-input"
+                placeholder="Quick lecture note (concepts, timestamps, formulas to review)..."
+                value={noteInput}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setNoteInput(v);
+                  scheduleMetaSync(lectureInput, selectedSubject, v);
+                }}
+                onBlur={() => void flushPendingMeta()}
+              />
+            </div>
+          )}
+
+          {/* Hero Clock */}
+          <div className="hero-clock-wrap">
+            <div
+              className={`hero-clock mono state-${activeTimer.status}`}
+              aria-live="off"
+            >
+              {formatClock(netElapsedMs)}
+            </div>
+
+            {activeTimer.subtractedMs > 0 ? (
+              <div className="adjusted-pill mono">
+                Adjusted −{formatMinutesRounded(activeTimer.subtractedMs)} (Raw{' '}
+                {formatClock(rawElapsedMs)})
+              </div>
             ) : (
-              <span className="distraction-label">No distractions yet</span>
+              <div className="clock-subject-caption">
+                <span
+                  className="subject-pill"
+                  data-subject={subjectMeta.accentToken}
+                >
+                  <span className="subject-dot" />
+                  {subjectMeta.label}
+                </span>
+              </div>
             )}
           </div>
-          <button
-            className={`btn btn-distraction ${isDistracted ? "btn-distraction-stop" : "btn-distraction-start"}`}
-            onClick={() => toggleDistraction()}
-            disabled={!isRunning}
-          >
-            {isDistracted ? "Stop" : "Start Distraction"}
-          </button>
-        </div>
-        {isDistracted && (
-          <input
-            type="text"
-            className="distraction-name-input"
-            placeholder="What's the distraction? (e.g. Phone call)"
-            value={currentDistractionName}
-            onChange={(e) => setCurrentDistractionName(e.target.value)}
-            autoFocus
-          />
-        )}
-        {elapsedMs > 0 && (
-          <div className="productive-preview">
-            <span className="productive-label">Productive time:</span>
-            <span className="productive-time">{formatTime(productiveMs)}</span>
-          </div>
-        )}
-      </div>
 
-      {/* Distractions List */}
-      {distractions.length > 0 && (
-        <div className="distractions-list">
-          {distractions.map((d, i) => (
-            <div key={d.id} className="distraction-row">
-              <span className="distraction-num">#{i + 1}</span>
-              <span className="distraction-name">
-                {d.name || "Distraction"}
-              </span>
-              <span className="distraction-duration">
-                {formatShort(d.durationMs)}
-              </span>
-              <button
-                className="distraction-remove"
-                onClick={() => removeDistraction(d.id)}
-              >
-                <IconX size={12} />
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
+          {/* Primary Action Bar */}
+          <div className="primary-actions">
+            <button
+              type="button"
+              className={`btn btn-hero ${
+                activeTimer.status === 'running'
+                  ? 'btn-paused'
+                  : 'btn-running'
+              }`}
+              onClick={() => void handlePrimaryToggle()}
+            >
+              {activeTimer.status === 'running' ? (
+                <>
+                  <IconPause size={16} /> Pause
+                </>
+              ) : activeTimer.status === 'paused' ? (
+                <>
+                  <IconPlay size={16} /> Resume
+                </>
+              ) : (
+                <>
+                  <IconPlay size={16} /> Start Session
+                </>
+              )}
+            </button>
 
-      {/* Session Name */}
-      <input
-        type="text"
-        className="session-name-input"
-        placeholder="Session name (optional)"
-        value={sessionName}
-        onChange={(e) => setSessionName(e.target.value)}
-        disabled={isRunning}
-      />
-
-      {/* Controls */}
-      <div className="stopwatch-controls">
-        <button
-          className={`btn btn-primary ${isRunning ? "btn-stop" : "btn-start"}`}
-          onClick={() => toggleStopwatch()}
-        >
-          {isRunning ? (
-            <>
-              <IconPause size={14} /> Pause
-            </>
-          ) : (
-            <>
-              <IconPlay size={14} /> Start
-            </>
-          )}
-        </button>
-        <button
-          className="btn"
-          onClick={() => addLap(false)}
-          disabled={!isRunning}
-        >
-          <IconFlag size={14} /> Lap
-        </button>
-        <button
-          className="btn btn-danger"
-          onClick={() => resetStopwatch()}
-          disabled={elapsedMs === 0 && laps.length === 0}
-        >
-          <IconReset size={14} /> Reset
-        </button>
-        <button
-          className="btn btn-success"
-          onClick={() => saveSession()}
-          disabled={elapsedMs < 30000 && laps.length === 0}
-        >
-          <IconSave size={14} /> Save
-        </button>
-      </div>
-
-      {/* Note */}
-      <div className="note-section">
-        <textarea
-          className="note-input"
-          placeholder="Session notes..."
-          value={currentNote}
-          onChange={(e) => setCurrentNote(e.target.value)}
-          rows={2}
-        />
-      </div>
-
-      {/* Laps */}
-      {laps.length > 0 && (
-        <div className="laps-container">
-          <h3 className="laps-title">Laps</h3>
-          <div className="laps-table">
-            <div className="laps-header">
-              <span>#</span>
-              <span>Lap Time</span>
-              <span>Split</span>
-              <span>Note</span>
-              <span>Flag</span>
-            </div>
-            {laps.map((lap) => (
-              <div
-                key={lap.id}
-                className={`lap-row ${lap.flagged ? "flagged" : ""}`}
-              >
-                <span className="lap-number">{lap.number}</span>
-                <span className="lap-time">{formatLapTime(lap.time)}</span>
-                <span className="lap-split">{formatLapTime(lap.split)}</span>
-                <input
-                  type="text"
-                  className="lap-note-input"
-                  placeholder="Note"
-                  value={lap.note}
-                  onChange={(e) => updateLapNote(lap.id, e.target.value)}
-                  onClick={(e) => e.stopPropagation()}
-                />
+            {canSaveOrDiscard && (
+              <>
                 <button
-                  className={`flag-btn ${lap.flagged ? "active" : ""}`}
-                  onClick={() => toggleFlag(lap.id)}
+                  type="button"
+                  className="btn btn-surface"
+                  onClick={() => void handleSaveAndReset()}
+                  disabled={rawElapsedMs < 1000}
+                  title="Save session & reset (Ctrl+S)"
                 >
-                  <IconFlag size={14} filled={lap.flagged} />
+                  <IconSave size={15} /> Save & Reset
                 </button>
+
+                <button
+                  type="button"
+                  className={`btn btn-surface ${showNextPrompt ? 'active' : ''}`}
+                  onClick={() => setShowNextPrompt((v) => !v)}
+                  disabled={rawElapsedMs < 1000}
+                  title="Save current & start next lecture (Ctrl+Enter)"
+                >
+                  <IconSkipForward size={15} /> Save & Start Next
+                </button>
+
+                {!confirmDiscard ? (
+                  <button
+                    type="button"
+                    className="btn btn-ghost danger-text"
+                    onClick={() => void handleDiscard()}
+                  >
+                    <IconTrash size={15} /> Discard
+                  </button>
+                ) : (
+                  <div className="discard-confirm-pill">
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-danger"
+                      onClick={() => void handleDiscard()}
+                    >
+                      Confirm Discard
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      onClick={() => setConfirmDiscard(false)}
+                      aria-label="Cancel discard"
+                    >
+                      <IconX size={14} />
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+
+          {/* Save & Start Next Inline Fast Bar */}
+          {showNextPrompt && (
+            <form className="next-lecture-bar" onSubmit={handleConfirmNext}>
+              <SubjectPicker
+                value={nextSubject}
+                onChange={setNextSubject}
+                compact
+              />
+              <input
+                ref={nextInputRef}
+                type="text"
+                className="input-field"
+                placeholder="Next lecture name (e.g. Lec 7C — Diagonalization)"
+                value={nextLectureName}
+                onChange={(e) => setNextLectureName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') setShowNextPrompt(false);
+                }}
+              />
+              <button type="submit" className="btn btn-sm btn-running">
+                <IconCheck size={14} /> Save & Start
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setShowNextPrompt(false)}
+                aria-label="Cancel"
+              >
+                <IconX size={14} />
+              </button>
+            </form>
+          )}
+
+          {/* Forgotten-Time Subtraction Dock */}
+          {activeTimer.status !== 'idle' && netElapsedMs > 0 && (
+            <div className="subtract-dock">
+              <span className="subtract-dock-label">
+                Subtract forgotten time
+              </span>
+              <div className="subtract-dock-pills">
+                {SUBTRACT_PRESETS.map((mins) => (
+                  <button
+                    key={mins}
+                    type="button"
+                    className="sub-chip mono"
+                    onClick={() => void handleSubtractActive(mins)}
+                  >
+                    −{mins}m
+                  </button>
+                ))}
+                {!showCustomSub ? (
+                  <button
+                    type="button"
+                    className="sub-chip"
+                    onClick={() => setShowCustomSub(true)}
+                  >
+                    Custom
+                  </button>
+                ) : (
+                  <form
+                    className="custom-sub-form"
+                    onSubmit={handleCustomSubSubmit}
+                  >
+                    <input
+                      ref={customInputRef}
+                      type="number"
+                      min={1}
+                      max={600}
+                      step={1}
+                      placeholder="min"
+                      value={customMinutes}
+                      onChange={(e) => setCustomMinutes(e.target.value)}
+                      className="custom-sub-input mono"
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') {
+                          setShowCustomSub(false);
+                          setCustomMinutes('');
+                        }
+                      }}
+                    />
+                    <button type="submit" className="btn btn-sm btn-danger">
+                      Apply
+                    </button>
+                  </form>
+                )}
               </div>
-            ))}
+            </div>
+          )}
+        </div>
+
+        {/* Shortcut Footer */}
+        <footer className="focus-shortcuts">
+          <span>
+            <kbd>Space</kbd> Start / Pause
+          </span>
+          <span>
+            <kbd>Ctrl+S</kbd> Save & Reset
+          </span>
+          <span>
+            <kbd>Ctrl+Enter</kbd> Save & Next
+          </span>
+        </footer>
+      </section>
+
+      {/* Right 38% — Today's Session Log */}
+      <aside className="today-panel">
+        <div className="today-panel-header">
+          <div>
+            <div className="today-title-row">
+              <h2 className="panel-title">Today</h2>
+              <span className="today-date-badge">{formatShortDate(todayKey)}</span>
+            </div>
+            <p className="today-subtitle">
+              {todaySessions.length === 0
+                ? 'No saved lectures yet'
+                : `${todaySessions.length} lecture${todaySessions.length === 1 ? '' : 's'} logged`}
+            </p>
+          </div>
+
+          <div className="today-total-block">
+            <span className="today-total-value mono">
+              {formatMs(savedTodayTotalMs, true)}
+            </span>
+            <span className="today-goal-caption mono">
+              / {Math.round(dailyGoalMs / 3_600_000)}h goal ({goalProgressPct}%)
+            </span>
           </div>
         </div>
-      )}
 
-      {/* Shortcuts */}
-      <div className="shortcuts-help">
-        <span>
-          <kbd>Space</kbd> Start/Stop
-        </span>
-        <span>
-          <kbd>L</kbd> Lap
-        </span>
-        <span>
-          <kbd>D</kbd> Distraction
-        </span>
-        <span>
-          <kbd>Ctrl+R</kbd> Reset
-        </span>
-        <span>
-          <kbd>Ctrl+S</kbd> Save
-        </span>
-      </div>
+        <div className="goal-progress-track" aria-label="Daily study goal progress">
+          <div
+            className="goal-progress-fill"
+            style={{ width: `${goalProgressPct}%` }}
+          />
+        </div>
+
+        <div className="today-sessions-list">
+          {todaySessions.length === 0 ? (
+            <div className="empty-state-card">
+              <div className="empty-state-icon">
+                <IconBookOpen size={22} />
+              </div>
+              <p className="empty-state-title">Ready when you are</p>
+              <p className="empty-state-desc">
+                Pick a GATE subject, enter your lecture topic, and hit{' '}
+                <strong>Start Session</strong>. Saved sessions appear here with
+                instant time edits.
+              </p>
+            </div>
+          ) : (
+            todaySessions.map((session) => (
+              <SessionRowCard
+                key={session.id}
+                session={session}
+                onSubtract={subtractFromSavedSession}
+                onEdit={editSavedSession}
+                onDelete={deleteSavedSession}
+              />
+            ))
+          )}
+        </div>
+      </aside>
     </div>
   );
 }

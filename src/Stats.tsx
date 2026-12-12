@@ -1,152 +1,300 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
-import StatsCards from './Components/StatsCards';
-import TimeChart from './Components/TimeChart';
-import DistractionBreakdown from './Components/DistractionBreakdown';
+import React, { useMemo, useState } from 'react';
+import {
+  DEFAULT_WEEKDAY_GOAL_HOURS,
+  getDailyGoalMs,
+  useStudyStore,
+} from './store/useStudyStore';
+import { getLocalDateKey, type StudySession } from './types/study';
+import { formatFullDate, formatMs } from './utils/formatTime';
+import { computeStudyStreaks, extractDateKey } from './utils/studyMetrics';
+import { getSubjectMeta } from './utils/subjects';
+import StatsCards, { type AnalyticsSummary } from './Components/StatsCards';
+import TimeChart, { type ChartBarPoint } from './Components/TimeChart';
 
-// Helper: get local date string YYYY-MM-DD
-function getLocalDateStr(date) {
-  const d = date || new Date();
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
-}
+type AnalyticsPeriod = 'week' | 'month' | 'year';
+
+const MONTH_NAMES = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+];
 
 function Stats() {
-  const [sessions, setSessions] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [chartType, setChartType] = useState('weekly');
+  const sessions = useStudyStore((s) => s.sessions);
+  const settings = useStudyStore((s) => s.settings);
+  const [period, setPeriod] = useState<AnalyticsPeriod>('week');
 
-  const loadSessions = useCallback(async () => {
-    try {
-      const data = await window.electronAPI.getSessions();
-      const normalized = data.map(s => ({
-        ...s,
-        totalMs: Number(s.totalMs || s.total_ms || 0),
-        date: s.date,
-        distractions: (s.distractions || []).map(d => ({
-          ...d,
-          durationMs: Number(d.durationMs || d.duration_ms || 0),
-        })),
-      }));
-      setSessions(normalized);
-    } catch (error) {
-      console.error('Failed to load sessions:', error);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const weekdayGoalHours =
+    Number(settings.weekday_goal_hours ?? DEFAULT_WEEKDAY_GOAL_HOURS) ||
+    DEFAULT_WEEKDAY_GOAL_HOURS;
 
-  useEffect(() => {
-    loadSessions();
-    const handleFocus = () => loadSessions();
-    window.addEventListener('focus', handleFocus);
-    return () => window.removeEventListener('focus', handleFocus);
-  }, [loadSessions]);
-
-  // Stats that change based on chartType toggle
-  const stats = useMemo(() => {
-    const defaults = {
-      totalMs: 0,
-      totalDistractedMs: 0,
-      totalSessions: 0,
-      avgSessionMs: 0,
-      focusRate: 100,
-    };
-
-    if (!sessions || sessions.length === 0) return defaults;
-
+  const { summary, chartPoints, subjectBreakdown, periodLabel } = useMemo(() => {
     const now = new Date();
-    const todayStr = getLocalDateStr(now);
+    now.setHours(0, 0, 0, 0);
+    const streaks = computeStudyStreaks(sessions, now);
 
-    // Filter sessions based on chartType
-    let filteredSessions = [];
-
-    if (chartType === 'weekly') {
-      // Monday to today of current week
-      const dayOfWeek = now.getDay();
-      const mondayOffset = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
-      const monday = new Date(now);
-      monday.setDate(now.getDate() + mondayOffset);
-      const mondayStr = getLocalDateStr(monday);
-
-      filteredSessions = sessions.filter(s => {
-        const sessionDate = (s.date || '').split('T')[0];
-        return sessionDate >= mondayStr && sessionDate <= todayStr;
-      });
-    } else if (chartType === 'monthly') {
-      // 1st to today of current month
-      const firstOfMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
-
-      filteredSessions = sessions.filter(s => {
-        const sessionDate = (s.date || '').split('T')[0];
-        return sessionDate >= firstOfMonth && sessionDate <= todayStr;
-      });
-    } else if (chartType === 'yearly') {
-      // Jan 1 to today of current year
-      const firstOfYear = `${now.getFullYear()}-01-01`;
-
-      filteredSessions = sessions.filter(s => {
-        const sessionDate = (s.date || '').split('T')[0];
-        return sessionDate >= firstOfYear && sessionDate <= todayStr;
-      });
+    // Group active sessions by local YYYY-MM-DD
+    const daySessionsMap = new Map<string, StudySession[]>();
+    for (const s of sessions) {
+      if (s.deletedAt) continue;
+      const key =
+        extractDateKey(s.date) ||
+        extractDateKey(s.startedAt) ||
+        extractDateKey(s.createdAt);
+      if (!key) continue;
+      const list = daySessionsMap.get(key) || [];
+      list.push(s);
+      daySessionsMap.set(key, list);
     }
 
-    if (filteredSessions.length === 0) return defaults;
+    const points: ChartBarPoint[] = [];
+    const periodSessions: StudySession[] = [];
+    let totalMs = 0;
+    let bestDayMs = 0;
+    let bestDayLabel = '';
+    let goalDaysMet = 0;
+    let totalPeriodDays = 0;
 
-    let totalProductiveMs = 0;
-    let totalDistractedMs = 0;
+    if (period === 'week' || period === 'month') {
+      const numDays = period === 'week' ? 7 : 30;
+      totalPeriodDays = numDays;
 
-    filteredSessions.forEach(s => {
-      totalProductiveMs += Number(s.totalMs || 0);
-      const dMs = (s.distractions || []).reduce((sum, d) => sum + (Number(d.durationMs) || 0), 0);
-      totalDistractedMs += dMs;
-    });
+      for (let offset = numDays - 1; offset >= 0; offset--) {
+        const d = new Date(now);
+        d.setDate(now.getDate() - offset);
+        const key = getLocalDateKey(d);
+        const dayList = daySessionsMap.get(key) || [];
+        const dayMs = dayList.reduce(
+          (sum, item) => sum + Math.max(0, item.totalMs),
+          0,
+        );
+        const goalMs = getDailyGoalMs(settings, d);
 
-    const totalSessions = filteredSessions.length;
-    const avgSessionMs = totalSessions > 0 ? totalProductiveMs / totalSessions : 0;
-    const totalTimeMs = totalProductiveMs + totalDistractedMs;
-    const focusRate = totalTimeMs > 0
-      ? Math.round((totalProductiveMs / totalTimeMs) * 100)
-      : 0;
-      
-    return {
-      totalMs: totalProductiveMs,
-      totalDistractedMs,
-      totalSessions,
-      avgSessionMs,
-      focusRate,
+        periodSessions.push(...dayList);
+        totalMs += dayMs;
+        if (dayMs > bestDayMs) {
+          bestDayMs = dayMs;
+          bestDayLabel = formatFullDate(key);
+        }
+        if (dayMs >= goalMs && goalMs > 0) {
+          goalDaysMet += 1;
+        }
+
+        points.push({
+          key,
+          label: formatFullDate(key),
+          shortLabel:
+            period === 'week'
+              ? d.toLocaleDateString('en-IN', { weekday: 'short' })
+              : `${d.getDate()}/${d.getMonth() + 1}`,
+          totalMs: dayMs,
+          hours: Math.round((dayMs / 3_600_000) * 100) / 100,
+          sessionCount: dayList.length,
+          targetHours: goalMs / 3_600_000,
+        });
+      }
+    } else {
+      // Year: 12 months of current year
+      const year = now.getFullYear();
+      const startOfYear = new Date(year, 0, 1);
+      const dayOfYear =
+        Math.floor((now.getTime() - startOfYear.getTime()) / 86_400_000) + 1;
+      totalPeriodDays = Math.max(1, dayOfYear);
+
+      for (let m = 0; m < 12; m++) {
+        const prefix = `${year}-${String(m + 1).padStart(2, '0')}-`;
+        let monthMs = 0;
+        let monthCount = 0;
+
+        daySessionsMap.forEach((dayList, key) => {
+          if (!key.startsWith(prefix)) return;
+          const dayMs = dayList.reduce(
+            (sum, item) => sum + Math.max(0, item.totalMs),
+            0,
+          );
+          periodSessions.push(...dayList);
+          monthMs += dayMs;
+          monthCount += dayList.length;
+          if (dayMs > bestDayMs) {
+            bestDayMs = dayMs;
+            bestDayLabel = formatFullDate(key);
+          }
+
+          const [yy, mm, dd] = key.split('-').map(Number);
+          const dayDate = new Date(yy, mm - 1, dd);
+          if (dayDate <= now && dayMs >= getDailyGoalMs(settings, dayDate)) {
+            goalDaysMet += 1;
+          }
+        });
+
+        totalMs += monthMs;
+        points.push({
+          key: `${year}-${m + 1}`,
+          label: `${MONTH_NAMES[m]} ${year}`,
+          shortLabel: MONTH_NAMES[m],
+          totalMs: monthMs,
+          hours: Math.round((monthMs / 3_600_000) * 100) / 100,
+          sessionCount: monthCount,
+        });
+      }
+    }
+
+    const dailyAvgMs = Math.round(totalMs / Math.max(1, totalPeriodDays));
+    const goalHitRate = Math.round(
+      (goalDaysMet / Math.max(1, totalPeriodDays)) * 100,
+    );
+
+    // Subject distribution
+    const bySubjectMap = new Map<string, { ms: number; count: number }>();
+    for (const s of periodSessions) {
+      const code = getSubjectMeta(s.subject).code;
+      const existing = bySubjectMap.get(code);
+      if (existing) {
+        existing.ms += Math.max(0, s.totalMs);
+        existing.count += 1;
+      } else {
+        bySubjectMap.set(code, { ms: Math.max(0, s.totalMs), count: 1 });
+      }
+    }
+
+    const breakdown = Array.from(bySubjectMap.entries())
+      .map(([code, data]) => ({
+        meta: getSubjectMeta(code),
+        totalMs: data.ms,
+        count: data.count,
+        pct: totalMs > 0 ? Math.round((data.ms / totalMs) * 100) : 0,
+      }))
+      .sort((a, b) => b.totalMs - a.totalMs);
+
+    const summaryObj: AnalyticsSummary = {
+      totalMs,
+      dailyAvgMs,
+      bestDayMs,
+      bestDayLabel,
+      currentStreak: streaks.currentStreak,
+      longestStreak: streaks.longestStreak,
+      goalHitRate,
+      goalDaysMet,
+      totalPeriodDays,
     };
-  }, [sessions, chartType]);
 
-  if (loading) {
-    return (
-      <div className="stats-container">
-        <div className="loading-state">Crunching numbers...</div>
+    const label =
+      period === 'week'
+        ? 'Last 7 local days'
+        : period === 'month'
+          ? 'Last 30 local days'
+          : `${now.getFullYear()} monthly breakdown`;
+
+    return {
+      summary: summaryObj,
+      chartPoints: points,
+      subjectBreakdown: breakdown,
+      periodLabel: label,
+    };
+  }, [sessions, settings, period]);
+
+  return (
+    <div className="page-container">
+      <header className="page-header analytics-header">
+        <div>
+          <h1 className="page-title">Analytics</h1>
+          <p className="page-subtitle">
+            Focus output, target adherence, and GATE CSE subject distribution
+          </p>
+        </div>
+
+        <div className="segmented-control" role="tablist" aria-label="Time range">
+          {(
+            [
+              ['week', 'Week'],
+              ['month', 'Month'],
+              ['year', 'Year'],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              role="tab"
+              aria-selected={period === key}
+              className={`segmented-btn ${period === key ? 'active' : ''}`}
+              onClick={() => setPeriod(key)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </header>
+
+      <StatsCards summary={summary} />
+
+      <div className="analytics-main-grid">
+        <section className="surface-card">
+          <TimeChart
+            points={chartPoints}
+            targetHours={period === 'year' ? null : weekdayGoalHours}
+            periodLabel={periodLabel}
+          />
+        </section>
+
+        <section className="surface-card subject-breakdown-card">
+          <div className="time-chart-header">
+            <div>
+              <h3 className="card-heading">Subject Distribution</h3>
+              <p className="card-subheading">
+                {subjectBreakdown.length} active subject
+                {subjectBreakdown.length === 1 ? '' : 's'}
+              </p>
+            </div>
+          </div>
+
+          {subjectBreakdown.length === 0 ? (
+            <div className="empty-state-compact">
+              No sessions recorded in this period.
+            </div>
+          ) : (
+            <div className="subject-bars-list">
+              {subjectBreakdown.map((item) => (
+                <div key={item.meta.code} className="subject-bar-row">
+                  <div className="subject-bar-head">
+                    <div className="subject-bar-name">
+                      <span
+                        className="subject-pill"
+                        data-subject={item.meta.accentToken}
+                      >
+                        <span className="subject-dot" />
+                        {item.meta.code}
+                      </span>
+                      <span className="subject-bar-label">{item.meta.label}</span>
+                    </div>
+
+                    <div className="subject-bar-stats mono">
+                      <span>{formatMs(item.totalMs, true)}</span>
+                      <span className="muted">{item.pct}%</span>
+                    </div>
+                  </div>
+
+                  <div className="subject-progress-track">
+                    <div
+                      className="subject-progress-fill subject-color"
+                      data-subject={item.meta.accentToken}
+                      style={{ width: `${Math.max(item.pct, 3)}%` }}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
       </div>
-    );
-  }
-
-  if (!stats) {
-    return (
-      <div className="stats-container">
-        <div className="loading-state">No stats available</div>
-      </div>
-    );
-  }
-
-    return (
-    <div className="stats-container">
-      <StatsCards stats={stats} chartType={chartType} />
-      <TimeChart
-        sessions={sessions}
-        chartType={chartType}
-        setChartType={setChartType}
-        stats={stats}
-      />
-      <DistractionBreakdown
-        sessions={sessions}
-      />
     </div>
   );
 }
