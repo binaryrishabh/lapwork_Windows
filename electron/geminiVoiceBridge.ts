@@ -1,7 +1,14 @@
 export const GEMINI_KEY_SETTING = "voice_gemini_api_key_enc";
 export const GEMINI_MODEL_SETTING = "voice_gemini_model";
 export const GEMINI_ENDPOINT_MODE_SETTING = "voice_gemini_endpoint_mode";
-export const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
+export const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
+export const DEPRECATED_GEMINI_MODELS = new Set<string>([
+  "gemini-2.5-flash",
+  "gemini-1.5-flash",
+  "gemini-1.5-flash-lite",
+  "gemini-1.5-flash-8b",
+  "gemini-2.0-flash",
+]);
 const GEMINI_TIMEOUT_MS = 6000;
 
 export type GeminiEndpointMode = "developer" | "vertex_express";
@@ -62,13 +69,20 @@ export function validateGeminiApiKey(rawKey: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+/**
+ * Trims whitespace and strips a leading `models/` prefix if present.
+ */
+export function normalizeGeminiModelId(rawModel: unknown): string {
+  if (typeof rawModel !== "string") return DEFAULT_GEMINI_MODEL;
+  const cleaned = rawModel.trim().replace(/^models\//i, "").trim();
+  return cleaned || DEFAULT_GEMINI_MODEL;
+}
+
 export function buildGeminiEndpointUrl(
   model: string,
   mode: GeminiEndpointMode,
 ): string {
-  const safeModel = encodeURIComponent(
-    model.replace(/^models\//, "").trim() || DEFAULT_GEMINI_MODEL,
-  );
+  const safeModel = encodeURIComponent(normalizeGeminiModelId(model));
   if (mode === "vertex_express") {
     return `https://aiplatform.googleapis.com/v1/publishers/google/models/${safeModel}:generateContent`;
   }
@@ -145,12 +159,26 @@ function persistEndpointMode(
   hooks.setSetting(GEMINI_ENDPOINT_MODE_SETTING, mode);
 }
 
+function resolveConfiguredModel(hooks: GeminiBridgeDbHooks): string {
+  const storedRaw = hooks.getSetting(GEMINI_MODEL_SETTING);
+  if (!storedRaw || !storedRaw.trim()) {
+    return DEFAULT_GEMINI_MODEL;
+  }
+  const normalized = normalizeGeminiModelId(storedRaw);
+  if (DEPRECATED_GEMINI_MODELS.has(normalized.toLowerCase())) {
+    hooks.setSetting(GEMINI_MODEL_SETTING, DEFAULT_GEMINI_MODEL);
+    return DEFAULT_GEMINI_MODEL;
+  }
+  if (normalized !== storedRaw.trim()) {
+    hooks.setSetting(GEMINI_MODEL_SETTING, normalized);
+  }
+  return normalized;
+}
+
 export function getGeminiConfigStatus(
   hooks: GeminiBridgeDbHooks,
 ): GeminiConfigStatus {
-  const storedModel = hooks.getSetting(GEMINI_MODEL_SETTING);
-  const model =
-    storedModel && storedModel.trim() ? storedModel.trim() : DEFAULT_GEMINI_MODEL;
+  const model = resolveConfiguredModel(hooks);
   const decrypted = decryptKey(hooks.getSetting(GEMINI_KEY_SETTING), hooks);
   const { mode } = readEndpointMode(hooks);
   return {
@@ -173,8 +201,9 @@ export function setGeminiConfig(
     endpointCache.delete(hooks);
     hooks.deleteSetting(GEMINI_ENDPOINT_MODE_SETTING);
   }
-  if (typeof options.model === "string" && options.model.trim()) {
-    hooks.setSetting(GEMINI_MODEL_SETTING, options.model.trim());
+  if (typeof options.model === "string") {
+    const cleanedModel = normalizeGeminiModelId(options.model);
+    hooks.setSetting(GEMINI_MODEL_SETTING, cleanedModel);
   }
   return getGeminiConfigStatus(hooks);
 }
@@ -326,7 +355,10 @@ export async function testGeminiKey(
   error?: string;
 }> {
   const status = getGeminiConfigStatus(hooks);
-  const model = options?.model?.trim() || status.model || DEFAULT_GEMINI_MODEL;
+  const model =
+    typeof options?.model === "string" && options.model.trim()
+      ? normalizeGeminiModelId(options.model)
+      : status.model || DEFAULT_GEMINI_MODEL;
   const apiKey =
     validateGeminiApiKey(options?.apiKey) ||
     decryptKey(hooks.getSetting(GEMINI_KEY_SETTING), hooks);

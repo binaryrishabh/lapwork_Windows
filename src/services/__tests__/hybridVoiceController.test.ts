@@ -1,8 +1,12 @@
 import { describe, expect, test } from 'bun:test';
 import {
   clearGeminiKey,
+  DEFAULT_GEMINI_MODEL,
   GEMINI_ENDPOINT_MODE_SETTING,
+  GEMINI_MODEL_SETTING,
+  getGeminiConfigStatus,
   interpretAudioWithGemini,
+  normalizeGeminiModelId,
   setGeminiConfig,
   testGeminiKey,
   validateGeminiApiKey,
@@ -325,7 +329,7 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
     expect(hooks.store.get(GEMINI_ENDPOINT_MODE_SETTING)).toBe('developer');
     expect(seenCalls.length).toBe(1);
     expect(seenCalls[0].url).toBe(
-      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
     );
     expect(seenCalls[0].url.includes('?key=')).toBe(false);
     expect(seenCalls[0].apiKeyHeader).toBe('AIzaSyDemoKey1234');
@@ -372,8 +376,8 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
       expect(testRes.endpointMode).toBe('vertex_express');
       expect(hooks.store.get(GEMINI_ENDPOINT_MODE_SETTING)).toBe('vertex_express');
       expect(seenCalls.map((c) => c.url)).toEqual([
-        'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
-        'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent',
+        'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
+        'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash-lite:generateContent',
       ]);
       expect(seenCalls.every((c) => c.apiKeyHeader === 'AQ.Ab8RN6VertexKey42')).toBe(
         true,
@@ -401,12 +405,88 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
       expect(interpretRes.endpointMode).toBe('vertex_express');
       expect(seenCalls.length).toBe(1);
       expect(seenCalls[0].url).toBe(
-        'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent',
+        'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash-lite:generateContent',
       );
       expect(seenCalls[0].apiKeyHeader).toBe('AQ.Ab8RN6VertexKey42');
 
       clearGeminiKey(hooks);
       expect(hooks.store.has(GEMINI_ENDPOINT_MODE_SETTING)).toBe(false);
+    }
+  });
+
+  test('defaults to gemini-3.5-flash-lite, strips models/ prefix, and auto-migrates deprecated presets', async () => {
+    expect(DEFAULT_GEMINI_MODEL).toBe('gemini-3.5-flash-lite');
+    expect(normalizeGeminiModelId('  models/gemini-3.5-flash-lite  ')).toBe(
+      'gemini-3.5-flash-lite',
+    );
+    expect(normalizeGeminiModelId('models/gemini-3.8-flash')).toBe(
+      'gemini-3.8-flash',
+    );
+    expect(normalizeGeminiModelId('   ')).toBe('gemini-3.5-flash-lite');
+
+    // Strip leading models/ prefix when saving custom model ID
+    const hooks = createMemoryGeminiHooks();
+    const customSaved = setGeminiConfig(hooks, {
+      apiKey: 'AIzaSyCustomTestKey',
+      model: '  models/gemini-3.8-flash  ',
+    });
+    expect(customSaved.model).toBe('gemini-3.8-flash');
+    expect(hooks.store.get(GEMINI_MODEL_SETTING)).toBe('gemini-3.8-flash');
+
+    // Auto-migrate legacy deprecated preset on getGeminiConfigStatus & interpretAudioWithGemini
+    for (const deprecated of [
+      'gemini-2.5-flash',
+      'gemini-2.0-flash',
+      'gemini-1.5-flash',
+    ]) {
+      hooks.store.set(GEMINI_MODEL_SETTING, deprecated);
+      const status = getGeminiConfigStatus(hooks);
+      expect(status.model).toBe('gemini-3.5-flash-lite');
+      expect(hooks.store.get(GEMINI_MODEL_SETTING)).toBe(
+        'gemini-3.5-flash-lite',
+      );
+
+      hooks.store.set(GEMINI_MODEL_SETTING, deprecated);
+      let requestedUrl = '';
+      const mockFetch: GeminiFetchLike = (async (input: RequestInfo | URL) => {
+        requestedUrl = String(input);
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [{ text: '{"intent":"pause","transcript":"timer pause"}' }],
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }) as GeminiFetchLike;
+
+      const interpretRes = await interpretAudioWithGemini(
+        hooks,
+        {
+          wavBase64: 'UklGRg==',
+          wakeWord: 'timer',
+          wakeStage: 'standby',
+          activeTimer: {
+            status: 'idle',
+            lectureName: '',
+            subject: 'General',
+            netMinutes: 0,
+          },
+          tags: [],
+        },
+        { fetchImpl: mockFetch },
+      );
+      expect(interpretRes.ok).toBe(true);
+      expect(requestedUrl).toBe(
+        'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
+      );
+      expect(hooks.store.get(GEMINI_MODEL_SETTING)).toBe(
+        'gemini-3.5-flash-lite',
+      );
     }
   });
 });

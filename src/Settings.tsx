@@ -44,6 +44,16 @@ import {
 
 type SettingsTab = 'general' | 'voice' | 'guard' | 'sync' | 'updates';
 
+const DEFAULT_GEMINI_MODEL_ID = 'gemini-3.5-flash-lite';
+const GEMINI_MODEL_PRESETS = [
+  { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite (Recommended)' },
+  { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash' },
+  { id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite' },
+] as const;
+const GEMINI_CUSTOM_MODEL_OPTION = '__custom__';
+const isGeminiPresetModel = (id: string) =>
+  GEMINI_MODEL_PRESETS.some((p) => p.id === id);
+
 const SETTINGS_TABS: Array<{ id: SettingsTab; label: string }> = [
   { id: 'general', label: 'General' },
   { id: 'voice', label: 'Voice' },
@@ -239,12 +249,18 @@ function Settings() {
   const [geminiConfig, setGeminiConfig] = useState<GeminiConfigPayload>({
     configured: false,
     maskedKey: '',
-    model: 'gemini-2.5-flash',
+    model: DEFAULT_GEMINI_MODEL_ID,
     encryptionAvailable: true,
   });
   const [geminiKeyInput, setGeminiKeyInput] = useState('');
   const [geminiModel, setGeminiModel] = useState(
-    settings.voice_gemini_model || 'gemini-2.5-flash',
+    settings.voice_gemini_model || DEFAULT_GEMINI_MODEL_ID,
+  );
+  const [isCustomGeminiModel, setIsCustomGeminiModel] = useState(
+    () =>
+      !isGeminiPresetModel(
+        settings.voice_gemini_model || DEFAULT_GEMINI_MODEL_ID,
+      ),
   );
   const [geminiBusy, setGeminiBusy] = useState(false);
   const [geminiTestStatus, setGeminiTestStatus] = useState<{
@@ -349,6 +365,7 @@ function Settings() {
     );
     if (settings.voice_gemini_model) {
       setGeminiModel(settings.voice_gemini_model);
+      setIsCustomGeminiModel(!isGeminiPresetModel(settings.voice_gemini_model));
     }
     setMicSensitivity(
       settings.voice_mic_sensitivity === 'normal' ||
@@ -457,7 +474,18 @@ function Settings() {
           .then((cfg) => {
             if (active && cfg) {
               setGeminiConfig(cfg);
-              if (cfg.model) setGeminiModel(cfg.model);
+              if (cfg.model) {
+                setGeminiModel(cfg.model);
+                setIsCustomGeminiModel(!isGeminiPresetModel(cfg.model));
+                if (settings.voice_gemini_model !== cfg.model) {
+                  useStudyStore.setState((s) => ({
+                    settings: {
+                      ...s.settings,
+                      voice_gemini_model: cfg.model,
+                    },
+                  }));
+                }
+              }
             }
           })
           .catch(() => {});
@@ -679,19 +707,24 @@ function Settings() {
     if (!api?.voiceSetGeminiConfig || geminiBusy) return;
     setGeminiBusy(true);
     setGeminiTestStatus(null);
+    const cleanedInputModel =
+      geminiModel.trim().replace(/^models\//i, '').trim() ||
+      DEFAULT_GEMINI_MODEL_ID;
     try {
       const nextCfg = await api.voiceSetGeminiConfig({
         ...(geminiKeyInput.trim() ? { apiKey: geminiKeyInput.trim() } : {}),
-        model: geminiModel,
+        model: cleanedInputModel,
       });
       setGeminiConfig(nextCfg);
+      setGeminiModel(nextCfg.model);
+      setIsCustomGeminiModel(!isGeminiPresetModel(nextCfg.model));
       setGeminiKeyInput('');
       await setSetting('voice_gemini_model', nextCfg.model);
       await refreshHybridVoiceState();
       showToast(
-        nextCfg.configured
-          ? 'Gemini Voice AI configured securely'
-          : 'Gemini model preference saved',
+        geminiKeyInput.trim()
+          ? `Gemini key & model (${nextCfg.model}) saved`
+          : `Gemini model updated to ${nextCfg.model}`,
         'success',
       );
     } catch (err: any) {
@@ -1513,28 +1546,49 @@ function Settings() {
                           <span>Gemini Model</span>
                           <select
                             className="input-field"
-                            value={geminiModel}
+                            value={
+                              isCustomGeminiModel ||
+                              !isGeminiPresetModel(geminiModel)
+                                ? GEMINI_CUSTOM_MODEL_OPTION
+                                : geminiModel
+                            }
                             onChange={(e) => {
                               const nextM = e.target.value;
+                              if (nextM === GEMINI_CUSTOM_MODEL_OPTION) {
+                                setIsCustomGeminiModel(true);
+                                return;
+                              }
+                              setIsCustomGeminiModel(false);
                               setGeminiModel(nextM);
                               void window.electronAPI
                                 ?.voiceSetGeminiConfig?.({ model: nextM })
                                 .then((cfg) => {
                                   if (cfg) setGeminiConfig(cfg);
-                                  return refreshHybridVoiceState();
-                                });
+                                  return setSetting('voice_gemini_model', nextM);
+                                })
+                                .then(() => refreshHybridVoiceState());
                             }}
                           >
-                            <option value="gemini-2.5-flash">
-                              gemini-2.5-flash (Default · Best Audio)
-                            </option>
-                            <option value="gemini-2.5-flash-lite">
-                              gemini-2.5-flash-lite (Ultra Fast)
-                            </option>
-                            <option value="gemini-2.0-flash">
-                              gemini-2.0-flash
+                            {GEMINI_MODEL_PRESETS.map((preset) => (
+                              <option key={preset.id} value={preset.id}>
+                                {preset.label}
+                              </option>
+                            ))}
+                            <option value={GEMINI_CUSTOM_MODEL_OPTION}>
+                              Custom model ID...
                             </option>
                           </select>
+                          {(isCustomGeminiModel ||
+                            !isGeminiPresetModel(geminiModel)) && (
+                            <input
+                              type="text"
+                              className="input-field mono"
+                              style={{ marginTop: 6 }}
+                              value={geminiModel}
+                              onChange={(e) => setGeminiModel(e.target.value)}
+                              placeholder="e.g. gemini-3.5-flash-lite"
+                            />
+                          )}
                         </label>
                       </div>
 
@@ -1545,7 +1599,11 @@ function Settings() {
                           disabled={geminiBusy}
                           onClick={() => void handleSaveGeminiConfig()}
                         >
-                          {geminiBusy ? 'Saving…' : 'Save Key'}
+                          {geminiBusy
+                            ? 'Saving…'
+                            : geminiKeyInput.trim()
+                              ? 'Save Key & Model'
+                              : 'Save Model'}
                         </button>
                         <button
                           type="button"

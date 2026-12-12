@@ -79,7 +79,7 @@ export class HybridVoiceStateMachine {
       inFailover: false,
       failoverReason: null,
       geminiConfigured: false,
-      geminiModel: 'gemini-2.5-flash',
+      geminiModel: 'gemini-3.5-flash-lite',
       isOnline: initialIsOnline,
       sileroReady: false,
       whisperReady: false,
@@ -420,7 +420,7 @@ export class ElectronHybridVoiceController {
     }
     if (gemini) {
       patch.geminiConfigured = Boolean(gemini.configured);
-      patch.geminiModel = gemini.model || 'gemini-2.5-flash';
+      patch.geminiModel = gemini.model || 'gemini-3.5-flash-lite';
     }
     this.sm.updateConfig(patch);
   }
