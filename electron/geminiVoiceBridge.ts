@@ -526,7 +526,7 @@ function buildGeminiVoicePrompt(req: GeminiInterpretRequest): string {
 export async function interpretAudioWithGemini(
   hooks: GeminiBridgeDbHooks,
   req: GeminiInterpretRequest,
-  options?: { fetchImpl?: GeminiFetchLike },
+  options?: { fetchImpl?: GeminiFetchLike; retryDelayMs?: number },
 ): Promise<{
   ok: boolean;
   rawText?: string;
@@ -577,16 +577,43 @@ export async function interpretAudioWithGemini(
   };
 
   const fetchImpl = options?.fetchImpl ?? fetch;
+  const retryDelayMs = options?.retryDelayMs ?? 350;
   const { mode: cachedMode, explicit } = readEndpointMode(hooks);
 
-  const primaryResult = await callSingleGeminiEndpoint(
-    apiKey,
-    model,
-    cachedMode,
-    payload,
-    GEMINI_TIMEOUT_MS,
-    fetchImpl,
-  );
+  const callWithSingleTransientRetry = async (
+    targetMode: GeminiEndpointMode,
+  ): Promise<EndpointCallResult> => {
+    const first = await callSingleGeminiEndpoint(
+      apiKey,
+      model,
+      targetMode,
+      payload,
+      GEMINI_TIMEOUT_MS,
+      fetchImpl,
+    );
+    const networkOnline =
+      typeof navigator === "undefined" || navigator.onLine !== false;
+    if (
+      !first.ok &&
+      networkOnline &&
+      (first.errorCode === "TIMEOUT" || first.errorCode === "SERVER")
+    ) {
+      if (retryDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+      }
+      return callSingleGeminiEndpoint(
+        apiKey,
+        model,
+        targetMode,
+        payload,
+        GEMINI_TIMEOUT_MS,
+        fetchImpl,
+      );
+    }
+    return first;
+  };
+
+  const primaryResult = await callWithSingleTransientRetry(cachedMode);
 
   if (primaryResult.ok) {
     return {
@@ -599,14 +626,7 @@ export async function interpretAudioWithGemini(
 
   // If user never clicked "Test Connection" with an AQ. key yet, seamlessly auto-detect & cache Vertex Express
   if (!explicit && cachedMode === "developer" && shouldRetryVertexExpress(apiKey, primaryResult)) {
-    const vertexResult = await callSingleGeminiEndpoint(
-      apiKey,
-      model,
-      "vertex_express",
-      payload,
-      GEMINI_TIMEOUT_MS,
-      fetchImpl,
-    );
+    const vertexResult = await callWithSingleTransientRetry("vertex_express");
     if (vertexResult.ok) {
       persistEndpointMode(hooks, "vertex_express");
       return {

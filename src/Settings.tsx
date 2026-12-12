@@ -120,24 +120,22 @@ function buildSessionsCsv(sessions: StudySession[]): string {
 
 function Settings() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const initialTab = (() => {
-    const t = searchParams.get('tab');
-    return SETTINGS_TABS.some((item) => item.id === t)
-      ? (t as SettingsTab)
-      : 'general';
-  })();
-  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+  const activeTab = useStudyStore((s) => s.activeSettingsTab);
+  const setActiveSettingsTab = useStudyStore((s) => s.setActiveSettingsTab);
 
   useEffect(() => {
     const t = searchParams.get('tab');
-    if (t && SETTINGS_TABS.some((item) => item.id === t)) {
-      setActiveTab(t as SettingsTab);
+    const mapped = t === 'focus-guard' ? 'guard' : t;
+    if (mapped && SETTINGS_TABS.some((item) => item.id === mapped)) {
+      setActiveSettingsTab(mapped as SettingsTab);
     }
-  }, [searchParams]);
+  }, [searchParams, setActiveSettingsTab]);
 
   const selectTab = (tab: SettingsTab) => {
-    setActiveTab(tab);
-    setSearchParams(tab === 'general' ? {} : { tab }, { replace: true });
+    setActiveSettingsTab(tab);
+    if (searchParams.has('tab')) {
+      setSearchParams({}, { replace: true });
+    }
   };
 
   const { theme, setTheme } = useTheme();

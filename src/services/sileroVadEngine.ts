@@ -7,10 +7,37 @@ const ONSET_PROB = 0.45;
 const RELEASE_PROB = 0.30;
 const PRE_ROLL_FRAMES = 12; // ~384ms
 const MIN_SPEECH_FRAMES = 7; // ~224ms
-const STANDBY_END_SILENCE_FRAMES = 24; // ~768ms fast wake
-const AWAKE_END_SILENCE_FRAMES = 36; // ~1152ms allows natural Hindi sentence pauses
+export const STANDBY_END_SILENCE_FRAMES = 22; // ~704ms fast wake
+export const AWAKE_END_SILENCE_FRAMES = 50; // ~1600ms allows natural Hindi sentence pauses
+export const AWAKE_MAX_SPEECH_MS = 18000;
 const MAX_STANDBY_FRAMES = Math.ceil(6000 / 32); // 6.0s chatter cap
-const MAX_AWAKE_FRAMES = Math.ceil(15000 / 32); // 15s full sentence cap
+const MAX_AWAKE_FRAMES = Math.ceil(AWAKE_MAX_SPEECH_MS / 32); // 18s full sentence cap
+
+export const STANDBY_MIN_DURATION_MS = 320;
+export const STANDBY_MIN_RMS_DB = -38;
+
+/**
+ * Standby anti-waste gate: discards ultra-short (<320ms) or ultra-faint (<-38 dB)
+ * room blips locally so clicks and coughs do not burn Gemini RPM quota.
+ */
+export function shouldDiscardStandbySpeech(metrics: {
+  speechDurationMs: number;
+  speechRmsDb: number;
+}): boolean {
+  if (
+    !Number.isFinite(metrics.speechDurationMs) ||
+    metrics.speechDurationMs < STANDBY_MIN_DURATION_MS
+  ) {
+    return true;
+  }
+  if (
+    !Number.isFinite(metrics.speechRmsDb) ||
+    metrics.speechRmsDb < STANDBY_MIN_RMS_DB
+  ) {
+    return true;
+  }
+  return false;
+}
 
 const METER_MIN_DB = -42;
 const METER_MAX_DB = -6;
@@ -213,6 +240,9 @@ export class SileroVadEngine {
   private pendingSamples = new Float32Array(0);
   private preRoll: Float32Array[] = [];
   private activeFrames: Float32Array[] = [];
+  private activeSpeechFramesCount = 0;
+  private activeSpeechSumSq = 0;
+  private activeSpeechSampleCount = 0;
   private isSpeaking = false;
   private playbackMuted = false;
   private silenceFrames = 0;
@@ -234,6 +264,9 @@ export class SileroVadEngine {
       if (this.isSpeaking || this.activeFrames.length > 0 || this.silenceFrames > 0) {
         this.isSpeaking = false;
         this.activeFrames = [];
+        this.activeSpeechFramesCount = 0;
+        this.activeSpeechSumSq = 0;
+        this.activeSpeechSampleCount = 0;
         this.silenceFrames = 0;
         this.callbacks?.onSpeechStateChange?.(false);
       }
@@ -337,6 +370,9 @@ export class SileroVadEngine {
       this.pendingSamples = new Float32Array(0);
       this.preRoll = [];
       this.activeFrames = [];
+      this.activeSpeechFramesCount = 0;
+      this.activeSpeechSumSq = 0;
+      this.activeSpeechSampleCount = 0;
       this.isSpeaking = false;
       this.silenceFrames = 0;
 
@@ -460,6 +496,9 @@ export class SileroVadEngine {
       if (this.isSpeaking) {
         this.isSpeaking = false;
         this.activeFrames = [];
+        this.activeSpeechFramesCount = 0;
+        this.activeSpeechSumSq = 0;
+        this.activeSpeechSampleCount = 0;
         this.silenceFrames = 0;
         this.callbacks?.onSpeechStateChange?.(false);
       }
@@ -471,6 +510,9 @@ export class SileroVadEngine {
       if (this.isSpeaking) {
         this.isSpeaking = false;
         this.activeFrames = [];
+        this.activeSpeechFramesCount = 0;
+        this.activeSpeechSumSq = 0;
+        this.activeSpeechSampleCount = 0;
         this.silenceFrames = 0;
         this.callbacks?.onSpeechStateChange?.(false);
       }
@@ -493,11 +535,28 @@ export class SileroVadEngine {
     const probData = outputs.output?.data;
     const prob = probData && probData.length > 0 ? Number(probData[0]) : 0;
 
+    const accumulateSpeechEnergy = (samples: Float32Array) => {
+      for (let i = 0; i < samples.length; i++) {
+        const s = samples[i];
+        this.activeSpeechSumSq += s * s;
+      }
+      this.activeSpeechSampleCount += samples.length;
+      this.activeSpeechFramesCount += 1;
+    };
+
     if (!this.isSpeaking) {
       this.pushPreRoll(frame);
       if (prob >= ONSET_PROB) {
         this.isSpeaking = true;
         this.silenceFrames = 0;
+        this.activeSpeechFramesCount = 0;
+        this.activeSpeechSumSq = 0;
+        this.activeSpeechSampleCount = 0;
+        const onsetPreRoll = this.preRoll.slice(-3);
+        for (const pre of onsetPreRoll) {
+          accumulateSpeechEnergy(pre);
+        }
+        accumulateSpeechEnergy(frame);
         this.activeFrames = [...this.preRoll, new Float32Array(frame)];
         this.preRoll = [];
         this.callbacks?.onSpeechStateChange?.(true);
@@ -510,6 +569,7 @@ export class SileroVadEngine {
       this.silenceFrames += 1;
     } else {
       this.silenceFrames = 0;
+      accumulateSpeechEnergy(frame);
     }
 
     const stage = this.callbacks?.getWakeStage() || 'standby';
@@ -538,7 +598,13 @@ export class SileroVadEngine {
   private flushSegment(): void {
     const frames = this.activeFrames;
     const silentTail = this.silenceFrames;
+    const activeFramesCount = this.activeSpeechFramesCount;
+    const activeSumSq = this.activeSpeechSumSq;
+    const activeSampleCount = this.activeSpeechSampleCount;
     this.activeFrames = [];
+    this.activeSpeechFramesCount = 0;
+    this.activeSpeechSumSq = 0;
+    this.activeSpeechSampleCount = 0;
     this.silenceFrames = 0;
     this.isSpeaking = false;
     this.callbacks?.onSpeechStateChange?.(false);
@@ -550,6 +616,19 @@ export class SileroVadEngine {
     }
 
     const rawPcm = concatFrames(frames);
+    const stage = this.callbacks?.getWakeStage() || 'standby';
+    if (stage === 'standby') {
+      const speechDurationMs = Math.round(
+        ((activeFramesCount * FRAME_SAMPLES) / TARGET_SAMPLE_RATE) * 1000,
+      );
+      const speechRms =
+        activeSampleCount > 0 ? Math.sqrt(activeSumSq / activeSampleCount) : 0;
+      const speechRmsDb = 20 * Math.log10(Math.max(speechRms, 1e-6));
+      if (shouldDiscardStandbySpeech({ speechDurationMs, speechRmsDb })) {
+        return;
+      }
+    }
+
     const pcm16k = normalizeSpeechClip(rawPcm);
     const wavBytes = encodePcm16Wav(pcm16k, TARGET_SAMPLE_RATE);
     const wavBase64 = uint8ArrayToBase64(wavBytes);
@@ -630,6 +709,9 @@ export class SileroVadEngine {
     this.pendingSamples = new Float32Array(0);
     this.preRoll = [];
     this.activeFrames = [];
+    this.activeSpeechFramesCount = 0;
+    this.activeSpeechSumSq = 0;
+    this.activeSpeechSampleCount = 0;
     this.isSpeaking = false;
     this.playbackMuted = false;
     this.silenceFrames = 0;

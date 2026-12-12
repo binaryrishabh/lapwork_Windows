@@ -74,6 +74,8 @@ export type CloudSyncStatus =
   | 'offline'
   | 'error';
 
+export type SettingsTabId = 'general' | 'voice' | 'guard' | 'sync' | 'updates';
+
 export interface CloudActionResult {
   ok: boolean;
   error?: string;
@@ -345,12 +347,15 @@ export interface StudyStoreState {
   voiceModelProgress: VoiceModelProgressPayload | null;
   voiceModelStatus: VoiceModelStatusPayload | null;
   lastVoiceTranscript: string | null;
+  lastVoiceTranscriptAt: number | null;
   lastVoiceConfidence: number | null;
   lastVoiceAction: string | null;
   voiceError: string | null;
   lastVoiceToast: VoiceToastNotice | null;
   lastDiscardUndo: DiscardUndoSnapshot | null;
   hybridVoiceState: HybridEngineStatus;
+  activeSettingsTab: SettingsTabId;
+  setActiveSettingsTab: (tab: SettingsTabId | 'focus-guard') => void;
 
   presenceStatus: PresenceStatus;
   presenceError: string | null;
@@ -503,12 +508,18 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
   voiceModelProgress: null,
   voiceModelStatus: null,
   lastVoiceTranscript: null,
+  lastVoiceTranscriptAt: null,
   lastVoiceConfidence: null,
   lastVoiceAction: null,
   voiceError: null,
   lastVoiceToast: null,
   lastDiscardUndo: null,
   hybridVoiceState: getHybridVoiceController().getSnapshot(),
+  activeSettingsTab: 'general',
+  setActiveSettingsTab(tab) {
+    const normalized: SettingsTabId = tab === 'focus-guard' ? 'guard' : tab;
+    set({ activeSettingsTab: normalized });
+  },
 
   presenceStatus: 'off',
   presenceError: null,
@@ -1874,6 +1885,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
             set({
               voiceWakeStage: 'awake',
               lastVoiceTranscript: rawPartial,
+              lastVoiceTranscriptAt: Date.now(),
               lastVoiceAction: 'Listening for command…',
               voicePartialTranscript: null,
             });
@@ -2120,6 +2132,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
 
       set({
         lastVoiceTranscript: transcript,
+        lastVoiceTranscriptAt: Date.now(),
         lastVoiceConfidence: options?.confidence ?? null,
         lastVoiceAction: `Unrecognized: "${transcript.trim()}"`,
       });
@@ -2146,6 +2159,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       set({
         voiceWakeStage: 'awake',
         lastVoiceTranscript: transcript,
+        lastVoiceTranscriptAt: Date.now(),
         lastVoiceConfidence: options?.confidence ?? null,
         lastVoiceAction: 'Listening for command…',
         voicePartialTranscript: null,
@@ -2174,6 +2188,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
 
     set({
       lastVoiceTranscript: transcript,
+      lastVoiceTranscriptAt: Date.now(),
       lastVoiceConfidence: options?.confidence ?? null,
     });
 

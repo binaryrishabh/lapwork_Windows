@@ -62,9 +62,9 @@ export function playWakeChime(): void {
     gain2.connect(ctx.destination);
     osc2.start(now + 0.055);
     osc2.stop(now + 0.145);
-    schedulePlaybackUnmute(145 + 700);
+    schedulePlaybackUnmute(145 + 350);
   } catch {
-    schedulePlaybackUnmute(700);
+    schedulePlaybackUnmute(350);
   }
 }
 
@@ -90,8 +90,8 @@ export function playSleepChime(): void {
     gain.connect(ctx.destination);
     osc.start(now);
     osc.stop(now + 0.11);
-    schedulePlaybackUnmute(110 + 700);
+    schedulePlaybackUnmute(110 + 350);
   } catch {
-    schedulePlaybackUnmute(700);
+    schedulePlaybackUnmute(350);
   }
 }

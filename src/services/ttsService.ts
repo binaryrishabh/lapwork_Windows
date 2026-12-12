@@ -1,8 +1,8 @@
 import { getLapworkVoicePlugin, isAndroidNative } from './androidBridge';
 
-const TAIL_BUFFER_MS = 700;
+const TAIL_BUFFER_MS = 350;
 const TTS_SAFETY_TIMEOUT_MS = 8000;
-const PLAYBACK_UNMUTE_DELAY_MS = 700;
+const PLAYBACK_UNMUTE_DELAY_MS = 350;
 const PLAYBACK_MUTE_MAX_MS = 6000;
 
 let speakingNow = false;

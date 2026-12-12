@@ -28,6 +28,10 @@ export type ActiveVoiceBackend =
 export type OfflineRamState = 'unloaded' | 'loading' | 'loaded';
 
 export const DEFAULT_STABILITY_COOLDOWN_MS = 60_000;
+export const DEFAULT_RECOVERY_PROBE_MS = 15_000;
+export const CONSECUTIVE_FAIL_WINDOW_MS = 30_000;
+export const QUOTA_BLIP_COOLDOWN_MS = 4_000;
+const MAX_PENDING_UTTERANCES = 2;
 
 export interface HybridEngineStatus {
   mode: VoiceEngineMode;
@@ -59,6 +63,7 @@ export interface HybridStateMachineOptions {
   stabilityCooldownMs?: number;
   initialMode?: VoiceEngineMode;
   initialIsOnline?: boolean;
+  nowFn?: () => number;
   onStatusChange?: (status: HybridEngineStatus) => void;
   onUnloadOffline?: () => void;
 }
@@ -70,13 +75,18 @@ export interface HybridStateMachineOptions {
 export class HybridVoiceStateMachine {
   private status: HybridEngineStatus;
   private readonly stabilityCooldownMs: number;
+  private readonly nowFn: () => number;
   private stabilityTimer: ReturnType<typeof setTimeout> | null = null;
+  private consecutiveFailureCount = 0;
+  private firstFailureAtMs = 0;
+  private quotaCooldownUntilMs = 0;
   private onStatusChange?: (status: HybridEngineStatus) => void;
   private onUnloadOffline?: () => void;
 
   constructor(options?: HybridStateMachineOptions) {
     this.stabilityCooldownMs =
       options?.stabilityCooldownMs ?? DEFAULT_STABILITY_COOLDOWN_MS;
+    this.nowFn = options?.nowFn ?? (() => Date.now());
     this.onStatusChange = options?.onStatusChange;
     this.onUnloadOffline = options?.onUnloadOffline;
 
@@ -161,6 +171,14 @@ export class HybridVoiceStateMachine {
     return this.status.activeBackend === 'online-gemini';
   }
 
+  public getQuotaCooldownRemainingMs(): number {
+    return Math.max(0, this.quotaCooldownUntilMs - this.nowFn());
+  }
+
+  public isStabilityTimerRunning(): boolean {
+    return this.stabilityTimer !== null;
+  }
+
   public updateConfig(
     patch: Partial<{
       mode: VoiceEngineMode;
@@ -225,6 +243,9 @@ export class HybridVoiceStateMachine {
   }
 
   public onGeminiSuccess(): void {
+    this.consecutiveFailureCount = 0;
+    this.firstFailureAtMs = 0;
+    this.quotaCooldownUntilMs = 0;
     if (this.status.inFailover) {
       this.status.inFailover = false;
       this.status.failoverReason = null;
@@ -242,6 +263,7 @@ export class HybridVoiceStateMachine {
     reason?: string,
   ): { switchedToOffline: boolean } {
     const cleanReason = reason || errorCode;
+    const upperCode = (errorCode || '').toUpperCase();
 
     if (this.status.mode === 'online') {
       this.cancelStabilityTimer();
@@ -251,16 +273,65 @@ export class HybridVoiceStateMachine {
     }
 
     // NEVER fail over to offline on ignored commands, empty responses, JSON glitches, or AUTH errors
-    if (!isGenuineConnectivityError(errorCode)) {
+    if (!isGenuineConnectivityError(upperCode)) {
       return { switchedToOffline: false };
     }
 
+    const browserOffline =
+      typeof navigator !== 'undefined' && navigator.onLine === false;
+    const isNetworkOffline = !this.status.isOnline || browserOffline;
+
+    // If internet is actually down OR we were already in failover, enter/keep offline immediately
+    if (isNetworkOffline || this.status.inFailover) {
+      if (browserOffline) {
+        this.status.isOnline = false;
+      }
+      this.consecutiveFailureCount = 0;
+      this.firstFailureAtMs = 0;
+      this.quotaCooldownUntilMs = 0;
+      this.cancelStabilityTimer();
+      this.status.inFailover = true;
+      this.status.failoverReason = cleanReason;
+      this.status.lastFailoverDetail = {
+        reason: cleanReason,
+        timestamp: this.nowFn(),
+      };
+      const offline = this.getPreferredOfflineBackend();
+      this.status.activeBackend = offline;
+      this.emit();
+      return { switchedToOffline: offline !== 'unconfigured' };
+    }
+
+    // Online 2-strike rule: 1 transient blip stays on online-gemini (with 4s cooldown for QUOTA);
+    // only 2 consecutive failures within 30s flip Auto into offline failover.
+    const now = this.nowFn();
+    if (
+      this.consecutiveFailureCount === 0 ||
+      now - this.firstFailureAtMs > CONSECUTIVE_FAIL_WINDOW_MS
+    ) {
+      this.consecutiveFailureCount = 1;
+      this.firstFailureAtMs = now;
+      if (upperCode === 'QUOTA') {
+        this.quotaCooldownUntilMs = now + QUOTA_BLIP_COOLDOWN_MS;
+      }
+      if (typeof console !== 'undefined' && console.warn) {
+        console.warn(
+          '[lapwork-voice] Transient Gemini blip (1/2 strikes):',
+          cleanReason,
+        );
+      }
+      return { switchedToOffline: false };
+    }
+
+    this.consecutiveFailureCount = 0;
+    this.firstFailureAtMs = 0;
+    this.quotaCooldownUntilMs = 0;
     this.cancelStabilityTimer();
     this.status.inFailover = true;
     this.status.failoverReason = cleanReason;
     this.status.lastFailoverDetail = {
       reason: cleanReason,
-      timestamp: Date.now(),
+      timestamp: now,
     };
     const offline = this.getPreferredOfflineBackend();
     this.status.activeBackend = offline;
@@ -270,13 +341,16 @@ export class HybridVoiceStateMachine {
 
   public onNetworkDrop(reason = 'Network unavailable'): void {
     this.cancelStabilityTimer();
+    this.consecutiveFailureCount = 0;
+    this.firstFailureAtMs = 0;
+    this.quotaCooldownUntilMs = 0;
     this.status.isOnline = false;
     if (this.status.mode === 'auto' && this.status.geminiConfigured) {
       this.status.inFailover = true;
       this.status.failoverReason = reason;
       this.status.lastFailoverDetail = {
         reason,
-        timestamp: Date.now(),
+        timestamp: this.nowFn(),
       };
     }
     this.recomputeBackend();
@@ -284,7 +358,15 @@ export class HybridVoiceStateMachine {
   }
 
   public onConnectionRecovered(): void {
+    // Do not reset an already-running uninterrupted 60s stability countdown
+    if (this.status.isOnline && this.stabilityTimer !== null) {
+      return;
+    }
+
     this.status.isOnline = true;
+    this.consecutiveFailureCount = 0;
+    this.firstFailureAtMs = 0;
+    this.quotaCooldownUntilMs = 0;
     this.cancelStabilityTimer();
 
     if (
@@ -376,6 +458,13 @@ export class ElectronHybridVoiceController {
   private voskLegacyFallback = false;
   private startSequence = 0;
   private unsubProgress: (() => void) | null = null;
+  private utteranceQueue: Array<{
+    segment: CapturedSpeechSegment;
+    context: HybridStartContext;
+    onEvent: HybridEventCallback;
+    seq: number;
+  }> = [];
+  private isProcessingUtteranceQueue = false;
   private healthInterval: ReturnType<typeof setInterval> | null = null;
   private onlineHandler: (() => void) | null = null;
   private offlineHandler: (() => void) | null = null;
@@ -565,7 +654,7 @@ export class ElectronHybridVoiceController {
           },
           onSpeechSegment: (segment) => {
             if (seq !== this.startSequence || !this.active) return;
-            void this.handleSpeechSegment(segment, context, onEvent, seq);
+            this.enqueueSpeechSegment(segment, context, onEvent, seq);
           },
           onError: (_code, message) => {
             if (seq !== this.startSequence) return;
@@ -641,6 +730,50 @@ export class ElectronHybridVoiceController {
         },
       },
     );
+  }
+
+  private enqueueSpeechSegment(
+    segment: CapturedSpeechSegment,
+    context: HybridStartContext,
+    onEvent: HybridEventCallback,
+    seq: number,
+  ): void {
+    // Queue up to MAX_PENDING_UTTERANCES pending clips in FIFO order (drop oldest pending only on overflow)
+    if (this.utteranceQueue.length >= MAX_PENDING_UTTERANCES) {
+      this.utteranceQueue.shift();
+    }
+    this.utteranceQueue.push({ segment, context, onEvent, seq });
+    if (!this.isProcessingUtteranceQueue) {
+      void this.drainSpeechQueue();
+    }
+  }
+
+  private async drainSpeechQueue(): Promise<void> {
+    if (this.isProcessingUtteranceQueue) return;
+    this.isProcessingUtteranceQueue = true;
+    try {
+      while (this.utteranceQueue.length > 0 && this.active) {
+        const next = this.utteranceQueue.shift()!;
+        if (next.seq !== this.startSequence || !this.active) break;
+
+        if (this.sm.shouldUseGemini()) {
+          const waitMs = this.sm.getQuotaCooldownRemainingMs();
+          if (waitMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, waitMs));
+            if (next.seq !== this.startSequence || !this.active) break;
+          }
+        }
+
+        await this.handleSpeechSegment(
+          next.segment,
+          next.context,
+          next.onEvent,
+          next.seq,
+        );
+      }
+    } finally {
+      this.isProcessingUtteranceQueue = false;
+    }
   }
 
   private async handleSpeechSegment(
@@ -912,12 +1045,13 @@ export class ElectronHybridVoiceController {
       if (
         st.mode === 'auto' &&
         st.inFailover &&
+        !this.sm.isStabilityTimerRunning() &&
         st.geminiConfigured &&
         navigator.onLine
       ) {
         void this.probeAndScheduleRecovery();
       }
-    }, 60_000);
+    }, DEFAULT_RECOVERY_PROBE_MS);
   }
 
   private async probeAndScheduleRecovery(): Promise<void> {
@@ -960,6 +1094,7 @@ export class ElectronHybridVoiceController {
   public async stop(_options?: { preserveOfflineState?: boolean }): Promise<void> {
     this.startSequence += 1;
     this.active = false;
+    this.utteranceQueue = [];
 
     if (this.unsubProgress) {
       try {

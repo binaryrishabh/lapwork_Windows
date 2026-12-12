@@ -20,6 +20,8 @@ import {
   parseGeminiVoiceResponse,
 } from '../geminiVoiceClient';
 import {
+  DEFAULT_RECOVERY_PROBE_MS,
+  DEFAULT_STABILITY_COOLDOWN_MS,
   HybridVoiceStateMachine,
   isGenuineConnectivityError,
 } from '../hybridVoiceController';
@@ -28,6 +30,7 @@ import {
   getSileroSensitivityGain,
   normalizeSpeechClip,
   rmsToMeterPercent,
+  shouldDiscardStandbySpeech,
 } from '../sileroVadEngine';
 import { executeVoiceCommand } from '../voiceService';
 import { computeNetElapsedMs, useStudyStore } from '../../store/useStudyStore';
@@ -79,7 +82,10 @@ describe('HybridVoiceStateMachine (online priority, zero offline RAM, 60s stabil
       voskReady: false,
     });
 
-    // Fail over cleanly to offline-whisper
+    // 1 transient failure stays online-gemini; 2 consecutive failures within 30s fail over to offline-whisper
+    const firstFail = sm.onGeminiFailure('NETWORK', 'Connection reset');
+    expect(firstFail.switchedToOffline).toBe(false);
+    expect(sm.getStatus().activeBackend).toBe('online-gemini');
     const fail = sm.onGeminiFailure('NETWORK', 'Connection reset');
     expect(fail.switchedToOffline).toBe(true);
     expect(sm.getStatus().activeBackend).toBe('offline-whisper');
@@ -123,7 +129,8 @@ describe('HybridVoiceStateMachine (online priority, zero offline RAM, 60s stabil
       voskReady: true,
     });
 
-    sm.onGeminiFailure('TIMEOUT', 'Timed out');
+    expect(sm.onGeminiFailure('TIMEOUT', 'Timed out 1').switchedToOffline).toBe(false);
+    expect(sm.onGeminiFailure('TIMEOUT', 'Timed out 2').switchedToOffline).toBe(true);
     expect(sm.getStatus().activeBackend).toBe('offline-vosk');
 
     sm.updateConfig({ mode: 'offline' });
@@ -476,6 +483,8 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
     for (const realCode of ['NETWORK', 'TIMEOUT', 'QUOTA', 'SERVER']) {
       expect(isGenuineConnectivityError(realCode)).toBe(true);
     }
+    expect(sm.onGeminiFailure('TIMEOUT', 'Transient timeout 1').switchedToOffline).toBe(false);
+    expect(sm.getStatus().activeBackend).toBe('online-gemini');
     const timeoutRes = sm.onGeminiFailure('TIMEOUT', 'Timed out after 10000ms');
     expect(timeoutRes.switchedToOffline).toBe(true);
     expect(sm.getStatus().activeBackend).toBe('offline-whisper');
@@ -626,5 +635,133 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
         'gemini-3.5-flash-lite',
       );
     }
+  });
+
+  test('v3.4.6 fixes: 2-strike Auto failover, 15s probe / 60s unload cooldown, transient retry, standby gate, and persistent Settings tab', async () => {
+    expect(DEFAULT_RECOVERY_PROBE_MS).toBe(15_000);
+    expect(DEFAULT_STABILITY_COOLDOWN_MS).toBe(60_000);
+
+    // 1. Two-strike rule with synthetic clock, quota cooldown, success reset, and offline immediate switch
+    let clockMs = 1_000_000;
+    let unloadCount = 0;
+    const sm = new HybridVoiceStateMachine({
+      stabilityCooldownMs: 40,
+      initialMode: 'auto',
+      initialIsOnline: true,
+      nowFn: () => clockMs,
+      onUnloadOffline: () => {
+        unloadCount += 1;
+      },
+    });
+    sm.updateConfig({
+      geminiConfigured: true,
+      sileroReady: true,
+      whisperReady: true,
+      voskReady: true,
+    });
+
+    // Single QUOTA stays on online-gemini and sets 4s cooldown
+    expect(sm.onGeminiFailure('QUOTA', '429 RPM').switchedToOffline).toBe(false);
+    expect(sm.getStatus().activeBackend).toBe('online-gemini');
+    expect(sm.getStatus().inFailover).toBe(false);
+    expect(sm.getQuotaCooldownRemainingMs()).toBe(4_000);
+
+    // Success resets strike counter immediately
+    sm.onGeminiSuccess();
+    expect(sm.getQuotaCooldownRemainingMs()).toBe(0);
+
+    // Single TIMEOUT stays online-gemini; another TIMEOUT 35s later resets the 30s window so still online-gemini
+    expect(sm.onGeminiFailure('TIMEOUT', 'Blip 1').switchedToOffline).toBe(false);
+    clockMs += 35_000;
+    expect(sm.onGeminiFailure('TIMEOUT', 'Blip 2 outside window').switchedToOffline).toBe(false);
+    expect(sm.getStatus().activeBackend).toBe('online-gemini');
+
+    // Second failure within 30s flips Auto cleanly into offline failover
+    clockMs += 5_000;
+    expect(sm.onGeminiFailure('SERVER', '503 Bad Gateway').switchedToOffline).toBe(true);
+    expect(sm.getStatus().inFailover).toBe(true);
+    expect(sm.getStatus().activeBackend).toBe('offline-whisper');
+    sm.setOfflineRamState('loaded');
+
+    // Repeated recovery pings do NOT restart/delay the stability countdown; offline RAM unloads once cooldown completes
+    sm.onConnectionRecovered();
+    expect(sm.isStabilityTimerRunning()).toBe(true);
+    sm.onConnectionRecovered();
+    expect(unloadCount).toBe(0);
+    await new Promise((r) => setTimeout(r, 65));
+    expect(sm.getStatus().inFailover).toBe(false);
+    expect(sm.getStatus().activeBackend).toBe('online-gemini');
+    expect(unloadCount).toBe(1);
+
+    // Offline state switches immediately even on 1 failure
+    sm.updateConfig({ isOnline: false });
+    expect(sm.onGeminiFailure('TIMEOUT', 'Offline').switchedToOffline).toBe(true);
+    expect(sm.getStatus().inFailover).toBe(true);
+    expect(sm.getStatus().activeBackend).toBe('offline-whisper');
+    sm.dispose();
+
+    // 2. Transient 5xx single retry in interpretAudioWithGemini
+    const hooks = createMemoryGeminiHooks();
+    setGeminiConfig(hooks, { apiKey: 'AIzaRetryTestKey' });
+    let attemptCount = 0;
+    const flakyFetch: GeminiFetchLike = (async () => {
+      attemptCount += 1;
+      if (attemptCount === 1) {
+        return new Response(
+          JSON.stringify({ error: { message: 'Temporary 503' } }),
+          { status: 503 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: '{"intent":"wake","transcript":"timer"}' }],
+              },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }) as GeminiFetchLike;
+
+    const retryRes = await interpretAudioWithGemini(
+      hooks,
+      {
+        wavBase64: 'UklGRg==',
+        wakeWord: 'timer',
+        wakeStage: 'standby',
+        activeTimer: {
+          status: 'idle',
+          lectureName: '',
+          subject: 'General',
+          netMinutes: 0,
+        },
+        tags: [],
+      },
+      { fetchImpl: flakyFetch, retryDelayMs: 0 },
+    );
+    expect(retryRes.ok).toBe(true);
+    expect(attemptCount).toBe(2);
+
+    // 3. Standby anti-waste gate thresholds
+    expect(
+      shouldDiscardStandbySpeech({ speechDurationMs: 256, speechRmsDb: -20 }),
+    ).toBe(true);
+    expect(
+      shouldDiscardStandbySpeech({ speechDurationMs: 450, speechRmsDb: -42 }),
+    ).toBe(true);
+    expect(
+      shouldDiscardStandbySpeech({ speechDurationMs: 420, speechRmsDb: -24 }),
+    ).toBe(false);
+
+    // 4. Persistent Settings tab in store
+    expect(useStudyStore.getState().activeSettingsTab).toBe('general');
+    useStudyStore.getState().setActiveSettingsTab('voice');
+    expect(useStudyStore.getState().activeSettingsTab).toBe('voice');
+    useStudyStore.getState().setActiveSettingsTab('focus-guard');
+    expect(useStudyStore.getState().activeSettingsTab).toBe('guard');
+    useStudyStore.getState().setActiveSettingsTab('general');
   });
 });

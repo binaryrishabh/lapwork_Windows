@@ -5,7 +5,6 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { useNavigate } from 'react-router-dom';
 import {
   computeNetElapsedMs,
   computeRawElapsedMs,
@@ -44,9 +43,9 @@ import {
 } from './Components/icons';
 
 const ADJUST_PRESETS = [5, 15, 30, 60] as const;
+const HEARD_TRANSCRIPT_TTL_MS = 5000;
 
 function Stopwatch() {
-  const navigate = useNavigate();
   const activeTimer = useStudyStore((s) => s.activeTimer);
   const sessions = useStudyStore((s) => s.sessions);
   const todaySessions = useStudyStore((s) => s.todaySessions);
@@ -54,19 +53,13 @@ function Stopwatch() {
   const settings = useStudyStore((s) => s.settings);
   const deviceId = useStudyStore((s) => s.deviceId);
   const isHydrated = useStudyStore((s) => s.isHydrated);
-  const sheetsSyncStatus = useStudyStore((s) => s.sheetsSyncStatus);
-  const lastSheetsSyncAt = useStudyStore((s) => s.lastSheetsSyncAt);
-  const lastSheetsSyncError = useStudyStore((s) => s.lastSheetsSyncError);
-  const pendingSheetDates = useStudyStore((s) => s.pendingSheetDates);
-  const cloudSyncStatus = useStudyStore((s) => s.cloudSyncStatus);
-  const cloudSyncError = useStudyStore((s) => s.cloudSyncError);
-  const lastCloudSyncAt = useStudyStore((s) => s.lastCloudSyncAt);
   const voiceStatus = useStudyStore((s) => s.voiceStatus);
   const voiceWakeStage = useStudyStore((s) => s.voiceWakeStage);
   const hybridVoiceState = useStudyStore((s) => s.hybridVoiceState);
   const voicePartialTranscript = useStudyStore((s) => s.voicePartialTranscript);
   const voiceModelProgress = useStudyStore((s) => s.voiceModelProgress);
   const lastVoiceTranscript = useStudyStore((s) => s.lastVoiceTranscript);
+  const lastVoiceTranscriptAt = useStudyStore((s) => s.lastVoiceTranscriptAt);
   const lastVoiceAction = useStudyStore((s) => s.lastVoiceAction);
   const voiceError = useStudyStore((s) => s.voiceError);
   const presenceStatus = useStudyStore((s) => s.presenceStatus);
@@ -93,11 +86,6 @@ function Stopwatch() {
     (s) => s.subtractFromSavedSession,
   );
   const deleteSavedSession = useStudyStore((s) => s.deleteSavedSession);
-  const syncDateToSheetsNow = useStudyStore((s) => s.syncDateToSheetsNow);
-  const flushPendingSheetSyncs = useStudyStore(
-    (s) => s.flushPendingSheetSyncs,
-  );
-  const syncNowWithCloud = useStudyStore((s) => s.syncNowWithCloud);
   const toggleVoiceListening = useStudyStore((s) => s.toggleVoiceListening);
   const refreshTodayBucket = useStudyStore((s) => s.refreshTodayBucket);
 
@@ -268,10 +256,27 @@ function Stopwatch() {
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [zenMode, setZenMode] = useState(false);
   const [zenControlsVisible, setZenControlsVisible] = useState(false);
+  const [showHeardStrip, setShowHeardStrip] = useState(false);
 
   useEffect(() => {
     setZenControlsVisible(false);
   }, [zenMode]);
+
+  useEffect(() => {
+    if (!lastVoiceTranscript || !lastVoiceTranscriptAt) {
+      setShowHeardStrip(false);
+      return;
+    }
+    const elapsedMs = Date.now() - lastVoiceTranscriptAt;
+    const remainingMs = HEARD_TRANSCRIPT_TTL_MS - elapsedMs;
+    if (remainingMs <= 0) {
+      setShowHeardStrip(false);
+      return;
+    }
+    setShowHeardStrip(true);
+    const t = window.setTimeout(() => setShowHeardStrip(false), remainingMs);
+    return () => window.clearTimeout(t);
+  }, [lastVoiceTranscript, lastVoiceTranscriptAt, lastVoiceAction]);
 
   const nextInputRef = useRef<HTMLInputElement>(null);
   const customInputRef = useRef<HTMLInputElement>(null);
@@ -503,61 +508,6 @@ function Stopwatch() {
   ]);
 
   const subjectMeta = getSubjectMeta(selectedSubject, settings.custom_tags_json);
-  const stateLabel =
-    activeTimer.status === 'running'
-      ? 'FOCUSING'
-      : activeTimer.status === 'paused'
-        ? 'PAUSED'
-        : 'READY';
-
-  const handleSyncPillClick = async () => {
-    if (sheetsSyncStatus === 'unconfigured') {
-      navigate('/settings?tab=sync');
-      return;
-    }
-    if (sheetsSyncStatus === 'syncing') return;
-
-    const res =
-      pendingSheetDates.length > 0
-        ? await flushPendingSheetSyncs()
-        : await syncDateToSheetsNow(todayKey);
-
-    if (res.ok) {
-      showToast('Google Sheets synced', 'success');
-    } else {
-      showToast(res.error || 'Google Sheets sync failed', 'error');
-    }
-  };
-
-  const syncPillTitle =
-    sheetsSyncStatus === 'unconfigured'
-      ? 'Click to configure Google Sheets sync in Settings'
-      : sheetsSyncStatus === 'error' || pendingSheetDates.length > 0
-        ? `${lastSheetsSyncError ? lastSheetsSyncError + ' · ' : ''}Click to retry now`
-        : lastSheetsSyncAt
-          ? `Last synced: ${new Date(lastSheetsSyncAt).toLocaleString('en-IN')} · Click to sync today`
-          : 'Click to sync today to Google Sheets';
-
-  const handleCloudPillClick = async () => {
-    if (cloudSyncStatus === 'error' || cloudSyncStatus === 'unconfigured') {
-      navigate('/settings?tab=sync');
-      return;
-    }
-    if (cloudSyncStatus === 'connecting') return;
-    const res = await syncNowWithCloud();
-    if (res.ok) {
-      showToast('Cloud sync complete', 'success');
-    } else {
-      showToast(res.error || 'Cloud sync failed', 'error');
-    }
-  };
-
-  const cloudPillTitle =
-    cloudSyncStatus === 'error'
-      ? `${cloudSyncError || 'Cloud sync error'} · Click to open Settings`
-      : lastCloudSyncAt
-        ? `Live Firestore sync · Last: ${new Date(lastCloudSyncAt).toLocaleString('en-IN')} · Click to sync now`
-        : 'Live Firestore sync · Click to sync now';
 
   const voiceWakeWord = (settings.voice_wake_word || 'timer').trim() || 'timer';
   const wakeLabel =
@@ -585,66 +535,9 @@ function Stopwatch() {
       ? `${voiceError || 'Voice engine error'} · Click to retry (Ctrl+Shift+V)`
       : voiceStatus === 'listening'
         ? isVoiceAwake
-          ? `${isAiBackend ? 'Gemini Audio AI (0 MB offline RAM)' : 'Offline Whisper/Vosk'} · Awake — speak any command ("start", "rename", "discard", "undo", "sleep")`
+          ? `${isAiBackend ? 'Gemini Audio AI (0 MB offline RAM)' : 'Offline Whisper/Vosk'} · Awake — speak any command`
           : `${isAiBackend ? 'Online Gemini AI + Silero VAD' : 'Offline Standby'} · Say "${wakeLabel}" to wake · Click or Ctrl+Shift+V to pause mic`
         : 'Start hands-free voice control (Ctrl+Shift+V)';
-
-  const syncStatusChip = (() => {
-    if (cloudSyncStatus === 'error') {
-      return {
-        variant: 'pending' as const,
-        label: 'Sync Error',
-        title: `${cloudSyncError || 'Cloud sync error'} · Click to inspect Settings`,
-        onClick: () => navigate('/settings?tab=sync'),
-      };
-    }
-    if (cloudSyncStatus === 'connecting' || sheetsSyncStatus === 'syncing') {
-      return {
-        variant: 'syncing' as const,
-        label: 'Syncing…',
-        title: 'Synchronizing study logs',
-        onClick: () => {},
-      };
-    }
-    if (sheetsSyncStatus === 'error' || pendingSheetDates.length > 0) {
-      return {
-        variant: 'pending' as const,
-        label: `Pending (${Math.max(1, pendingSheetDates.length)})`,
-        title: syncPillTitle,
-        onClick: () => void handleSyncPillClick(),
-      };
-    }
-    if (cloudSyncStatus === 'connected') {
-      return {
-        variant: 'synced' as const,
-        label: 'Synced',
-        title: cloudPillTitle,
-        onClick: () => void handleCloudPillClick(),
-      };
-    }
-    if (sheetsSyncStatus === 'synced') {
-      return {
-        variant: 'synced' as const,
-        label: 'Synced',
-        title: syncPillTitle,
-        onClick: () => void handleSyncPillClick(),
-      };
-    }
-    if (sheetsSyncStatus !== 'unconfigured') {
-      return {
-        variant: 'idle' as const,
-        label: 'Sync',
-        title: syncPillTitle,
-        onClick: () => void handleSyncPillClick(),
-      };
-    }
-    return {
-      variant: 'unconfigured' as const,
-      label: 'Local',
-      title: 'Local SQLite mode · Click to configure Sync & Data in Settings',
-      onClick: () => navigate('/settings?tab=sync'),
-    };
-  })();
 
   const showCamGuardPill =
     settings.presence_auto_pause_enabled === 'true' &&
@@ -652,6 +545,11 @@ function Stopwatch() {
     (presenceStatus === 'watching' ||
       presenceStatus === 'camera_busy' ||
       presenceStatus === 'error');
+
+  const showTransientVoiceStrip =
+    voiceStatus === 'listening' &&
+    (Boolean(voicePartialTranscript) ||
+      (showHeardStrip && Boolean(lastVoiceTranscript)));
 
   return (
     <div
@@ -683,21 +581,6 @@ function Stopwatch() {
         {/* Quiet Top Status Strip */}
         <header className="focus-topbar">
           <div className="focus-topbar-left">
-            <span className={`state-pill state-${activeTimer.status}`}>
-              <span className="state-dot" />
-              {stateLabel}
-            </span>
-
-            <button
-              type="button"
-              className={`meta-pill meta-pill-btn sync-pill variant-${syncStatusChip.variant}`}
-              onClick={syncStatusChip.onClick}
-              title={syncStatusChip.title}
-            >
-              <span className={`sync-dot ${syncStatusChip.variant}`} />
-              {syncStatusChip.label}
-            </button>
-
             <button
               type="button"
               className={`meta-pill meta-pill-btn voice-pill status-${voiceStatus}${
@@ -789,33 +672,18 @@ function Stopwatch() {
             </div>
           )}
 
-        {voiceStatus === 'listening' && (
+        {showTransientVoiceStrip && (
           <div
             className={`voice-command-strip${isVoiceAwake ? ' is-awake' : ''}`}
           >
             <div className="voice-strip-heard">
-              <span
-                className={`voice-strip-badge${isVoiceAwake ? ' is-awake' : ''}`}
-              >
-                {voiceBackendShort} · {isVoiceAwake ? 'AWAKE' : 'STANDBY'}
-              </span>
               <VoiceMicMeter />
               {voicePartialTranscript ? (
-                <span className="mono">
-                  {voicePartialTranscript}
-                </span>
-              ) : lastVoiceTranscript ? (
+                <span className="mono">{voicePartialTranscript}</span>
+              ) : (
                 <span className="mono">
                   Heard: &ldquo;{lastVoiceTranscript}&rdquo;
                   {lastVoiceAction ? ` → ${lastVoiceAction}` : ''}
-                </span>
-              ) : isVoiceAwake ? (
-                <span>
-                  Speak command: &ldquo;start 7B&rdquo; · &ldquo;rename ...&rdquo; · &ldquo;plus 10m&rdquo; · &ldquo;minus 5m&rdquo; · &ldquo;save&rdquo; · &ldquo;discard&rdquo; · &ldquo;undo&rdquo; · &ldquo;sleep&rdquo;
-                </span>
-              ) : (
-                <span>
-                  Say &ldquo;{wakeLabel}&rdquo; to wake · or one-shot &ldquo;{wakeLabel} start 7B&rdquo; · &ldquo;{wakeLabel} pause&rdquo; · &ldquo;{wakeLabel} total&rdquo;
                 </span>
               )}
             </div>
