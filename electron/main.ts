@@ -9,6 +9,7 @@ import {
   dialog,
   globalShortcut,
   powerMonitor,
+  safeStorage,
 } from "electron";
 import path from "path";
 import fs from "fs";
@@ -1221,7 +1222,8 @@ function setupIpcHandlers() {
     return deleteModel();
   });
 
-  const getGeminiDbHooks = (): GeminiBridgeDbHooks => ({
+  const geminiDbHooks: GeminiBridgeDbHooks = {
+    safeStorage,
     getSetting: (key: string) => {
       if (!db) return null;
       let stmt: any = null;
@@ -1253,7 +1255,8 @@ function setupIpcHandlers() {
       db.run("DELETE FROM app_settings WHERE key = ?", [key]);
       saveDatabase();
     },
-  });
+  };
+  const getGeminiDbHooks = (): GeminiBridgeDbHooks => geminiDbHooks;
 
   ipcMain.handle("voice:get-all-model-statuses", () => {
     return getAllVoiceModelStatuses();

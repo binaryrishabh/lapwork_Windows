@@ -1,9 +1,11 @@
-import { safeStorage } from "electron";
-
 export const GEMINI_KEY_SETTING = "voice_gemini_api_key_enc";
 export const GEMINI_MODEL_SETTING = "voice_gemini_model";
+export const GEMINI_ENDPOINT_MODE_SETTING = "voice_gemini_endpoint_mode";
 export const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
 const GEMINI_TIMEOUT_MS = 6000;
+
+export type GeminiEndpointMode = "developer" | "vertex_express";
+export type GeminiFetchLike = typeof fetch;
 
 export type GeminiErrorCode =
   | "NO_KEY"
@@ -13,10 +15,17 @@ export type GeminiErrorCode =
   | "NETWORK"
   | "API_ERROR";
 
+export interface SafeStorageLike {
+  isEncryptionAvailable: () => boolean;
+  encryptString: (plainText: string) => Buffer;
+  decryptString: (encrypted: Buffer) => string;
+}
+
 export interface GeminiBridgeDbHooks {
   getSetting: (key: string) => string | null;
   setSetting: (key: string, value: string) => void;
   deleteSetting: (key: string) => void;
+  safeStorage?: SafeStorageLike | null;
 }
 
 export interface GeminiInterpretRequest {
@@ -37,7 +46,33 @@ export interface GeminiConfigStatus {
   configured: boolean;
   maskedKey: string;
   model: string;
+  endpointMode: GeminiEndpointMode;
   encryptionAvailable: boolean;
+}
+
+const endpointCache = new WeakMap<GeminiBridgeDbHooks, GeminiEndpointMode>();
+
+/**
+ * Accepts both AIza... and AQ.... (Google AI Studio / Vertex Express) keys;
+ * only checks non-empty trimmed length.
+ */
+export function validateGeminiApiKey(rawKey: unknown): string | null {
+  if (typeof rawKey !== "string") return null;
+  const trimmed = rawKey.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function buildGeminiEndpointUrl(
+  model: string,
+  mode: GeminiEndpointMode,
+): string {
+  const safeModel = encodeURIComponent(
+    model.replace(/^models\//, "").trim() || DEFAULT_GEMINI_MODEL,
+  );
+  if (mode === "vertex_express") {
+    return `https://aiplatform.googleapis.com/v1/publishers/google/models/${safeModel}:generateContent`;
+  }
+  return `https://generativelanguage.googleapis.com/v1beta/models/${safeModel}:generateContent`;
 }
 
 function maskApiKey(key: string): string {
@@ -47,24 +82,35 @@ function maskApiKey(key: string): string {
   return `${trimmed.slice(0, 4)}...${trimmed.slice(-4)}`;
 }
 
-function encryptKey(rawKey: string): string {
+function isDpapiAvailable(hooks: GeminiBridgeDbHooks): boolean {
+  try {
+    return Boolean(hooks.safeStorage?.isEncryptionAvailable());
+  } catch {
+    return false;
+  }
+}
+
+function encryptKey(rawKey: string, hooks: GeminiBridgeDbHooks): string {
   const trimmed = rawKey.trim();
-  if (safeStorage.isEncryptionAvailable()) {
-    const cipher = safeStorage.encryptString(trimmed).toString("base64");
+  if (hooks.safeStorage && isDpapiAvailable(hooks)) {
+    const cipher = hooks.safeStorage.encryptString(trimmed).toString("base64");
     return `enc:${cipher}`;
   }
   return `b64:${Buffer.from(trimmed, "utf8").toString("base64")}`;
 }
 
-function decryptKey(stored: string | null): string | null {
+function decryptKey(
+  stored: string | null,
+  hooks: GeminiBridgeDbHooks,
+): string | null {
   if (!stored || typeof stored !== "string") return null;
   const val = stored.trim();
   if (!val) return null;
   try {
     if (val.startsWith("enc:")) {
-      if (!safeStorage.isEncryptionAvailable()) return null;
+      if (!hooks.safeStorage || !isDpapiAvailable(hooks)) return null;
       const buf = Buffer.from(val.slice(4), "base64");
-      return safeStorage.decryptString(buf).trim() || null;
+      return hooks.safeStorage.decryptString(buf).trim() || null;
     }
     if (val.startsWith("b64:")) {
       return Buffer.from(val.slice(4), "base64").toString("utf8").trim() || null;
@@ -75,18 +121,44 @@ function decryptKey(stored: string | null): string | null {
   }
 }
 
+function readEndpointMode(hooks: GeminiBridgeDbHooks): {
+  mode: GeminiEndpointMode;
+  explicit: boolean;
+} {
+  const mem = endpointCache.get(hooks);
+  if (mem) {
+    return { mode: mem, explicit: true };
+  }
+  const stored = hooks.getSetting(GEMINI_ENDPOINT_MODE_SETTING);
+  if (stored === "vertex_express" || stored === "developer") {
+    endpointCache.set(hooks, stored);
+    return { mode: stored, explicit: true };
+  }
+  return { mode: "developer", explicit: false };
+}
+
+function persistEndpointMode(
+  hooks: GeminiBridgeDbHooks,
+  mode: GeminiEndpointMode,
+): void {
+  endpointCache.set(hooks, mode);
+  hooks.setSetting(GEMINI_ENDPOINT_MODE_SETTING, mode);
+}
+
 export function getGeminiConfigStatus(
   hooks: GeminiBridgeDbHooks,
 ): GeminiConfigStatus {
   const storedModel = hooks.getSetting(GEMINI_MODEL_SETTING);
   const model =
     storedModel && storedModel.trim() ? storedModel.trim() : DEFAULT_GEMINI_MODEL;
-  const decrypted = decryptKey(hooks.getSetting(GEMINI_KEY_SETTING));
+  const decrypted = decryptKey(hooks.getSetting(GEMINI_KEY_SETTING), hooks);
+  const { mode } = readEndpointMode(hooks);
   return {
     configured: Boolean(decrypted),
     maskedKey: decrypted ? maskApiKey(decrypted) : "",
     model,
-    encryptionAvailable: safeStorage.isEncryptionAvailable(),
+    endpointMode: mode,
+    encryptionAvailable: isDpapiAvailable(hooks),
   };
 }
 
@@ -94,8 +166,12 @@ export function setGeminiConfig(
   hooks: GeminiBridgeDbHooks,
   options: { apiKey?: string; model?: string },
 ): GeminiConfigStatus {
-  if (typeof options.apiKey === "string" && options.apiKey.trim()) {
-    hooks.setSetting(GEMINI_KEY_SETTING, encryptKey(options.apiKey));
+  const validKey = validateGeminiApiKey(options.apiKey);
+  if (validKey) {
+    hooks.setSetting(GEMINI_KEY_SETTING, encryptKey(validKey, hooks));
+    // Clear previous key's detected endpoint so next test/call auto-detects cleanly
+    endpointCache.delete(hooks);
+    hooks.deleteSetting(GEMINI_ENDPOINT_MODE_SETTING);
   }
   if (typeof options.model === "string" && options.model.trim()) {
     hooks.setSetting(GEMINI_MODEL_SETTING, options.model.trim());
@@ -105,10 +181,15 @@ export function setGeminiConfig(
 
 export function clearGeminiKey(hooks: GeminiBridgeDbHooks): GeminiConfigStatus {
   hooks.deleteSetting(GEMINI_KEY_SETTING);
+  endpointCache.delete(hooks);
+  hooks.deleteSetting(GEMINI_ENDPOINT_MODE_SETTING);
   return getGeminiConfigStatus(hooks);
 }
 
-function classifyHttpError(status: number, bodyText: string): {
+function classifyHttpError(
+  status: number,
+  bodyText: string,
+): {
   errorCode: GeminiErrorCode;
   message: string;
 } {
@@ -122,7 +203,7 @@ function classifyHttpError(status: number, bodyText: string): {
     // ignore JSON parse errors on error body
   }
 
-  if (status === 400 && /api key/i.test(detail)) {
+  if (status === 400 && /api key|key not valid|invalid/i.test(detail)) {
     return { errorCode: "AUTH", message: detail };
   }
   if (status === 401 || status === 403) {
@@ -134,20 +215,31 @@ function classifyHttpError(status: number, bodyText: string): {
   return { errorCode: "API_ERROR", message: detail };
 }
 
-async function callGeminiEndpoint(
+type EndpointCallResult = {
+  ok: boolean;
+  text?: string;
+  latencyMs?: number;
+  endpointMode: GeminiEndpointMode;
+  httpStatus?: number;
+  errorCode?: GeminiErrorCode;
+  error?: string;
+};
+
+async function callSingleGeminiEndpoint(
   apiKey: string,
   model: string,
+  mode: GeminiEndpointMode,
   payload: Record<string, unknown>,
   timeoutMs = GEMINI_TIMEOUT_MS,
-): Promise<{ ok: true; text: string; latencyMs: number } | { ok: false; errorCode: GeminiErrorCode; error: string }> {
+  fetchImpl: GeminiFetchLike = fetch,
+): Promise<EndpointCallResult> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const startedAt = Date.now();
-  const safeModel = encodeURIComponent(model.replace(/^models\//, "").trim() || DEFAULT_GEMINI_MODEL);
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${safeModel}:generateContent`;
+  const endpoint = buildGeminiEndpointUrl(model, mode);
 
   try {
-    const response = await fetch(endpoint, {
+    const response = await fetchImpl(endpoint, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -164,6 +256,8 @@ async function callGeminiEndpoint(
       const classified = classifyHttpError(response.status, rawBody);
       return {
         ok: false,
+        endpointMode: mode,
+        httpStatus: response.status,
         errorCode: classified.errorCode,
         error: classified.message,
       };
@@ -181,22 +275,25 @@ async function callGeminiEndpoint(
     if (!text) {
       return {
         ok: false,
+        endpointMode: mode,
         errorCode: "API_ERROR",
         error: "Gemini returned an empty response.",
       };
     }
 
-    return { ok: true, text, latencyMs };
+    return { ok: true, text, latencyMs, endpointMode: mode };
   } catch (err: any) {
     if (err?.name === "AbortError") {
       return {
         ok: false,
+        endpointMode: mode,
         errorCode: "TIMEOUT",
         error: `Gemini request timed out after ${timeoutMs}ms.`,
       };
     }
     return {
       ok: false,
+      endpointMode: mode,
       errorCode: "NETWORK",
       error: err?.message || "Network request to Gemini failed.",
     };
@@ -205,19 +302,34 @@ async function callGeminiEndpoint(
   }
 }
 
+function shouldRetryVertexExpress(
+  apiKey: string,
+  firstResult: EndpointCallResult,
+): boolean {
+  if (!apiKey.startsWith("AQ.")) return false;
+  return (
+    firstResult.httpStatus === 400 ||
+    firstResult.httpStatus === 401 ||
+    firstResult.httpStatus === 403
+  );
+}
+
 export async function testGeminiKey(
   hooks: GeminiBridgeDbHooks,
-  options?: { apiKey?: string; model?: string },
+  options?: { apiKey?: string; model?: string; fetchImpl?: GeminiFetchLike },
 ): Promise<{
   ok: boolean;
   latencyMs?: number;
   model: string;
+  endpointMode?: GeminiEndpointMode;
   errorCode?: GeminiErrorCode;
   error?: string;
 }> {
   const status = getGeminiConfigStatus(hooks);
   const model = options?.model?.trim() || status.model || DEFAULT_GEMINI_MODEL;
-  const apiKey = options?.apiKey?.trim() || decryptKey(hooks.getSetting(GEMINI_KEY_SETTING));
+  const apiKey =
+    validateGeminiApiKey(options?.apiKey) ||
+    decryptKey(hooks.getSetting(GEMINI_KEY_SETTING), hooks);
 
   if (!apiKey) {
     return {
@@ -228,38 +340,76 @@ export async function testGeminiKey(
     };
   }
 
-  const result = await callGeminiEndpoint(
+  const testPayload = {
+    contents: [
+      {
+        role: "user",
+        parts: [{ text: 'Respond with valid JSON: {"ok":true}' }],
+      },
+    ],
+    generationConfig: {
+      temperature: 0,
+      maxOutputTokens: 32,
+      responseMimeType: "application/json",
+    },
+  };
+
+  const fetchImpl = options?.fetchImpl ?? fetch;
+
+  // 1) Always probe Gemini Developer API first during connection test
+  const devResult = await callSingleGeminiEndpoint(
     apiKey,
     model,
-    {
-      contents: [
-        {
-          role: "user",
-          parts: [{ text: 'Respond with valid JSON: {"ok":true}' }],
-        },
-      ],
-      generationConfig: {
-        temperature: 0,
-        maxOutputTokens: 32,
-        responseMimeType: "application/json",
-      },
-    },
+    "developer",
+    testPayload,
     GEMINI_TIMEOUT_MS,
+    fetchImpl,
   );
 
-  if (result.ok) {
+  if (devResult.ok) {
+    persistEndpointMode(hooks, "developer");
     return {
       ok: true,
-      latencyMs: result.latencyMs,
+      latencyMs: devResult.latencyMs,
       model,
+      endpointMode: "developer",
+    };
+  }
+
+  // 2) For AQ. keys failing 400/401/403 on Developer API, automatically try Vertex Express
+  if (shouldRetryVertexExpress(apiKey, devResult)) {
+    const vertexResult = await callSingleGeminiEndpoint(
+      apiKey,
+      model,
+      "vertex_express",
+      testPayload,
+      GEMINI_TIMEOUT_MS,
+      fetchImpl,
+    );
+
+    if (vertexResult.ok) {
+      persistEndpointMode(hooks, "vertex_express");
+      return {
+        ok: true,
+        latencyMs: vertexResult.latencyMs,
+        model,
+        endpointMode: "vertex_express",
+      };
+    }
+
+    return {
+      ok: false,
+      model,
+      errorCode: vertexResult.errorCode || "API_ERROR",
+      error: vertexResult.error || "Gemini Vertex Express connection failed.",
     };
   }
 
   return {
     ok: false,
     model,
-    errorCode: "errorCode" in result ? result.errorCode : "API_ERROR",
-    error: "error" in result ? result.error : "Gemini connection failed.",
+    errorCode: devResult.errorCode || "API_ERROR",
+    error: devResult.error || "Gemini connection failed.",
   };
 }
 
@@ -324,15 +474,17 @@ function buildGeminiVoicePrompt(req: GeminiInterpretRequest): string {
 export async function interpretAudioWithGemini(
   hooks: GeminiBridgeDbHooks,
   req: GeminiInterpretRequest,
+  options?: { fetchImpl?: GeminiFetchLike },
 ): Promise<{
   ok: boolean;
   rawText?: string;
   latencyMs?: number;
+  endpointMode?: GeminiEndpointMode;
   errorCode?: GeminiErrorCode;
   error?: string;
 }> {
   const status = getGeminiConfigStatus(hooks);
-  const apiKey = decryptKey(hooks.getSetting(GEMINI_KEY_SETTING));
+  const apiKey = decryptKey(hooks.getSetting(GEMINI_KEY_SETTING), hooks);
   if (!apiKey) {
     return {
       ok: false,
@@ -349,30 +501,81 @@ export async function interpretAudioWithGemini(
     };
   }
 
-  return callGeminiEndpoint(
-    apiKey,
-    status.model || DEFAULT_GEMINI_MODEL,
-    {
-      contents: [
-        {
-          role: "user",
-          parts: [
-            { text: buildGeminiVoicePrompt(req) },
-            {
-              inlineData: {
-                mimeType: "audio/wav",
-                data: req.wavBase64,
-              },
+  const model = status.model || DEFAULT_GEMINI_MODEL;
+  const payload = {
+    contents: [
+      {
+        role: "user",
+        parts: [
+          { text: buildGeminiVoicePrompt(req) },
+          {
+            inlineData: {
+              mimeType: "audio/wav",
+              data: req.wavBase64,
             },
-          ],
-        },
-      ],
-      generationConfig: {
-        temperature: 0,
-        maxOutputTokens: 256,
-        responseMimeType: "application/json",
+          },
+        ],
       },
+    ],
+    generationConfig: {
+      temperature: 0,
+      maxOutputTokens: 256,
+      responseMimeType: "application/json",
     },
+  };
+
+  const fetchImpl = options?.fetchImpl ?? fetch;
+  const { mode: cachedMode, explicit } = readEndpointMode(hooks);
+
+  const primaryResult = await callSingleGeminiEndpoint(
+    apiKey,
+    model,
+    cachedMode,
+    payload,
     GEMINI_TIMEOUT_MS,
+    fetchImpl,
   );
+
+  if (primaryResult.ok) {
+    return {
+      ok: true,
+      rawText: primaryResult.text,
+      latencyMs: primaryResult.latencyMs,
+      endpointMode: cachedMode,
+    };
+  }
+
+  // If user never clicked "Test Connection" with an AQ. key yet, seamlessly auto-detect & cache Vertex Express
+  if (!explicit && cachedMode === "developer" && shouldRetryVertexExpress(apiKey, primaryResult)) {
+    const vertexResult = await callSingleGeminiEndpoint(
+      apiKey,
+      model,
+      "vertex_express",
+      payload,
+      GEMINI_TIMEOUT_MS,
+      fetchImpl,
+    );
+    if (vertexResult.ok) {
+      persistEndpointMode(hooks, "vertex_express");
+      return {
+        ok: true,
+        rawText: vertexResult.text,
+        latencyMs: vertexResult.latencyMs,
+        endpointMode: "vertex_express",
+      };
+    }
+    return {
+      ok: false,
+      endpointMode: "vertex_express",
+      errorCode: vertexResult.errorCode || "API_ERROR",
+      error: vertexResult.error || "Gemini request failed.",
+    };
+  }
+
+  return {
+    ok: false,
+    endpointMode: cachedMode,
+    errorCode: primaryResult.errorCode || "API_ERROR",
+    error: primaryResult.error || "Gemini request failed.",
+  };
 }

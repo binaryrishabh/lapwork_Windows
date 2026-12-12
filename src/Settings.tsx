@@ -728,7 +728,11 @@ function Settings() {
         model: geminiModel,
       });
       if (res.ok) {
-        const msg = `Connected (${res.model}) in ${res.latencyMs ?? 0}ms`;
+        const epLabel =
+          res.endpointMode === 'vertex_express'
+            ? 'Vertex Express'
+            : 'Developer API';
+        const msg = `Connected (${res.model} · ${epLabel}) in ${res.latencyMs ?? 0}ms`;
         setGeminiTestStatus({ ok: true, text: msg });
         showToast(msg, 'success');
       } else {
@@ -1500,7 +1504,7 @@ function Settings() {
                             placeholder={
                               geminiConfig.configured
                                 ? `Saved (${geminiConfig.maskedKey}) — enter to replace`
-                                : 'Paste Gemini API key (AIza...)'
+                                : 'Paste AI Studio / Gemini key (AQ. or AIza...)'
                             }
                           />
                         </label>

@@ -55,6 +55,7 @@ export interface GeminiConfigPayload {
   configured: boolean;
   maskedKey: string;
   model: string;
+  endpointMode?: 'developer' | 'vertex_express';
   encryptionAvailable: boolean;
 }
 
@@ -284,6 +285,7 @@ export interface ElectronAPI {
     ok: boolean;
     latencyMs?: number;
     model: string;
+    endpointMode?: 'developer' | 'vertex_express';
     errorCode?: GeminiErrorCode;
     error?: string;
   }>;
@@ -291,6 +293,7 @@ export interface ElectronAPI {
     ok: boolean;
     rawText?: string;
     latencyMs?: number;
+    endpointMode?: 'developer' | 'vertex_express';
     errorCode?: GeminiErrorCode;
     error?: string;
   }>;

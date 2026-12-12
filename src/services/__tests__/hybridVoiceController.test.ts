@@ -1,4 +1,14 @@
 import { describe, expect, test } from 'bun:test';
+import {
+  clearGeminiKey,
+  GEMINI_ENDPOINT_MODE_SETTING,
+  interpretAudioWithGemini,
+  setGeminiConfig,
+  testGeminiKey,
+  validateGeminiApiKey,
+  type GeminiBridgeDbHooks,
+  type GeminiFetchLike,
+} from '../../../electron/geminiVoiceBridge';
 import { setPlatformAdapter } from '../../platform';
 import { webFallbackAdapter } from '../../platform/webFallbackAdapter';
 import { parseGeminiVoiceResponse } from '../geminiVoiceClient';
@@ -263,5 +273,140 @@ describe('Store Voice Rename & Undoable Discard', () => {
       .undoLastDiscard(t0 + 70_000);
     expect(expiredUndo).toBe(false);
     expect(useStudyStore.getState().activeTimer.status).toBe('idle');
+  });
+});
+
+function createMemoryGeminiHooks(): GeminiBridgeDbHooks & {
+  store: Map<string, string>;
+} {
+  const store = new Map<string, string>();
+  return {
+    store,
+    safeStorage: null,
+    getSetting: (k) => store.get(k) ?? null,
+    setSetting: (k, v) => {
+      store.set(k, v);
+    },
+    deleteSetting: (k) => {
+      store.delete(k);
+    },
+  };
+}
+
+describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', () => {
+  test('accepts both AIza... and AQ.... keys and sends x-goog-api-key header without ?key= query param', async () => {
+    expect(validateGeminiApiKey('  ')).toBeNull();
+    expect(validateGeminiApiKey('  AIzaSyDemoKey1234  ')).toBe('AIzaSyDemoKey1234');
+    expect(validateGeminiApiKey('  AQ.Ab8RN6DemoKey99  ')).toBe('AQ.Ab8RN6DemoKey99');
+
+    const hooks = createMemoryGeminiHooks();
+    const aizaCfg = setGeminiConfig(hooks, { apiKey: 'AIzaSyDemoKey1234' });
+    expect(aizaCfg.configured).toBe(true);
+    expect(aizaCfg.maskedKey).toBe('AIza...1234');
+
+    const seenCalls: Array<{ url: string; apiKeyHeader: string | null }> = [];
+    const devFetch: GeminiFetchLike = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      seenCalls.push({
+        url: String(input),
+        apiKeyHeader: headers.get('x-goog-api-key'),
+      });
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: '{"ok":true}' }] } }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as GeminiFetchLike;
+
+    const testRes = await testGeminiKey(hooks, { fetchImpl: devFetch });
+    expect(testRes.ok).toBe(true);
+    expect(testRes.endpointMode).toBe('developer');
+    expect(hooks.store.get(GEMINI_ENDPOINT_MODE_SETTING)).toBe('developer');
+    expect(seenCalls.length).toBe(1);
+    expect(seenCalls[0].url).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+    );
+    expect(seenCalls[0].url.includes('?key=')).toBe(false);
+    expect(seenCalls[0].apiKeyHeader).toBe('AIzaSyDemoKey1234');
+  });
+
+  test('AQ. key automatically retries Vertex AI Express on HTTP 400/401/403 and caches vertex_express endpoint', async () => {
+    for (const devStatus of [400, 401, 403] as const) {
+      const hooks = createMemoryGeminiHooks();
+      const aqCfg = setGeminiConfig(hooks, { apiKey: 'AQ.Ab8RN6VertexKey42' });
+      expect(aqCfg.configured).toBe(true);
+      expect(aqCfg.maskedKey).toBe('AQ.A...ey42');
+
+      const seenCalls: Array<{ url: string; apiKeyHeader: string | null }> = [];
+      const fallbackFetch: GeminiFetchLike = (async (
+        input: RequestInfo | URL,
+        init?: RequestInit,
+      ) => {
+        const url = String(input);
+        const headers = new Headers(init?.headers);
+        seenCalls.push({ url, apiKeyHeader: headers.get('x-goog-api-key') });
+
+        if (url.startsWith('https://generativelanguage.googleapis.com/')) {
+          return new Response(
+            JSON.stringify({ error: { message: 'API key not valid.' } }),
+            { status: devStatus },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [{ text: '{"intent":"pause","transcript":"timer pause"}' }],
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }) as GeminiFetchLike;
+
+      const testRes = await testGeminiKey(hooks, { fetchImpl: fallbackFetch });
+      expect(testRes.ok).toBe(true);
+      expect(testRes.endpointMode).toBe('vertex_express');
+      expect(hooks.store.get(GEMINI_ENDPOINT_MODE_SETTING)).toBe('vertex_express');
+      expect(seenCalls.map((c) => c.url)).toEqual([
+        'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+        'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent',
+      ]);
+      expect(seenCalls.every((c) => c.apiKeyHeader === 'AQ.Ab8RN6VertexKey42')).toBe(
+        true,
+      );
+
+      // Subsequent voice:gemini-interpret must hit Vertex Express directly (single request, zero probe)
+      seenCalls.length = 0;
+      const interpretRes = await interpretAudioWithGemini(
+        hooks,
+        {
+          wavBase64: 'UklGRg==',
+          wakeWord: 'timer',
+          wakeStage: 'standby',
+          activeTimer: {
+            status: 'running',
+            lectureName: 'Deep Work',
+            subject: 'Work',
+            netMinutes: 10,
+          },
+          tags: [{ code: 'Work', label: 'Deep Work' }],
+        },
+        { fetchImpl: fallbackFetch },
+      );
+      expect(interpretRes.ok).toBe(true);
+      expect(interpretRes.endpointMode).toBe('vertex_express');
+      expect(seenCalls.length).toBe(1);
+      expect(seenCalls[0].url).toBe(
+        'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent',
+      );
+      expect(seenCalls[0].apiKeyHeader).toBe('AQ.Ab8RN6VertexKey42');
+
+      clearGeminiKey(hooks);
+      expect(hooks.store.has(GEMINI_ENDPOINT_MODE_SETTING)).toBe(false);
+    }
   });
 });
