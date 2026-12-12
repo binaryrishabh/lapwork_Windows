@@ -68,6 +68,12 @@ function Stopwatch() {
   const lastVoiceTranscript = useStudyStore((s) => s.lastVoiceTranscript);
   const lastVoiceAction = useStudyStore((s) => s.lastVoiceAction);
   const voiceError = useStudyStore((s) => s.voiceError);
+  const presenceStatus = useStudyStore((s) => s.presenceStatus);
+  const presenceError = useStudyStore((s) => s.presenceError);
+  const autoPausedNotice = useStudyStore((s) => s.autoPausedNotice);
+  const dismissAutoPausedNotice = useStudyStore(
+    (s) => s.dismissAutoPausedNotice,
+  );
 
   const setLectureMeta = useStudyStore((s) => s.setLectureMeta);
   const setSetting = useStudyStore((s) => s.setSetting);
@@ -641,6 +647,28 @@ function Stopwatch() {
               <IconMic size={13} />
               {voicePillLabel}
             </button>
+
+            {settings.presence_auto_pause_enabled === 'true' &&
+              activeTimer.status === 'running' && (
+                <span
+                  className={`meta-pill cam-guard-pill ${
+                    presenceStatus === 'camera_busy' ||
+                    presenceStatus === 'error'
+                      ? 'busy'
+                      : 'watching'
+                  }`}
+                  title={
+                    presenceError ||
+                    'Offline camera presence guard active while running'
+                  }
+                >
+                  <span className="cam-guard-dot" />
+                  {presenceStatus === 'camera_busy' ||
+                  presenceStatus === 'error'
+                    ? 'Cam Busy'
+                    : 'Cam Guard'}
+                </span>
+              )}
           </div>
 
           <div className="focus-topbar-right">
@@ -720,6 +748,44 @@ function Stopwatch() {
 
         {/* Hero Center Stage */}
         <div className="focus-center">
+          {autoPausedNotice && (
+            <div className="auto-paused-banner" role="status">
+              <div className="auto-paused-copy">
+                <span className="auto-paused-dot" aria-hidden="true" />
+                <span>
+                  <strong>Auto-paused</strong> · Stepped away (−
+                  {autoPausedNotice.subtractedSeconds}s subtracted)
+                </span>
+              </div>
+              <div className="auto-paused-actions">
+                <button
+                  type="button"
+                  className="btn btn-sm btn-running"
+                  onClick={() => void handlePrimaryToggle()}
+                >
+                  <IconPlay size={12} /> Resume
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-surface"
+                  disabled={!hasSavableDuration}
+                  onClick={() => void handleSaveAndReset()}
+                >
+                  <IconSave size={12} /> Save Session
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title="Dismiss notice"
+                  aria-label="Dismiss notice"
+                  onClick={() => dismissAutoPausedNotice()}
+                >
+                  <IconX size={13} />
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Lecture Context Bar */}
           <div className="lecture-context-bar">
             <SubjectPicker

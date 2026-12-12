@@ -1,0 +1,92 @@
+import { describe, expect, test } from 'bun:test';
+import {
+  hasUpperBodyPresence,
+  PresenceTracker,
+  type PoseLandmarkPoint,
+} from '../presenceService';
+
+function buildEmptyPose(length = 33): PoseLandmarkPoint[] {
+  return Array.from({ length }, () => ({ x: 0, y: 0, visibility: 0.05 }));
+}
+
+describe('Camera Presence Detection & Grace Tracker', () => {
+  test('1. hasUpperBodyPresence detects seated user when looking down with shoulders visible', () => {
+    expect(hasUpperBodyPresence(null)).toBe(false);
+    expect(hasUpperBodyPresence([])).toBe(false);
+
+    // Low visibility across all landmarks -> absent
+    const occludedPose = buildEmptyPose();
+    expect(hasUpperBodyPresence([occludedPose])).toBe(false);
+
+    // Nose/eyes occluded (looking down at notebook), but left shoulder (11) has visibility 0.55 -> present
+    const writingPose = buildEmptyPose();
+    writingPose[11] = { x: 0.4, y: 0.8, visibility: 0.55 };
+    expect(hasUpperBodyPresence([writingPose])).toBe(true);
+
+    // Ear landmark (7) visible when sitting sideways -> present
+    const sidewaysPose = buildEmptyPose();
+    sidewaysPose[7] = { x: 0.5, y: 0.45, visibility: 0.42 };
+    expect(hasUpperBodyPresence([sidewaysPose])).toBe(true);
+  });
+
+  test('2. PresenceTracker ignores brief 10s look-away, fires auto-pause once at 45s, and never auto-resumes', () => {
+    const tracker = new PresenceTracker({ graceMs: 45_000 });
+    const t0 = 1_700_000_000_000;
+
+    // Initially present
+    expect(tracker.update(true, t0)).toEqual({
+      present: true,
+      absentMs: 0,
+      graceMs: 45_000,
+      shouldAutoPause: false,
+    });
+
+    // Brief 10s absence -> does NOT trigger auto-pause
+    expect(tracker.update(false, t0 + 3_000).shouldAutoPause).toBe(false);
+    expect(tracker.update(false, t0 + 9_000).shouldAutoPause).toBe(false);
+    expect(tracker.update(false, t0 + 13_000)).toEqual({
+      present: false,
+      absentMs: 10_000,
+      graceMs: 45_000,
+      shouldAutoPause: false,
+    });
+
+    // User returns to desk -> resets absence timer cleanly
+    expect(tracker.update(true, t0 + 16_000)).toEqual({
+      present: true,
+      absentMs: 0,
+      graceMs: 45_000,
+      shouldAutoPause: false,
+    });
+
+    // User steps away continuously for full 45s grace period
+    const awayStart = t0 + 20_000;
+    expect(tracker.update(false, awayStart).shouldAutoPause).toBe(false);
+    expect(tracker.update(false, awayStart + 42_000).shouldAutoPause).toBe(
+      false,
+    );
+
+    const triggerUpdate = tracker.update(false, awayStart + 45_000);
+    expect(triggerUpdate).toEqual({
+      present: false,
+      absentMs: 45_000,
+      graceMs: 45_000,
+      shouldAutoPause: true,
+    });
+
+    // Subsequent absent frames must NOT re-trigger auto-pause twice
+    const repeatUpdate = tracker.update(false, awayStart + 48_000);
+    expect(repeatUpdate.shouldAutoPause).toBe(false);
+    expect(tracker.isTriggered()).toBe(true);
+
+    // User returns -> returns present=true cleanly with no auto-resume signal
+    const returnUpdate = tracker.update(true, awayStart + 60_000);
+    expect(returnUpdate).toEqual({
+      present: true,
+      absentMs: 0,
+      graceMs: 45_000,
+      shouldAutoPause: false,
+    });
+    expect(tracker.isTriggered()).toBe(false);
+  });
+});

@@ -44,6 +44,36 @@ export interface VoiceModelStatusPayload {
   sizeMb: number;
 }
 
+export interface PresenceModelProgressPayload {
+  stage: 'downloading' | 'ready';
+  percent: number;
+  downloadedMb: number;
+  totalMb: number;
+}
+
+export interface PresenceModelStatusPayload {
+  ready: boolean;
+  sizeMb: number;
+}
+
+export interface IdleNudgeConfigPayload {
+  enabled: boolean;
+  firstMinutes: number;
+  repeatMinutes: number;
+}
+
+export interface IdleNudgeStatusPayload {
+  config: IdleNudgeConfigPayload;
+  snoozedUntilMs: number;
+  nudgeActive: boolean;
+}
+
+export interface MiniNudgeStatePayload {
+  active: boolean;
+  durationMs: number;
+  idleMinutes: number;
+}
+
 export interface UpdateInfoPayload {
   version?: string;
   releaseNotes?: string;
@@ -163,6 +193,32 @@ export interface ElectronAPI {
   voiceDeleteModel: () => Promise<{ success: boolean; error?: string }>;
   onVoiceModelProgress: (
     callback: (progress: VoiceModelProgressPayload) => void,
+  ) => () => void;
+
+  presenceGetModelStatus: () => Promise<PresenceModelStatusPayload>;
+  presencePrepareModel: () => Promise<{
+    ok: boolean;
+    modelUrl?: string;
+    wasmRootUrl?: string;
+    error?: string;
+    status: PresenceModelStatusPayload;
+  }>;
+  presenceDeleteModel: () => Promise<{ success: boolean; error?: string }>;
+  onPresenceModelProgress: (
+    callback: (progress: PresenceModelProgressPayload) => void,
+  ) => () => void;
+  appOpenMainFromPresencePause: () => Promise<{ ok: boolean }>;
+
+  appGetIdleNudgeConfig: () => Promise<IdleNudgeStatusPayload>;
+  appSetIdleNudgeConfig: (
+    patch: Partial<IdleNudgeConfigPayload>,
+  ) => Promise<IdleNudgeStatusPayload>;
+  snoozeIdleNudge: (minutes?: number) => Promise<{ snoozedUntilMs: number }>;
+  clearIdleNudgeSnooze: () => Promise<{ snoozedUntilMs: number }>;
+  dismissIdleNudge: () => Promise<{ ok: boolean }>;
+  testIdleNudgeNow: () => Promise<{ ok: boolean }>;
+  onMiniNudgeState: (
+    callback: (payload: MiniNudgeStatePayload) => void,
   ) => () => void;
 
   appGetLaunchMode: () => Promise<{ hiddenVoice: boolean }>;

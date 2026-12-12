@@ -29,7 +29,14 @@ import {
   type VoiceStatus,
 } from '../services/voiceService';
 import { releaseCachedVoskModel } from '../services/voskVoiceEngine';
+import {
+  getPresenceMonitorService,
+  releaseCachedPresenceModel,
+  type PresenceStatus,
+} from '../services/presenceService';
 import type {
+  PresenceModelProgressPayload,
+  PresenceModelStatusPayload,
   VoiceModelProgressPayload,
   VoiceModelStatusPayload,
 } from '../types/global';
@@ -75,6 +82,7 @@ export type VoiceWakeStage = 'off' | 'standby' | 'awake';
 
 let voiceToastCounter = 0;
 let awakeWindowTimer: ReturnType<typeof setTimeout> | null = null;
+let lastPresenceConfigSig = '';
 
 function clearAwakeWindowTimer(): void {
   if (awakeWindowTimer !== null) {
@@ -265,6 +273,12 @@ export interface StudyStoreState {
   voiceError: string | null;
   lastVoiceToast: VoiceToastNotice | null;
 
+  presenceStatus: PresenceStatus;
+  presenceError: string | null;
+  presenceModelStatus: PresenceModelStatusPayload | null;
+  presenceModelProgress: PresenceModelProgressPayload | null;
+  autoPausedNotice: { subtractedSeconds: number; timestamp: number } | null;
+
   hydrate: () => Promise<void>;
   refreshTodayBucket: (nowMs?: number) => boolean;
   setLectureMeta: (name: string, subject: string, note?: string) => Promise<void>;
@@ -320,6 +334,12 @@ export interface StudyStoreState {
     transcript: string,
     options?: { ignoreEchoSuppression?: boolean; confidence?: number },
   ) => Promise<{ command: VoiceCommand; result: VoiceExecutionResult }>;
+
+  refreshPresenceModelStatus: () => Promise<PresenceModelStatusPayload | null>;
+  preparePresenceModel: () => Promise<{ ok: boolean; error?: string }>;
+  deletePresenceModel: () => Promise<boolean>;
+  syncPresenceMonitoring: () => Promise<void>;
+  dismissAutoPausedNotice: () => void;
 }
 
 function buildSavedSession(
@@ -380,6 +400,12 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
   lastVoiceAction: null,
   voiceError: null,
   lastVoiceToast: null,
+
+  presenceStatus: 'off',
+  presenceError: null,
+  presenceModelStatus: null,
+  presenceModelProgress: null,
+  autoPausedNotice: null,
 
   async hydrate() {
     clearSheetsSyncDebounce();
@@ -500,7 +526,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
         updatedAtEpochMs: nowMs,
         updatedByDeviceId: state.deviceId,
       };
-      set({ activeTimer: nextTimer });
+      set({ activeTimer: nextTimer, autoPausedNotice: null });
       await getPlatformAdapter().saveActiveTimerState(nextTimer);
       pushTimerIfConnected(nextTimer);
       return;
@@ -521,7 +547,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       updatedByDeviceId: state.deviceId,
     };
 
-    set({ activeTimer: nextTimer });
+    set({ activeTimer: nextTimer, autoPausedNotice: null });
     await getPlatformAdapter().saveActiveTimerState(nextTimer);
     pushTimerIfConnected(nextTimer);
   },
@@ -561,7 +587,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       updatedByDeviceId: state.deviceId,
     };
 
-    set({ activeTimer: nextTimer });
+    set({ activeTimer: nextTimer, autoPausedNotice: null });
     await getPlatformAdapter().saveActiveTimerState(nextTimer);
     pushTimerIfConnected(nextTimer);
   },
@@ -669,6 +695,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       todaySessions: filterSessionsForDate(nextSessions, todayKey),
       currentDateKey: todayKey,
       activeTimer: nextIdle,
+      autoPausedNotice: null,
     });
 
     pushTimerIfConnected(nextIdle);
@@ -722,6 +749,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       todaySessions: filterSessionsForDate(nextSessions, todayKey),
       currentDateKey: todayKey,
       activeTimer: nextTimer,
+      autoPausedNotice: null,
     });
 
     pushTimerIfConnected(nextTimer);
@@ -741,7 +769,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       nowMs,
     );
 
-    set({ activeTimer: nextIdle });
+    set({ activeTimer: nextIdle, autoPausedNotice: null });
     await getPlatformAdapter().saveActiveTimerState(nextIdle);
     pushTimerIfConnected(nextIdle);
   },
@@ -1765,6 +1793,226 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     }
 
     return { command, result };
+  },
+
+  dismissAutoPausedNotice() {
+    set({ autoPausedNotice: null });
+  },
+
+  async refreshPresenceModelStatus() {
+    if (
+      typeof window === 'undefined' ||
+      !window.electronAPI?.presenceGetModelStatus
+    ) {
+      return null;
+    }
+    try {
+      const status = await window.electronAPI.presenceGetModelStatus();
+      set({ presenceModelStatus: status });
+      return status;
+    } catch {
+      return null;
+    }
+  },
+
+  async preparePresenceModel() {
+    const api =
+      typeof window !== 'undefined' ? window.electronAPI : undefined;
+    if (!api?.presencePrepareModel) {
+      return {
+        ok: false,
+        error: 'Offline pose model manager is available on Windows desktop.',
+      };
+    }
+
+    const unsub = api.onPresenceModelProgress
+      ? api.onPresenceModelProgress((progress) => {
+          set({ presenceModelProgress: progress });
+        })
+      : null;
+
+    set({
+      presenceError: null,
+      presenceModelProgress: {
+        stage: 'downloading',
+        percent: 0,
+        downloadedMb: 0,
+        totalMb: 5.5,
+      },
+    });
+
+    try {
+      const res = await api.presencePrepareModel();
+      if (res.status) {
+        set({ presenceModelStatus: res.status });
+      }
+      if (!res.ok) {
+        set({
+          presenceModelProgress: null,
+          presenceError: res.error || null,
+        });
+        return { ok: false, error: res.error };
+      }
+      set({
+        presenceModelProgress: {
+          stage: 'ready',
+          percent: 100,
+          downloadedMb: res.status?.sizeMb ?? 5.5,
+          totalMb: res.status?.sizeMb ?? 5.5,
+        },
+      });
+      return { ok: true };
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Pose model download failed';
+      set({ presenceModelProgress: null, presenceError: msg });
+      return { ok: false, error: msg };
+    } finally {
+      unsub?.();
+    }
+  },
+
+  async deletePresenceModel() {
+    if (getPresenceMonitorService().isRunning()) {
+      await getPresenceMonitorService().stop({ silentStatus: false });
+    }
+    releaseCachedPresenceModel();
+    const api =
+      typeof window !== 'undefined' ? window.electronAPI : undefined;
+    if (!api?.presenceDeleteModel) return false;
+    const res = await api.presenceDeleteModel();
+    const status = await get().refreshPresenceModelStatus();
+    set({
+      presenceModelProgress: null,
+      presenceModelStatus: status,
+      presenceStatus: 'off',
+      presenceError: null,
+    });
+    return Boolean(res?.success);
+  },
+
+  async syncPresenceMonitoring() {
+    const api =
+      typeof window !== 'undefined' ? window.electronAPI : undefined;
+    const state = get();
+    const hasDesktopPresence = Boolean(api?.presencePrepareModel);
+
+    if (!hasDesktopPresence) return;
+
+    const enabled = state.settings.presence_auto_pause_enabled === 'true';
+    const isTimerRunning = state.activeTimer.status === 'running';
+
+    if (!enabled || !isTimerRunning) {
+      lastPresenceConfigSig = '';
+      if (
+        getPresenceMonitorService().isRunning() ||
+        state.presenceStatus === 'watching' ||
+        state.presenceStatus === 'starting' ||
+        state.presenceStatus === 'camera_busy' ||
+        state.presenceStatus === 'error'
+      ) {
+        await getPresenceMonitorService().stop({ silentStatus: true });
+        set({ presenceStatus: 'off', presenceError: null });
+      }
+      return;
+    }
+
+    let modelStatus = state.presenceModelStatus;
+    if (!modelStatus) {
+      modelStatus = await get().refreshPresenceModelStatus();
+    }
+    if (!modelStatus?.ready) {
+      lastPresenceConfigSig = '';
+      if (getPresenceMonitorService().isRunning()) {
+        await getPresenceMonitorService().stop({ silentStatus: true });
+      }
+      set({ presenceStatus: 'off' });
+      return;
+    }
+
+    const graceRaw = Number(state.settings.presence_grace_seconds ?? 45);
+    const graceSeconds =
+      graceRaw === 30 || graceRaw === 45 || graceRaw === 60 ? graceRaw : 45;
+    const deviceId = state.settings.presence_camera_device_id || '';
+    const nextSig = `${deviceId}::${graceSeconds}`;
+
+    if (
+      getPresenceMonitorService().isRunning() &&
+      lastPresenceConfigSig === nextSig
+    ) {
+      return;
+    }
+
+    lastPresenceConfigSig = nextSig;
+
+    try {
+      const prep = await api!.presencePrepareModel();
+      const latest = get();
+      if (
+        latest.activeTimer.status !== 'running' ||
+        latest.settings.presence_auto_pause_enabled !== 'true'
+      ) {
+        lastPresenceConfigSig = '';
+        await getPresenceMonitorService().stop({ silentStatus: true });
+        set({ presenceStatus: 'off' });
+        return;
+      }
+
+      if (!prep.ok || !prep.modelUrl || !prep.wasmRootUrl) {
+        lastPresenceConfigSig = '';
+        set({
+          presenceStatus: 'error',
+          presenceError:
+            prep.error || 'Failed to prepare offline pose model server.',
+        });
+        return;
+      }
+
+      await getPresenceMonitorService().start(
+        {
+          modelUrl: prep.modelUrl,
+          wasmRootUrl: prep.wasmRootUrl,
+          deviceId: deviceId || undefined,
+          graceSeconds,
+        },
+        {
+          onStatus: (status, error) => {
+            set({
+              presenceStatus: status,
+              presenceError: error ?? null,
+            });
+          },
+          onAutoPause: (subtractedSeconds) => {
+            void (async () => {
+              const cur = get();
+              if (cur.activeTimer.status !== 'running') return;
+              await cur.pause();
+              await get().adjustActiveTimerByMs(-subtractedSeconds * 1000);
+              set({
+                autoPausedNotice: {
+                  subtractedSeconds,
+                  timestamp: Date.now(),
+                },
+                presenceStatus: 'paused_away',
+                presenceError: null,
+              });
+              try {
+                await window.electronAPI?.appOpenMainFromPresencePause?.();
+              } catch {
+                // ignore if window focus fails
+              }
+            })();
+          },
+        },
+      );
+    } catch (err) {
+      lastPresenceConfigSig = '';
+      set({
+        presenceStatus: 'error',
+        presenceError:
+          err instanceof Error ? err.message : 'Camera guard failed to start.',
+      });
+    }
   },
 }));
 

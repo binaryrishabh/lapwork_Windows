@@ -72,6 +72,15 @@ function Settings() {
   const startVoiceListening = useStudyStore((s) => s.startVoiceListening);
   const toggleVoiceListening = useStudyStore((s) => s.toggleVoiceListening);
   const processVoiceTranscript = useStudyStore((s) => s.processVoiceTranscript);
+  const presenceStatus = useStudyStore((s) => s.presenceStatus);
+  const presenceError = useStudyStore((s) => s.presenceError);
+  const presenceModelStatus = useStudyStore((s) => s.presenceModelStatus);
+  const presenceModelProgress = useStudyStore((s) => s.presenceModelProgress);
+  const refreshPresenceModelStatus = useStudyStore(
+    (s) => s.refreshPresenceModelStatus,
+  );
+  const preparePresenceModel = useStudyStore((s) => s.preparePresenceModel);
+  const deletePresenceModel = useStudyStore((s) => s.deletePresenceModel);
 
   const [weekdayGoal, setWeekdayGoal] = useState(
     settings.weekday_goal_hours ?? String(DEFAULT_WEEKDAY_GOAL_HOURS),
@@ -108,6 +117,26 @@ function Settings() {
     'Timer minus 60 minutes',
   );
   const [voiceTestOutput, setVoiceTestOutput] = useState<string | null>(null);
+  const [presenceEnabled, setPresenceEnabled] = useState(
+    settings.presence_auto_pause_enabled === 'true',
+  );
+  const [presenceGrace, setPresenceGrace] = useState(
+    settings.presence_grace_seconds ?? '45',
+  );
+  const [selectedCameraId, setSelectedCameraId] = useState(
+    settings.presence_camera_device_id ?? '',
+  );
+  const [videoInputs, setVideoInputs] = useState<
+    Array<{ deviceId: string; label: string }>
+  >([]);
+  const [presenceModelBusy, setPresenceModelBusy] = useState(false);
+  const [nudgeEnabled, setNudgeEnabled] = useState(
+    settings.idle_nudge_enabled !== 'false',
+  );
+  const [nudgeRepeatMins, setNudgeRepeatMins] = useState(
+    settings.idle_nudge_repeat_minutes ?? '10',
+  );
+  const [nudgeSnoozedUntilMs, setNudgeSnoozedUntilMs] = useState(0);
   const [setupPasteInput, setSetupPasteInput] = useState('');
   const [importingBundle, setImportingBundle] = useState(false);
 
@@ -166,6 +195,15 @@ function Settings() {
     setAlwaysListen(settings.voice_auto_listen !== 'false');
     setCloseToTray(settings.close_to_tray !== 'false');
     setVoskMode(settings.voice_vosk_mode === 'open' ? 'open' : 'focused');
+    setPresenceEnabled(settings.presence_auto_pause_enabled === 'true');
+    setPresenceGrace(settings.presence_grace_seconds ?? '45');
+    setSelectedCameraId(settings.presence_camera_device_id ?? '');
+    if (settings.idle_nudge_enabled !== undefined) {
+      setNudgeEnabled(settings.idle_nudge_enabled !== 'false');
+    }
+    if (settings.idle_nudge_repeat_minutes !== undefined) {
+      setNudgeRepeatMins(settings.idle_nudge_repeat_minutes);
+    }
     setSheetsUrl(settings.sheets_webhook_url ?? '');
     setSheetsSecret(settings.sheets_webhook_secret ?? '');
     setSheetsAutoSync(settings.sheets_auto_sync !== 'false');
@@ -197,11 +235,14 @@ function Settings() {
   const hasDesktopVosk =
     typeof window !== 'undefined' &&
     typeof window.electronAPI?.voicePrepareModel === 'function';
+  const hasDesktopAutomation =
+    typeof window !== 'undefined' &&
+    typeof window.electronAPI?.presencePrepareModel === 'function';
 
   useEffect(() => {
     let active = true;
 
-    const loadAudioDevices = async () => {
+    const loadMediaDevices = async () => {
       if (
         typeof navigator === 'undefined' ||
         !navigator.mediaDevices?.enumerateDevices
@@ -218,13 +259,21 @@ function Settings() {
             label: d.label?.trim() || `Microphone ${idx + 1}`,
           }));
         setAudioInputs(mics);
+
+        const cams = devices
+          .filter((d) => d.kind === 'videoinput' && d.deviceId)
+          .map((d, idx) => ({
+            deviceId: d.deviceId,
+            label: d.label?.trim() || `Camera ${idx + 1}`,
+          }));
+        setVideoInputs(cams);
       } catch {
         // Ignore device enumeration errors
       }
     };
 
-    void loadAudioDevices();
-    navigator.mediaDevices?.addEventListener?.('devicechange', loadAudioDevices);
+    void loadMediaDevices();
+    navigator.mediaDevices?.addEventListener?.('devicechange', loadMediaDevices);
 
     if (hasDesktopVosk) {
       void refreshVoiceModelStatus();
@@ -238,14 +287,33 @@ function Settings() {
         .catch(() => {});
     }
 
+    if (hasDesktopAutomation) {
+      void refreshPresenceModelStatus();
+      void window.electronAPI
+        ?.appGetIdleNudgeConfig?.()
+        .then((res) => {
+          if (!active || !res) return;
+          setNudgeEnabled(res.config.enabled);
+          setNudgeRepeatMins(String(res.config.repeatMinutes));
+          setNudgeSnoozedUntilMs(res.snoozedUntilMs || 0);
+        })
+        .catch(() => {});
+    }
+
     return () => {
       active = false;
       navigator.mediaDevices?.removeEventListener?.(
         'devicechange',
-        loadAudioDevices,
+        loadMediaDevices,
       );
     };
-  }, [hasDesktopVosk, refreshVoiceModelStatus, voiceStatus]);
+  }, [
+    hasDesktopVosk,
+    hasDesktopAutomation,
+    refreshVoiceModelStatus,
+    refreshPresenceModelStatus,
+    voiceStatus,
+  ]);
 
   const saveTargets = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -358,6 +426,88 @@ function Settings() {
     } finally {
       setModelBusy(false);
     }
+  };
+
+  const handlePresenceModelAction = async (redownload: boolean) => {
+    if (presenceModelBusy) return;
+    setPresenceModelBusy(true);
+    try {
+      if (redownload) {
+        await deletePresenceModel();
+      }
+      const res = await preparePresenceModel();
+      if (res.ok) {
+        showToast('Offline pose detection model (~5.5 MB) is ready', 'success');
+      } else {
+        showToast(res.error || 'Failed to download pose detection model', 'error');
+      }
+    } finally {
+      setPresenceModelBusy(false);
+    }
+  };
+
+  const handleTogglePresenceEnabled = async (checked: boolean) => {
+    setPresenceEnabled(checked);
+    await setSetting('presence_auto_pause_enabled', String(checked));
+    if (checked && !presenceModelStatus?.ready) {
+      await handlePresenceModelAction(false);
+    } else {
+      showToast(
+        checked
+          ? 'Camera auto-pause enabled while timer runs'
+          : 'Camera auto-pause disabled',
+        'success',
+      );
+    }
+  };
+
+  const handlePresenceGraceChange = async (val: string) => {
+    setPresenceGrace(val);
+    await setSetting('presence_grace_seconds', val);
+  };
+
+  const handleCameraChange = async (val: string) => {
+    setSelectedCameraId(val);
+    await setSetting('presence_camera_device_id', val);
+  };
+
+  const handleToggleIdleNudge = async (checked: boolean) => {
+    setNudgeEnabled(checked);
+    await setSetting('idle_nudge_enabled', String(checked));
+    const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
+    if (api?.appSetIdleNudgeConfig) {
+      const res = await api.appSetIdleNudgeConfig({ enabled: checked });
+      setNudgeSnoozedUntilMs(res.snoozedUntilMs || 0);
+    }
+    showToast(
+      checked ? 'Smart Idle Blink Nudge enabled' : 'Smart Idle Blink Nudge paused',
+      'success',
+    );
+  };
+
+  const handleIdleNudgeRepeatChange = async (val: string) => {
+    setNudgeRepeatMins(val);
+    await setSetting('idle_nudge_repeat_minutes', val);
+    const num = Number(val);
+    const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
+    if (api?.appSetIdleNudgeConfig && Number.isFinite(num)) {
+      await api.appSetIdleNudgeConfig({ repeatMinutes: num });
+    }
+  };
+
+  const handleTestBlinkNow = async () => {
+    const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
+    if (!api?.testIdleNudgeNow) return;
+    await api.testIdleNudgeNow();
+    showToast('Previewing 10-second idle blink nudge (mini-window)', 'info');
+  };
+
+  const handleClearNudgeSnooze = async () => {
+    const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
+    if (!api?.clearIdleNudgeSnooze) return;
+    await api.clearIdleNudgeSnooze();
+    setNudgeSnoozedUntilMs(0);
+    showToast('Idle nudge snooze cleared', 'success');
   };
 
   const handleRunVoiceTestPhrase = async () => {
@@ -1254,6 +1404,197 @@ function Settings() {
             </div>
           </form>
         </div>
+
+        {/* Smart Focus Automation (Windows) */}
+        {hasDesktopAutomation && (
+          <section className="surface-card settings-card settings-full-span">
+            <div className="settings-card-header">
+              <div>
+                <h2 className="card-heading">
+                  <IconTarget size={16} style={{ color: 'var(--accent-primary)' }} />{' '}
+                  Smart Focus Automation (Windows)
+                </h2>
+                <p className="card-subheading">
+                  100% offline desk-presence guard &amp; zero-camera idle blink nudge
+                </p>
+              </div>
+              <span
+                className={`status-tag ${
+                  presenceStatus === 'watching'
+                    ? 'configured'
+                    : presenceStatus === 'camera_busy' ||
+                        presenceStatus === 'error'
+                      ? 'error'
+                      : ''
+                }`}
+              >
+                {presenceStatus === 'watching'
+                  ? 'Cam Watching'
+                  : presenceStatus === 'starting'
+                    ? 'Cam Starting…'
+                    : presenceStatus === 'camera_busy'
+                      ? 'Cam Busy'
+                      : presenceEnabled
+                        ? 'Standby'
+                        : 'Guard Off'}
+              </span>
+            </div>
+
+            <div className="settings-form">
+              <label className="settings-toggle-row">
+                <div>
+                  <strong>Camera Auto-Pause on Step-Away</strong>
+                  <span>
+                    Camera turns ON only while timer is running and turns OFF immediately on pause/stop. Runs 100% offline; auto-subtracts away time and opens full screen — never auto-resumes.
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={presenceEnabled}
+                  onChange={(e) =>
+                    void handleTogglePresenceEnabled(e.target.checked)
+                  }
+                />
+              </label>
+
+              <div className="voice-model-row">
+                <div className="voice-model-header">
+                  <div className="voice-model-meta">
+                    <strong>Offline Pose Model (pose_landmarker_lite)</strong>
+                    <span className="mono">
+                      {presenceModelProgress &&
+                      presenceModelProgress.stage !== 'ready'
+                        ? `Downloading… ${presenceModelProgress.percent}% (${presenceModelProgress.downloadedMb}/${presenceModelProgress.totalMb} MB)`
+                        : presenceModelStatus?.ready
+                          ? `Ready · ${presenceModelStatus.sizeMb} MB`
+                          : 'Not downloaded (~5.5 MB)'}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-surface"
+                    disabled={presenceModelBusy}
+                    onClick={() =>
+                      void handlePresenceModelAction(
+                        Boolean(presenceModelStatus?.ready),
+                      )
+                    }
+                  >
+                    {presenceModelBusy
+                      ? 'Working…'
+                      : presenceModelStatus?.ready
+                        ? 'Re-download'
+                        : 'Download Now'}
+                  </button>
+                </div>
+                {presenceModelProgress &&
+                  presenceModelProgress.stage !== 'ready' && (
+                    <div className="voice-model-progress">
+                      <div
+                        className="voice-model-progress-fill"
+                        style={{ width: `${presenceModelProgress.percent}%` }}
+                      />
+                    </div>
+                  )}
+              </div>
+
+              {presenceError && (
+                <div className="sheets-error-inline">{presenceError}</div>
+              )}
+
+              <div className="settings-form-row">
+                <label className="settings-field">
+                  <span>Step-Away Grace Period</span>
+                  <select
+                    className="input-field"
+                    value={presenceGrace}
+                    onChange={(e) =>
+                      void handlePresenceGraceChange(e.target.value)
+                    }
+                  >
+                    <option value="30">30 seconds</option>
+                    <option value="45">45 seconds (Default)</option>
+                    <option value="60">60 seconds</option>
+                  </select>
+                </label>
+
+                <label className="settings-field">
+                  <span>Camera Device</span>
+                  <select
+                    className="input-field"
+                    value={selectedCameraId}
+                    onChange={(e) => void handleCameraChange(e.target.value)}
+                  >
+                    <option value="">System Default Camera</option>
+                    {videoInputs.map((cam) => (
+                      <option key={cam.deviceId} value={cam.deviceId}>
+                        {cam.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              <label className="settings-toggle-row">
+                <div>
+                  <strong>Smart Idle Blink Nudge (Zero Camera)</strong>
+                  <span>
+                    Blinks a 10-second floating reminder after 5 min of active PC use with no timer running (never counts time when away from desk)
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={nudgeEnabled}
+                  onChange={(e) => void handleToggleIdleNudge(e.target.checked)}
+                />
+              </label>
+
+              <div className="settings-form-row">
+                <label className="settings-field">
+                  <span>Nudge Repeat Interval</span>
+                  <select
+                    className="input-field"
+                    value={nudgeRepeatMins}
+                    onChange={(e) =>
+                      void handleIdleNudgeRepeatChange(e.target.value)
+                    }
+                  >
+                    <option value="5">Every 5 minutes</option>
+                    <option value="10">Every 10 minutes (Default)</option>
+                    <option value="15">Every 15 minutes</option>
+                  </select>
+                </label>
+
+                <div className="settings-field">
+                  <span>Preview &amp; Snooze</span>
+                  <div className="settings-actions" style={{ marginTop: 2 }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-surface"
+                      onClick={() => void handleTestBlinkNow()}
+                    >
+                      Test Blink Now
+                    </button>
+                    {nudgeSnoozedUntilMs > Date.now() && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-surface"
+                        onClick={() => void handleClearNudgeSnooze()}
+                      >
+                        Resume Nudges (Snoozed until{' '}
+                        {new Date(nudgeSnoozedUntilMs).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                        )
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+        )}
 
         {/* Quick Device Transfer (Windows <-> Android) */}
         <form

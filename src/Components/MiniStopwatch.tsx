@@ -1,7 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { formatClock, formatMinutesRounded } from '../utils/formatTime';
 import { getSubjectMeta } from '../utils/subjects';
-import type { TimerSnapshotPayload } from '../types/global';
+import type {
+  MiniNudgeStatePayload,
+  TimerSnapshotPayload,
+} from '../types/global';
 import {
   IconMaximize,
   IconMinus,
@@ -24,6 +27,9 @@ function MiniStopwatch() {
   const [displayMs, setDisplayMs] = useState(0);
   const [isFocused, setIsFocused] = useState(true);
   const [voiceListening, setVoiceListening] = useState(false);
+  const [nudgeState, setNudgeState] = useState<MiniNudgeStatePayload | null>(
+    null,
+  );
 
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
@@ -68,11 +74,19 @@ function MiniStopwatch() {
       });
     }
 
+    let unsubNudge: (() => void) | undefined;
+    if (api.onMiniNudgeState) {
+      unsubNudge = api.onMiniNudgeState((payload) => {
+        setNudgeState(payload?.active ? payload : null);
+      });
+    }
+
     return () => {
       api.removeWindowBlurListener();
       api.removeWindowFocusListener();
       api.removeStopwatchStateListener();
       api.removeVoiceEventListener?.();
+      unsubNudge?.();
     };
   }, []);
 
@@ -96,6 +110,11 @@ function MiniStopwatch() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code === 'Escape' && nudgeState?.active) {
+        e.preventDefault();
+        void window.electronAPI?.dismissIdleNudge?.();
+        return;
+      }
       if (e.code === 'Space') {
         e.preventDefault();
         window.electronAPI?.sendStopwatchCommand('toggle');
@@ -118,6 +137,68 @@ function MiniStopwatch() {
   const showVoiceDot =
     !isVoiceAwake &&
     (voiceListening || snapshot.voiceWakeStage === 'standby');
+  const isNudgeActive = Boolean(nudgeState?.active);
+
+  if (isNudgeActive && nudgeState) {
+    return (
+      <div
+        className="mini-pill nudge-active"
+        role="alertdialog"
+        aria-label="Timer idle nudge"
+        onClick={(e) => {
+          if (!(e.target as HTMLElement).closest('button')) {
+            void window.electronAPI?.dismissIdleNudge?.();
+          }
+        }}
+      >
+        <div className="mini-nudge-top">
+          <div className="mini-nudge-title-group">
+            <span className="mini-nudge-dot" />
+            <span className="mini-nudge-title">
+              Timer idle · Ready to focus?
+            </span>
+          </div>
+          <button
+            type="button"
+            className="mini-win-btn"
+            title="Dismiss nudge"
+            aria-label="Dismiss"
+            onClick={() => void window.electronAPI?.dismissIdleNudge?.()}
+          >
+            <IconX size={12} />
+          </button>
+        </div>
+
+        <div className="mini-nudge-bottom">
+          <span className="mini-nudge-sub mono">
+            Active {nudgeState.idleMinutes}m untracked
+          </span>
+          <div className="mini-nudge-actions">
+            <button
+              type="button"
+              className="mini-action-btn nudge-snooze"
+              title="Snooze idle nudges for 1 hour"
+              onClick={() => void window.electronAPI?.snoozeIdleNudge?.(60)}
+            >
+              Snooze 1h
+            </button>
+            <button
+              type="button"
+              className="mini-action-btn nudge-start"
+              title="Start focus timer now"
+              onClick={() => {
+                window.electronAPI?.sendStopwatchCommand('start');
+                void window.electronAPI?.dismissIdleNudge?.();
+              }}
+            >
+              <IconPlay size={12} />
+              <span>Start</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div

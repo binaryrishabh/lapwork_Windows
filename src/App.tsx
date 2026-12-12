@@ -14,6 +14,7 @@ import {
   syncAndroidStatusBar,
   updateAndroidTimerNotification,
 } from './services/androidBridge';
+import { getPresenceMonitorService } from './services/presenceService';
 import {
   checkForUpdates,
   installReadyUpdate,
@@ -63,6 +64,9 @@ function App() {
   const disconnectCloudSync = useStudyStore((s) => s.disconnectCloudSync);
   const toggleVoiceListening = useStudyStore((s) => s.toggleVoiceListening);
   const stopVoiceListening = useStudyStore((s) => s.stopVoiceListening);
+  const syncPresenceMonitoring = useStudyStore((s) => s.syncPresenceMonitoring);
+  const settings = useStudyStore((s) => s.settings);
+  const presenceModelStatus = useStudyStore((s) => s.presenceModelStatus);
   const lastVoiceToast = useStudyStore((s) => s.lastVoiceToast);
   const voiceError = useStudyStore((s) => s.voiceError);
   const voiceWakeStage = useStudyStore((s) => s.voiceWakeStage);
@@ -101,6 +105,9 @@ function App() {
       }
 
       const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
+      if (api?.presenceGetModelStatus) {
+        void st.refreshPresenceModelStatus();
+      }
       if (api?.voiceGetModelStatus) {
         void st.refreshVoiceModelStatus().then(async (modelStatus) => {
           if (!active) return;
@@ -138,8 +145,21 @@ function App() {
       active = false;
       void disconnectCloudSync();
       void stopVoiceListening();
+      void getPresenceMonitorService().stop({ silentStatus: true });
     };
   }, [hydrate, connectCloudSync, disconnectCloudSync, stopVoiceListening]);
+
+  // Camera Presence Auto-Pause Guard: active strictly when Windows Electron + enabled + model ready + running
+  useEffect(() => {
+    void syncPresenceMonitoring();
+  }, [
+    syncPresenceMonitoring,
+    activeTimer.status,
+    settings.presence_auto_pause_enabled,
+    settings.presence_camera_device_id,
+    settings.presence_grace_seconds,
+    presenceModelStatus?.ready,
+  ]);
 
   // Midnight local-date rollover check (30s interval + focus/visibility changes)
   useEffect(() => {

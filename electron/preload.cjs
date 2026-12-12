@@ -123,6 +123,26 @@ contextBridge.exposeInMainWorld("electronAPI", {
   onVoiceModelProgress: (callback) =>
     subscribeChannel("voice:model-progress", callback),
 
+  presenceGetModelStatus: () =>
+    ipcRenderer.invoke("presence:get-model-status"),
+  presencePrepareModel: () => ipcRenderer.invoke("presence:prepare-model"),
+  presenceDeleteModel: () => ipcRenderer.invoke("presence:delete-model"),
+  onPresenceModelProgress: (callback) =>
+    subscribeChannel("presence:model-progress", callback),
+  appOpenMainFromPresencePause: () =>
+    ipcRenderer.invoke("app:open-main-from-presence-pause"),
+
+  appGetIdleNudgeConfig: () => ipcRenderer.invoke("app:get-idle-nudge-config"),
+  appSetIdleNudgeConfig: (patch) =>
+    ipcRenderer.invoke("app:set-idle-nudge-config", patch),
+  snoozeIdleNudge: (minutes) =>
+    ipcRenderer.invoke("idle-nudge-snooze", minutes),
+  clearIdleNudgeSnooze: () => ipcRenderer.invoke("idle-nudge-clear-snooze"),
+  dismissIdleNudge: () => ipcRenderer.invoke("idle-nudge-dismiss"),
+  testIdleNudgeNow: () => ipcRenderer.invoke("idle-nudge-test"),
+  onMiniNudgeState: (callback) =>
+    subscribeChannel("mini-nudge-state", callback),
+
   appGetLaunchMode: () => ipcRenderer.invoke("app:get-launch-mode"),
   appGetWakeStartup: () => ipcRenderer.invoke("app:get-wake-startup"),
   appSetWakeStartup: (enabled) =>

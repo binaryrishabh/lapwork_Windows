@@ -21,6 +21,17 @@ import {
   startLocalModelServer,
   stopLocalModelServer,
 } from "./voiceModelManager";
+import {
+  deletePresenceModel,
+  ensurePresenceModelReady,
+  getPresenceModelStatus,
+  startLocalPresenceServer,
+  stopLocalPresenceServer,
+} from "./presenceModelManager";
+import {
+  IdleNudgeManager,
+  type IdleNudgePayload,
+} from "./idleNudgeManager";
 
 const isHiddenVoiceLaunch = process.argv.includes("--hidden-voice");
 
@@ -86,6 +97,7 @@ let tray: Tray | null = null;
 let db: any = null;
 let SQL: any = null;
 let isRunning = false;
+let currentTimerStatus: "idle" | "running" | "paused" = "idle";
 let isMinimizingFromMini = false;
 let wasMainWindowMaximized = false;
 let suppressMiniOnMinimize = false;
@@ -175,6 +187,52 @@ function safeSend(
 const voiceEngine = new VoiceEngineManager((event) => {
   safeSend(mainWindow, "voice:event", event);
   safeSend(miniWindow, "voice:event", event);
+});
+
+let latestNudgePayload: IdleNudgePayload = {
+  active: false,
+  durationMs: 0,
+  idleMinutes: 0,
+};
+
+const idleNudgeManager = new IdleNudgeManager({
+  getTimerStatus: () => currentTimerStatus,
+  isMainWindowFocused: () =>
+    Boolean(
+      mainWindow &&
+        !mainWindow.isDestroyed() &&
+        mainWindow.isVisible() &&
+        mainWindow.isFocused(),
+    ),
+  showNudgeMiniWindow: async (payload) => {
+    latestNudgePayload = payload;
+    const alreadyOpen = Boolean(
+      miniWindow && !miniWindow.isDestroyed() && miniWindow.isVisible(),
+    );
+    if (!alreadyOpen) {
+      idleNudgeManager.markOpenedByNudge(true);
+    }
+
+    if (!miniWindow || miniWindow.isDestroyed()) {
+      await createMiniWindow({ focus: false });
+    } else if (!miniWindow.isVisible()) {
+      miniWindow.setAlwaysOnTop(true, "floating");
+      miniWindow.showInactive();
+    } else {
+      miniWindow.setAlwaysOnTop(true, "floating");
+    }
+    safeSend(miniWindow, "mini-nudge-state", payload);
+  },
+  hideNudgeMiniWindow: () => {
+    latestNudgePayload = { active: false, durationMs: 0, idleMinutes: 0 };
+    if (miniWindow && !miniWindow.isDestroyed()) {
+      miniWindow.close();
+    }
+  },
+  sendNudgePayload: (payload) => {
+    latestNudgePayload = payload;
+    safeSend(miniWindow, "mini-nudge-state", payload);
+  },
 });
 
 function getIconPath(): string {
@@ -357,15 +415,26 @@ async function initDatabase() {
     )`);
 
   try {
-    const cttStmt = db.prepare(
-      "SELECT value FROM app_settings WHERE key = 'close_to_tray'",
+    const nudgeStmt = db.prepare(
+      "SELECT key, value FROM app_settings WHERE key IN ('close_to_tray', 'idle_nudge_enabled', 'idle_nudge_first_minutes', 'idle_nudge_repeat_minutes')",
     );
-    if (cttStmt.step()) {
-      closeToTrayEnabled = String(cttStmt.getAsObject().value) !== "false";
-    } else {
-      closeToTrayEnabled = true;
+    const cfgPatch: Record<string, any> = {};
+    while (nudgeStmt.step()) {
+      const row = nudgeStmt.getAsObject();
+      const k = String(row.key ?? "");
+      const v = String(row.value ?? "");
+      if (k === "close_to_tray") {
+        closeToTrayEnabled = v !== "false";
+      } else if (k === "idle_nudge_enabled") {
+        cfgPatch.enabled = v !== "false";
+      } else if (k === "idle_nudge_first_minutes") {
+        cfgPatch.firstMinutes = Number(v);
+      } else if (k === "idle_nudge_repeat_minutes") {
+        cfgPatch.repeatMinutes = Number(v);
+      }
     }
-    cttStmt.free();
+    nudgeStmt.free();
+    idleNudgeManager.configure(cfgPatch);
   } catch {
     closeToTrayEnabled = true;
   }
@@ -796,6 +865,12 @@ function setupIpcHandlers() {
       const v = String(value ?? "");
       if (k === "close_to_tray") {
         closeToTrayEnabled = v !== "false";
+      } else if (k === "idle_nudge_enabled") {
+        idleNudgeManager.configure({ enabled: v !== "false" });
+      } else if (k === "idle_nudge_first_minutes") {
+        idleNudgeManager.configure({ firstMinutes: Number(v) });
+      } else if (k === "idle_nudge_repeat_minutes") {
+        idleNudgeManager.configure({ repeatMinutes: Number(v) });
       }
       const nowIso = new Date().toISOString();
       db.run(
@@ -911,6 +986,10 @@ function setupIpcHandlers() {
             };
 
       const newRunning = payload.status === "running";
+      if (payload.status !== currentTimerStatus) {
+        currentTimerStatus = payload.status;
+        idleNudgeManager.onTimerStatusChanged(payload.status);
+      }
       if (newRunning !== isRunning) {
         isRunning = newRunning;
         updateTrayMenu();
@@ -1070,6 +1149,87 @@ function setupIpcHandlers() {
     return deleteModel();
   });
 
+  ipcMain.handle("presence:get-model-status", () => {
+    return getPresenceModelStatus();
+  });
+
+  ipcMain.handle("presence:prepare-model", async () => {
+    try {
+      await ensurePresenceModelReady((progress) => {
+        safeSend(mainWindow, "presence:model-progress", progress);
+      });
+      const { modelUrl, wasmRootUrl } = await startLocalPresenceServer();
+      return {
+        ok: true,
+        modelUrl,
+        wasmRootUrl,
+        status: getPresenceModelStatus(),
+      };
+    } catch (err: any) {
+      const msg = err?.message || String(err);
+      return {
+        ok: false,
+        error: msg,
+        status: getPresenceModelStatus(),
+      };
+    }
+  });
+
+  ipcMain.handle("presence:delete-model", () => {
+    return deletePresenceModel();
+  });
+
+  ipcMain.handle("app:get-idle-nudge-config", () => {
+    return idleNudgeManager.getStatus();
+  });
+
+  ipcMain.handle(
+    "app:set-idle-nudge-config",
+    (
+      _event,
+      patch: { enabled?: boolean; firstMinutes?: number; repeatMinutes?: number },
+    ) => {
+      const next = idleNudgeManager.configure(patch || {});
+      const nowIso = new Date().toISOString();
+      try {
+        if (db) {
+          db.run(
+            "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)",
+            ["idle_nudge_enabled", String(next.enabled), nowIso],
+          );
+          db.run(
+            "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)",
+            ["idle_nudge_first_minutes", String(next.firstMinutes), nowIso],
+          );
+          db.run(
+            "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)",
+            ["idle_nudge_repeat_minutes", String(next.repeatMinutes), nowIso],
+          );
+          saveDatabase();
+        }
+      } catch {}
+      return idleNudgeManager.getStatus();
+    },
+  );
+
+  ipcMain.handle("idle-nudge-snooze", (_event, minutes: number = 60) => {
+    return idleNudgeManager.snooze(minutes);
+  });
+
+  ipcMain.handle("idle-nudge-clear-snooze", () => {
+    return idleNudgeManager.clearSnooze();
+  });
+
+  ipcMain.handle("idle-nudge-dismiss", () => {
+    idleNudgeManager.dismiss();
+    return { ok: true };
+  });
+
+  ipcMain.handle("idle-nudge-test", async () => {
+    await idleNudgeManager.testBlinkNow();
+    return { ok: true };
+  });
+
   ipcMain.handle("app:get-launch-mode", () => ({
     hiddenVoice: isHiddenVoiceLaunch,
   }));
@@ -1173,6 +1333,22 @@ function setupIpcHandlers() {
 
   ipcMain.handle("app:open-main-from-voice", () => {
     restoreMainWindowState();
+    return { ok: true };
+  });
+
+  ipcMain.handle("app:open-main-from-presence-pause", () => {
+    idleNudgeManager.markOpenedByNudge(false);
+    if (miniWindow && !miniWindow.isDestroyed()) {
+      miniWindow.close();
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      wasMainWindowMaximized = true;
+      mainWindow.setSkipTaskbar(false);
+      if (!mainWindow.isVisible()) mainWindow.show();
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.maximize();
+      mainWindow.focus();
+    }
     return { ok: true };
   });
 
@@ -1332,9 +1508,10 @@ function attachRenderGuards(win: BrowserWindow) {
 }
 
 // ===== MINI WINDOW =====
-async function createMiniWindow() {
+async function createMiniWindow(options?: { focus?: boolean }) {
+  const focusOnShow = options?.focus !== false;
   if (miniWindow && !miniWindow.isDestroyed()) {
-    miniWindow.focus();
+    if (focusOnShow) miniWindow.focus();
     return;
   }
 
@@ -1382,14 +1559,29 @@ async function createMiniWindow() {
     );
     const { x, y, width, height } = display.workArea;
     win.setPosition(x + width - 344, y + height - 144);
-    win.show();
-    win.focus();
+    win.setAlwaysOnTop(true, "floating");
+    if (focusOnShow) {
+      win.show();
+      win.focus();
+    } else {
+      win.showInactive();
+    }
     safeSend(mainWindow, "get-stopwatch-state");
+    if (latestNudgePayload.active) {
+      safeSend(win, "mini-nudge-state", latestNudgePayload);
+    }
+  });
+
+  win.webContents.on("did-finish-load", () => {
+    if (latestNudgePayload.active) {
+      safeSend(win, "mini-nudge-state", latestNudgePayload);
+    }
   });
 
   win.on("blur", () => safeSend(win, "window-blur"));
   win.on("focus", () => safeSend(win, "window-focus"));
   win.on("closed", () => {
+    idleNudgeManager.markOpenedByNudge(false);
     miniWindow = null;
   });
 }
@@ -1531,6 +1723,7 @@ app.whenReady().then(async () => {
     setupIpcHandlers();
     createWindow();
     createTray();
+    idleNudgeManager.start();
 
     try {
       globalShortcut.register("CommandOrControl+Shift+V", () => {
@@ -1694,8 +1887,10 @@ app.whenReady().then(async () => {
 
 app.on("before-quit", () => {
   app.isQuitting = true;
+  idleNudgeManager.stop();
   voiceEngine.forceStopSync();
   stopLocalModelServer();
+  stopLocalPresenceServer();
   if (updateStartupTimer) {
     clearTimeout(updateStartupTimer);
     updateStartupTimer = null;

@@ -741,6 +741,67 @@ textarea.input-field {
   background: rgba(6, 182, 212, 0.18);
 }
 
+/* Camera Guard Pill & Auto-Pause Banner */
+.cam-guard-pill {
+  gap: 6px;
+}
+
+.cam-guard-pill.watching {
+  color: var(--accent-running);
+  border-color: rgba(16, 185, 129, 0.28);
+  background: var(--accent-running-soft);
+}
+
+.cam-guard-pill.busy {
+  color: var(--accent-paused);
+  border-color: rgba(245, 158, 11, 0.35);
+  background: var(--accent-paused-soft);
+}
+
+.cam-guard-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.auto-paused-banner {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: var(--radius-card);
+  background: var(--bg-elevated);
+  border: 1px solid rgba(245, 158, 11, 0.48);
+  box-shadow: var(--shadow-card);
+}
+
+.auto-paused-copy {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.auto-paused-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent-paused);
+  flex-shrink: 0;
+}
+
+.auto-paused-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
 .voice-mic-meter {
   position: relative;
   display: inline-flex;

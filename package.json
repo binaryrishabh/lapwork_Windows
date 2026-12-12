@@ -1,6 +1,6 @@
 {
   "name": "lapwork",
-  "version": "3.2.4",
+  "version": "3.3.0",
   "description": "lapwork - personal productivity tracker",
   "main": "electron/main.js",
   "type": "commonjs",
@@ -22,6 +22,7 @@
     "@capacitor/core": "^9.2.0",
     "@capacitor/haptics": "^9.0.0",
     "@capacitor/status-bar": "^9.0.2",
+    "@mediapipe/tasks-vision": "^1.4.0",
     "electron-updater": "^6.8.3",
     "firebase": "^13.5.0",
     "react": "^18.3.1",
@@ -87,6 +88,10 @@
       {
         "from": "electron/voice/windows-speech.ps1",
         "to": "windows-speech.ps1"
+      },
+      {
+        "from": "node_modules/@mediapipe/tasks-vision/wasm",
+        "to": "mediapipe-wasm"
       }
     ],
     "asarUnpack": [
