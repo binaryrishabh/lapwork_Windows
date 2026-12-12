@@ -108,8 +108,11 @@ function App() {
       if (api?.presenceGetModelStatus) {
         void st.refreshPresenceModelStatus();
       }
-      if (api?.voiceGetModelStatus) {
-        void st.refreshVoiceModelStatus().then(async (modelStatus) => {
+      if (api?.voiceGetAllModelStatuses || api?.voiceGetModelStatus) {
+        void Promise.all([
+          st.refreshVoiceModelStatus(),
+          st.refreshHybridVoiceState(),
+        ]).then(async ([modelStatus, hybridState]) => {
           if (!active) return;
           let hiddenVoice = false;
           if (api.appGetLaunchMode) {
@@ -121,8 +124,18 @@ function App() {
             }
           }
           const latest = useStudyStore.getState();
+          const hasAnyEngine =
+            hybridState.geminiConfigured ||
+            hybridState.whisperReady ||
+            hybridState.voskReady ||
+            Boolean(modelStatus?.ready);
+          const hasVadOrLegacy =
+            hybridState.sileroReady ||
+            hybridState.voskReady ||
+            Boolean(modelStatus?.ready);
           const shouldAutoListen =
-            Boolean(modelStatus?.ready) &&
+            hasAnyEngine &&
+            hasVadOrLegacy &&
             (hiddenVoice || latest.settings.voice_auto_listen !== 'false');
           if (active && shouldAutoListen && latest.voiceStatus === 'off') {
             await latest.startVoiceListening();
@@ -200,6 +213,25 @@ function App() {
     if (!lastVoiceToast) return;
     const toastType =
       lastVoiceToast.tone === 'warning' ? 'error' : lastVoiceToast.tone;
+    if (lastVoiceToast.hasUndoAction) {
+      showToast(lastVoiceToast.message, toastType, {
+        durationMs: 6000,
+        action: {
+          label: 'Undo',
+          onClick: () => {
+            void useStudyStore
+              .getState()
+              .undoLastDiscard()
+              .then((restored) => {
+                if (restored) {
+                  showToast('Restored discarded session', 'success');
+                }
+              });
+          },
+        },
+      });
+      return;
+    }
     showToast(lastVoiceToast.message, toastType);
   }, [lastVoiceToast]);
 
@@ -309,9 +341,19 @@ function App() {
         void (async () => {
           const st = useStudyStore.getState();
           if (st.settings.voice_auto_listen === 'false') return;
-          const status =
-            st.voiceModelStatus ?? (await st.refreshVoiceModelStatus());
-          if (status?.ready) {
+          const [status, hybrid] = await Promise.all([
+            st.voiceModelStatus
+              ? Promise.resolve(st.voiceModelStatus)
+              : st.refreshVoiceModelStatus(),
+            st.refreshHybridVoiceState(),
+          ]);
+          const readyToListen =
+            (hybrid.sileroReady || hybrid.voskReady || Boolean(status?.ready)) &&
+            (hybrid.geminiConfigured ||
+              hybrid.whisperReady ||
+              hybrid.voskReady ||
+              Boolean(status?.ready));
+          if (readyToListen) {
             await useStudyStore.getState().startVoiceListening();
           }
         })();

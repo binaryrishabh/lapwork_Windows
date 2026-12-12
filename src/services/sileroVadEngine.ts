@@ -1,0 +1,547 @@
+import * as ort from 'onnxruntime-web/wasm';
+
+const TARGET_SAMPLE_RATE = 16000;
+const FRAME_SAMPLES = 512; // 32ms @ 16kHz (required by Silero VAD v5)
+const ONSET_PROB = 0.42;
+const RELEASE_PROB = 0.28;
+const PRE_ROLL_FRAMES = 11; // ~352ms
+const MIN_SPEECH_FRAMES = 8; // ~256ms
+const END_SILENCE_FRAMES = 19; // ~608ms
+const MAX_STANDBY_FRAMES = Math.ceil(5500 / 32); // 5.5s chatter cap
+const MAX_AWAKE_FRAMES = Math.ceil(12000 / 32); // 12s full utterance cap
+
+export interface CapturedSpeechSegment {
+  pcm16k: Float32Array;
+  wavBytes: Uint8Array;
+  wavBase64: string;
+  durationMs: number;
+}
+
+export interface SileroVadCallbacks {
+  getWakeStage: () => 'off' | 'standby' | 'awake';
+  shouldSuppressInput?: () => boolean;
+  onSpeechSegment: (segment: CapturedSpeechSegment) => void;
+  onLevel?: (level: number) => void;
+  onSpeechStateChange?: (isSpeaking: boolean) => void;
+  onStatus?: (message: string) => void;
+  onError?: (code: string, message: string) => void;
+}
+
+/**
+ * DC-offset removal + peak normalization to ~-3 dBFS (0.707) with max 12x gain
+ * so quiet/distant speech near the desk mic remains crisp for Gemini & Whisper.
+ */
+export function normalizeSpeechClip(samples: Float32Array): Float32Array {
+  const len = samples.length;
+  if (len === 0) return new Float32Array(0);
+
+  let sum = 0;
+  for (let i = 0; i < len; i++) {
+    sum += samples[i];
+  }
+  const mean = sum / len;
+
+  const centered = new Float32Array(len);
+  let peak = 0;
+  for (let i = 0; i < len; i++) {
+    const val = samples[i] - mean;
+    centered[i] = val;
+    const abs = Math.abs(val);
+    if (abs > peak) peak = abs;
+  }
+
+  if (peak <= 1e-5) {
+    return centered;
+  }
+
+  const gain = Math.min(12.0, 0.707 / peak);
+  if (gain <= 1.001) {
+    return centered;
+  }
+
+  const out = new Float32Array(len);
+  for (let i = 0; i < len; i++) {
+    const scaled = centered[i] * gain;
+    out[i] = scaled > 1 ? 1 : scaled < -1 ? -1 : scaled;
+  }
+  return out;
+}
+
+/**
+ * Encode mono Float32 samples [-1, 1] as a standard 44-byte RIFF PCM16 WAV file.
+ */
+export function encodePcm16Wav(
+  samples: Float32Array,
+  sampleRate = TARGET_SAMPLE_RATE,
+): Uint8Array {
+  const numSamples = samples.length;
+  const dataBytes = numSamples * 2;
+  const buffer = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(buffer);
+  const bytes = new Uint8Array(buffer);
+
+  const writeStr = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      bytes[offset + i] = str.charCodeAt(i);
+    }
+  };
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataBytes, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true); // PCM chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, 1, true); // Mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true); // Byte rate
+  view.setUint16(32, 2, true); // Block align
+  view.setUint16(34, 16, true); // Bits per sample
+  writeStr(36, 'data');
+  view.setUint32(40, dataBytes, true);
+
+  let offset = 44;
+  for (let i = 0; i < numSamples; i++) {
+    const clamped = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(
+      offset,
+      clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767),
+      true,
+    );
+    offset += 2;
+  }
+
+  return bytes;
+}
+
+export function uint8ArrayToBase64(bytes: Uint8Array): string {
+  const CHUNK_SIZE = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
+    const slice = bytes.subarray(i, Math.min(i + CHUNK_SIZE, bytes.length));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+function resampleLinear(
+  input: Float32Array,
+  fromRate: number,
+  toRate: number,
+): Float32Array {
+  if (fromRate === toRate || input.length === 0) {
+    return input;
+  }
+  const ratio = fromRate / toRate;
+  const outLength = Math.max(1, Math.floor(input.length / ratio));
+  const out = new Float32Array(outLength);
+  for (let i = 0; i < outLength; i++) {
+    const srcPos = i * ratio;
+    const idx0 = Math.floor(srcPos);
+    const idx1 = Math.min(idx0 + 1, input.length - 1);
+    const frac = srcPos - idx0;
+    out[i] = input[idx0] * (1 - frac) + input[idx1] * frac;
+  }
+  return out;
+}
+
+function concatFrames(frames: Float32Array[]): Float32Array {
+  let total = 0;
+  for (const f of frames) total += f.length;
+  const out = new Float32Array(total);
+  let pos = 0;
+  for (const f of frames) {
+    out.set(f, pos);
+    pos += f.length;
+  }
+  return out;
+}
+
+const WORKLET_CODE = `
+class LapworkVadProcessor extends AudioWorkletProcessor {
+  process(inputs) {
+    const input = inputs && inputs[0] && inputs[0][0];
+    if (input && input.length > 0) {
+      this.port.postMessage(new Float32Array(input));
+    }
+    return true;
+  }
+}
+registerProcessor('lapwork-vad-processor', LapworkVadProcessor);
+`;
+
+export class SileroVadEngine {
+  private session: ort.InferenceSession | null = null;
+  private vadState: ort.Tensor | null = null;
+  private srTensor: ort.Tensor | null = null;
+
+  private audioCtx: AudioContext | null = null;
+  private mediaStream: MediaStream | null = null;
+  private sourceNode: MediaStreamAudioSourceNode | null = null;
+  private workletNode: AudioWorkletNode | null = null;
+  private processorNode: ScriptProcessorNode | null = null;
+  private zeroGain: GainNode | null = null;
+  private workletBlobUrl: string | null = null;
+
+  private pendingSamples = new Float32Array(0);
+  private preRoll: Float32Array[] = [];
+  private activeFrames: Float32Array[] = [];
+  private isSpeaking = false;
+  private silenceFrames = 0;
+  private lastLevelEmitMs = 0;
+  private running = false;
+  private processingQueue: Promise<void> = Promise.resolve();
+  private callbacks: SileroVadCallbacks | null = null;
+  private currentSileroUrl = '';
+
+  public isRunning(): boolean {
+    return this.running;
+  }
+
+  public async start(
+    sileroUrl: string,
+    ortBaseUrl: string,
+    callbacks: SileroVadCallbacks,
+  ): Promise<void> {
+    if (this.running) return;
+    this.callbacks = callbacks;
+
+    try {
+      const normalizedOrt = ortBaseUrl.endsWith('/')
+        ? ortBaseUrl
+        : `${ortBaseUrl}/`;
+      ort.env.wasm.wasmPaths = {
+        mjs: `${normalizedOrt}ort-wasm-simd-threaded.mjs`,
+        wasm: `${normalizedOrt}ort-wasm-simd-threaded.wasm`,
+      };
+      ort.env.wasm.numThreads = 1;
+      ort.env.wasm.proxy = false;
+
+      if (!this.session || this.currentSileroUrl !== sileroUrl) {
+        if (this.session) {
+          try {
+            await this.session.release();
+          } catch {
+            // ignore
+          }
+          this.session = null;
+        }
+        callbacks.onStatus?.('Loading Silero neural VAD...');
+        const resp = await fetch(sileroUrl);
+        if (!resp.ok) {
+          throw new Error(`Failed to fetch Silero VAD (${resp.status})`);
+        }
+        const modelBuf = await resp.arrayBuffer();
+        this.session = await ort.InferenceSession.create(modelBuf, {
+          executionProviders: ['wasm'],
+          graphOptimizationLevel: 'all',
+        });
+        this.currentSileroUrl = sileroUrl;
+      }
+
+      this.resetVadState();
+
+      if (
+        !navigator.mediaDevices ||
+        typeof navigator.mediaDevices.getUserMedia !== 'function'
+      ) {
+        throw new Error('Microphone capture API is unavailable.');
+      }
+
+      this.mediaStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          sampleRate: TARGET_SAMPLE_RATE,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: false,
+        },
+        video: false,
+      });
+
+      this.audioCtx = new AudioContext({ sampleRate: TARGET_SAMPLE_RATE });
+      if (this.audioCtx.state === 'suspended') {
+        await this.audioCtx.resume();
+      }
+
+      this.sourceNode = this.audioCtx.createMediaStreamSource(this.mediaStream);
+      this.zeroGain = this.audioCtx.createGain();
+      this.zeroGain.gain.value = 0;
+
+      this.running = true;
+      this.pendingSamples = new Float32Array(0);
+      this.preRoll = [];
+      this.activeFrames = [];
+      this.isSpeaking = false;
+      this.silenceFrames = 0;
+
+      const inputRate = this.audioCtx.sampleRate || TARGET_SAMPLE_RATE;
+
+      const handleChunk = (rawChunk: Float32Array) => {
+        if (!this.running) return;
+        const chunk16k = resampleLinear(rawChunk, inputRate, TARGET_SAMPLE_RATE);
+        this.enqueueSamples(chunk16k);
+      };
+
+      if (this.audioCtx.audioWorklet) {
+        const blob = new Blob([WORKLET_CODE], { type: 'application/javascript' });
+        this.workletBlobUrl = URL.createObjectURL(blob);
+        await this.audioCtx.audioWorklet.addModule(this.workletBlobUrl);
+        this.workletNode = new AudioWorkletNode(
+          this.audioCtx,
+          'lapwork-vad-processor',
+        );
+        this.workletNode.port.onmessage = (event: MessageEvent) => {
+          if (event.data instanceof Float32Array) {
+            handleChunk(event.data);
+          }
+        };
+        this.sourceNode.connect(this.workletNode);
+        this.workletNode.connect(this.zeroGain);
+      } else {
+        this.processorNode = this.audioCtx.createScriptProcessor(1024, 1, 1);
+        this.processorNode.onaudioprocess = (ev: AudioProcessingEvent) => {
+          handleChunk(new Float32Array(ev.inputBuffer.getChannelData(0)));
+        };
+        this.sourceNode.connect(this.processorNode);
+        this.processorNode.connect(this.zeroGain);
+      }
+
+      this.zeroGain.connect(this.audioCtx.destination);
+      callbacks.onStatus?.('Silero VAD active');
+    } catch (err: any) {
+      await this.stop();
+      const message = err?.message || 'Failed to start microphone VAD.';
+      callbacks.onError?.('VAD_START_ERROR', message);
+      throw err;
+    }
+  }
+
+  private resetVadState(): void {
+    this.vadState = new ort.Tensor(
+      'float32',
+      new Float32Array(2 * 1 * 128),
+      [2, 1, 128],
+    );
+    this.srTensor = new ort.Tensor(
+      'int64',
+      BigInt64Array.from([BigInt(TARGET_SAMPLE_RATE)]),
+      [1],
+    );
+  }
+
+  private enqueueSamples(chunk16k: Float32Array): void {
+    if (chunk16k.length === 0) return;
+
+    // Emit live mic meter level cleanly (~12Hz max)
+    const now = performance.now();
+    if (now - this.lastLevelEmitMs >= 80) {
+      this.lastLevelEmitMs = now;
+      let sumSq = 0;
+      for (let i = 0; i < chunk16k.length; i++) {
+        const s = chunk16k[i];
+        sumSq += s * s;
+      }
+      const rms = Math.sqrt(sumSq / chunk16k.length);
+      const level = Math.min(100, Math.max(0, Math.round(rms * 280)));
+      this.callbacks?.onLevel?.(level);
+    }
+
+    const merged = new Float32Array(
+      this.pendingSamples.length + chunk16k.length,
+    );
+    merged.set(this.pendingSamples, 0);
+    merged.set(chunk16k, this.pendingSamples.length);
+
+    const completeFrames: Float32Array[] = [];
+    let offset = 0;
+    while (offset + FRAME_SAMPLES <= merged.length) {
+      completeFrames.push(merged.subarray(offset, offset + FRAME_SAMPLES));
+      offset += FRAME_SAMPLES;
+    }
+    this.pendingSamples = merged.slice(offset);
+
+    if (completeFrames.length === 0) return;
+
+    this.processingQueue = this.processingQueue
+      .then(async () => {
+        for (const frame of completeFrames) {
+          if (!this.running) break;
+          await this.processFrame(frame);
+        }
+      })
+      .catch(() => {
+        // swallow transient closed-session frame errors during shutdown
+      });
+  }
+
+  private async processFrame(frame: Float32Array): Promise<void> {
+    if (!this.running || !this.session || !this.vadState || !this.srTensor) {
+      return;
+    }
+
+    if (this.callbacks?.shouldSuppressInput?.()) {
+      if (this.isSpeaking) {
+        this.isSpeaking = false;
+        this.activeFrames = [];
+        this.silenceFrames = 0;
+        this.callbacks?.onSpeechStateChange?.(false);
+      }
+      this.pushPreRoll(frame);
+      return;
+    }
+
+    const inputTensor = new ort.Tensor('float32', frame, [1, FRAME_SAMPLES]);
+    const outputs = await this.session.run({
+      input: inputTensor,
+      state: this.vadState,
+      sr: this.srTensor,
+    });
+
+    if (!this.running) return;
+
+    if (outputs.stateN) {
+      this.vadState = outputs.stateN;
+    }
+    const probData = outputs.output?.data;
+    const prob = probData && probData.length > 0 ? Number(probData[0]) : 0;
+
+    if (!this.isSpeaking) {
+      this.pushPreRoll(frame);
+      if (prob >= ONSET_PROB) {
+        this.isSpeaking = true;
+        this.silenceFrames = 0;
+        this.activeFrames = [...this.preRoll, new Float32Array(frame)];
+        this.preRoll = [];
+        this.callbacks?.onSpeechStateChange?.(true);
+      }
+      return;
+    }
+
+    this.activeFrames.push(new Float32Array(frame));
+    if (prob < RELEASE_PROB) {
+      this.silenceFrames += 1;
+    } else {
+      this.silenceFrames = 0;
+    }
+
+    const stage = this.callbacks?.getWakeStage() || 'standby';
+    const maxFrames =
+      stage === 'awake' ? MAX_AWAKE_FRAMES : MAX_STANDBY_FRAMES;
+
+    if (
+      this.silenceFrames >= END_SILENCE_FRAMES ||
+      this.activeFrames.length >= maxFrames
+    ) {
+      this.flushSegment();
+    }
+  }
+
+  private pushPreRoll(frame: Float32Array): void {
+    this.preRoll.push(new Float32Array(frame));
+    if (this.preRoll.length > PRE_ROLL_FRAMES) {
+      this.preRoll.shift();
+    }
+  }
+
+  private flushSegment(): void {
+    const frames = this.activeFrames;
+    const silentTail = this.silenceFrames;
+    this.activeFrames = [];
+    this.silenceFrames = 0;
+    this.isSpeaking = false;
+    this.callbacks?.onSpeechStateChange?.(false);
+
+    // Count actual speech frames (excluding trailing silence margin, keeping small tail)
+    const speechFrameCount = frames.length - Math.max(0, silentTail - 4);
+    if (speechFrameCount < MIN_SPEECH_FRAMES) {
+      return;
+    }
+
+    const rawPcm = concatFrames(frames);
+    const pcm16k = normalizeSpeechClip(rawPcm);
+    const wavBytes = encodePcm16Wav(pcm16k, TARGET_SAMPLE_RATE);
+    const wavBase64 = uint8ArrayToBase64(wavBytes);
+    const durationMs = Math.round((pcm16k.length / TARGET_SAMPLE_RATE) * 1000);
+
+    this.callbacks?.onSpeechSegment({
+      pcm16k,
+      wavBytes,
+      wavBase64,
+      durationMs,
+    });
+  }
+
+  public async stop(releaseModelSession = false): Promise<void> {
+    this.running = false;
+    this.callbacks?.onSpeechStateChange?.(false);
+    this.callbacks?.onLevel?.(0);
+
+    try {
+      await this.processingQueue;
+    } catch {
+      // ignore
+    }
+
+    if (this.workletNode) {
+      try {
+        this.workletNode.port.onmessage = null;
+        this.workletNode.disconnect();
+      } catch {}
+      this.workletNode = null;
+    }
+    if (this.processorNode) {
+      try {
+        this.processorNode.onaudioprocess = null;
+        this.processorNode.disconnect();
+      } catch {}
+      this.processorNode = null;
+    }
+    if (this.sourceNode) {
+      try {
+        this.sourceNode.disconnect();
+      } catch {}
+      this.sourceNode = null;
+    }
+    if (this.zeroGain) {
+      try {
+        this.zeroGain.disconnect();
+      } catch {}
+      this.zeroGain = null;
+    }
+    if (this.mediaStream) {
+      for (const track of this.mediaStream.getTracks()) {
+        try {
+          track.stop();
+        } catch {}
+      }
+      this.mediaStream = null;
+    }
+    if (this.audioCtx) {
+      try {
+        await this.audioCtx.close();
+      } catch {}
+      this.audioCtx = null;
+    }
+    if (this.workletBlobUrl) {
+      try {
+        URL.revokeObjectURL(this.workletBlobUrl);
+      } catch {}
+      this.workletBlobUrl = null;
+    }
+
+    this.pendingSamples = new Float32Array(0);
+    this.preRoll = [];
+    this.activeFrames = [];
+    this.isSpeaking = false;
+    this.silenceFrames = 0;
+
+    if (releaseModelSession && this.session) {
+      try {
+        await this.session.release();
+      } catch {}
+      this.session = null;
+      this.currentSileroUrl = '';
+    }
+  }
+}

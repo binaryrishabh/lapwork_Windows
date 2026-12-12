@@ -787,4 +787,46 @@ describe('Voice Command Parser & Executor', () => {
       globalThis.clearTimeout = prevClearTimeout;
     }
   });
+
+  test('11. Parses rename, discard, and undo commands with strict wake-word gating', () => {
+    expect(parseVoiceTranscript('Timer rename OS Lec 5')).toEqual({
+      type: 'rename',
+      lectureName: 'Lec 5',
+      subject: 'OS',
+    });
+
+    expect(parseVoiceTranscript('Timer rename to Deep Work')).toEqual({
+      type: 'rename',
+      lectureName: 'Deep Work',
+      subject: 'Work',
+    });
+
+    expect(parseVoiceTranscript('Timer change title to Graph Theory')).toEqual({
+      type: 'rename',
+      lectureName: 'Graph theory',
+    });
+
+    expect(parseVoiceTranscript('Timer discard')).toEqual({
+      type: 'discard',
+    });
+
+    expect(parseVoiceTranscript('Timer discard session')).toEqual({
+      type: 'discard',
+    });
+
+    expect(parseVoiceTranscript('Timer undo')).toEqual({
+      type: 'undo_discard',
+    });
+
+    expect(parseVoiceTranscript('Timer restore session')).toEqual({
+      type: 'undo_discard',
+    });
+
+    // Strict wake gate protects against background lectures mentioning discard/rename
+    expect(parseVoiceTranscript('please discard this formula')).toEqual({
+      type: 'ignored',
+      reason: 'no-wake-word',
+      raw: 'please discard this formula',
+    });
+  });
 });

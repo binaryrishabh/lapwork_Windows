@@ -19,6 +19,11 @@ import {
 } from '../services/syncConflict';
 import { isSpeaking } from '../services/ttsService';
 import {
+  getHybridVoiceController,
+  type HybridEngineStatus,
+  type VoiceEngineMode,
+} from '../services/hybridVoiceController';
+import {
   parseVoiceTranscript,
   type VoiceCommand,
 } from '../services/voiceCommandParser';
@@ -79,14 +84,31 @@ export interface VoiceToastNotice {
   id: number;
   message: string;
   tone: 'success' | 'info' | 'warning';
+  hasUndoAction?: boolean;
+}
+
+export interface DiscardUndoSnapshot {
+  snapshot: ActiveTimerState;
+  discardedAtMs: number;
+  expiresAtMs: number;
 }
 
 export type VoiceWakeStage = 'off' | 'standby' | 'awake';
 
+const DISCARD_UNDO_WINDOW_MS = 6000;
 let voiceToastCounter = 0;
 let awakeWindowTimer: ReturnType<typeof setTimeout> | null = null;
+let discardUndoTimer: ReturnType<typeof setTimeout> | null = null;
+let hybridUnsubscribe: (() => void) | null = null;
 let lastPartialWakeAtMs = 0;
 let lastPresenceConfigSig = '';
+
+function clearDiscardUndoTimer() {
+  if (discardUndoTimer !== null) {
+    clearTimeout(discardUndoTimer);
+    discardUndoTimer = null;
+  }
+}
 
 export const DEFAULT_VOICE_AWAKE_SECONDS = 60;
 
@@ -327,6 +349,8 @@ export interface StudyStoreState {
   lastVoiceAction: string | null;
   voiceError: string | null;
   lastVoiceToast: VoiceToastNotice | null;
+  lastDiscardUndo: DiscardUndoSnapshot | null;
+  hybridVoiceState: HybridEngineStatus;
 
   presenceStatus: PresenceStatus;
   presenceError: string | null;
@@ -337,6 +361,11 @@ export interface StudyStoreState {
   hydrate: () => Promise<void>;
   refreshTodayBucket: (nowMs?: number) => boolean;
   setLectureMeta: (name: string, subject: string, note?: string) => Promise<void>;
+  renameActiveSession: (
+    newName: string,
+    subject?: string,
+    nowMs?: number,
+  ) => Promise<{ lectureName: string; subject: string }>;
   start: (lectureName?: string, subject?: string, nowMs?: number) => Promise<void>;
   pause: (nowMs?: number) => Promise<void>;
   resume: (nowMs?: number) => Promise<void>;
@@ -349,6 +378,9 @@ export interface StudyStoreState {
     nowMs?: number,
   ) => Promise<StudySession | null>;
   resetTimer: (nowMs?: number) => Promise<void>;
+  discardWithUndo: (nowMs?: number) => Promise<DiscardUndoSnapshot | null>;
+  undoLastDiscard: (nowMs?: number) => Promise<boolean>;
+  clearDiscardUndo: () => void;
   editSavedSession: (
     id: string,
     patch: { name?: string; subject?: string; note?: string; totalMs?: number },
@@ -382,10 +414,16 @@ export interface StudyStoreState {
   refreshVoiceModelStatus: () => Promise<VoiceModelStatusPayload | null>;
   prepareVoiceModel: () => Promise<{ ok: boolean; error?: string }>;
   deleteVoiceModel: () => Promise<boolean>;
+  refreshHybridVoiceState: () => Promise<HybridEngineStatus>;
   startVoiceListening: () => Promise<void>;
   stopVoiceListening: () => Promise<void>;
   sleepVoiceToStandby: () => Promise<void>;
   toggleVoiceListening: () => Promise<void>;
+  processParsedVoiceCommand: (
+    command: VoiceCommand,
+    transcript: string,
+    options?: { ignoreEchoSuppression?: boolean; confidence?: number },
+  ) => Promise<{ command: VoiceCommand; result: VoiceExecutionResult }>;
   processVoiceTranscript: (
     transcript: string,
     options?: { ignoreEchoSuppression?: boolean; confidence?: number },
@@ -456,6 +494,8 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
   lastVoiceAction: null,
   voiceError: null,
   lastVoiceToast: null,
+  lastDiscardUndo: null,
+  hybridVoiceState: getHybridVoiceController().getSnapshot(),
 
   presenceStatus: 'off',
   presenceError: null,
@@ -492,6 +532,20 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       lastSheetsSyncAt,
     );
 
+    const engineMode =
+      settings.voice_engine_mode === 'offline' ||
+      settings.voice_engine_mode === 'online'
+        ? settings.voice_engine_mode
+        : 'auto';
+    const hybrid = getHybridVoiceController();
+    hybrid.setEngineMode(engineMode);
+    if (hybridUnsubscribe) {
+      hybridUnsubscribe();
+    }
+    hybridUnsubscribe = hybrid.subscribeStatus((hybridVoiceState) => {
+      set({ hybridVoiceState });
+    });
+
     set({
       deviceId,
       activeTimer: remoteTimer ?? createIdleTimerState(deviceId, 0),
@@ -504,7 +558,10 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       lastSheetsSyncAt,
       lastSheetsSyncError: null,
       sheetsSyncStatus,
+      hybridVoiceState: hybrid.getSnapshot(),
     });
+
+    void get().refreshHybridVoiceState();
   },
 
   refreshTodayBucket(nowMs: number = Date.now()) {
@@ -544,6 +601,35 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     set({ activeTimer: nextTimer });
     await getPlatformAdapter().saveActiveTimerState(nextTimer);
     pushTimerIfConnected(nextTimer);
+  },
+
+  async renameActiveSession(
+    newName: string,
+    subject?: string,
+    nowMs: number = Date.now(),
+  ) {
+    const state = get();
+    const timer = state.activeTimer;
+    const nextLectureName = newName.trim()
+      ? newName.trim()
+      : timer.lectureName;
+    const nextSubject = subject || timer.subject || 'General';
+    const nextTimer: ActiveTimerState = {
+      ...timer,
+      lectureName: nextLectureName,
+      subject: nextSubject,
+      version: timer.version + 1,
+      updatedAtEpochMs: nowMs,
+      updatedByDeviceId: state.deviceId,
+    };
+
+    set({ activeTimer: nextTimer });
+    await getPlatformAdapter().saveActiveTimerState(nextTimer);
+    if (subject) {
+      await get().setSetting('last_subject', nextSubject);
+    }
+    pushTimerIfConnected(nextTimer);
+    return { lectureName: nextLectureName, subject: nextSubject };
   },
 
   async start(
@@ -830,6 +916,91 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     pushTimerIfConnected(nextIdle);
   },
 
+  async discardWithUndo(nowMs: number = Date.now()) {
+    const state = get();
+    const timer = state.activeTimer;
+    const netAtDiscard = computeNetElapsedMs(timer, nowMs);
+    const hasMeaningfulState =
+      timer.status !== 'idle' ||
+      netAtDiscard >= 1000 ||
+      timer.subtractedMs !== 0 ||
+      Boolean(timer.lectureName.trim()) ||
+      Boolean(timer.note.trim());
+
+    if (!hasMeaningfulState) {
+      return null;
+    }
+
+    const snapshot: ActiveTimerState = {
+      ...timer,
+      accumulatedMs: netAtDiscard,
+    };
+    const undoRecord: DiscardUndoSnapshot = {
+      snapshot,
+      discardedAtMs: nowMs,
+      expiresAtMs: nowMs + DISCARD_UNDO_WINDOW_MS,
+    };
+
+    clearDiscardUndoTimer();
+    discardUndoTimer = setTimeout(() => {
+      discardUndoTimer = null;
+      if (get().lastDiscardUndo?.discardedAtMs === nowMs) {
+        set({ lastDiscardUndo: null });
+      }
+    }, DISCARD_UNDO_WINDOW_MS);
+
+    const nextIdle = createIdleTimerState(
+      state.deviceId,
+      timer.version + 1,
+      nowMs,
+    );
+
+    set({
+      activeTimer: nextIdle,
+      autoPausedNotice: null,
+      lastDiscardUndo: undoRecord,
+    });
+    await getPlatformAdapter().saveActiveTimerState(nextIdle);
+    pushTimerIfConnected(nextIdle);
+    return undoRecord;
+  },
+
+  async undoLastDiscard(nowMs: number = Date.now()) {
+    const state = get();
+    const undo = state.lastDiscardUndo;
+    if (!undo || nowMs > undo.expiresAtMs) {
+      clearDiscardUndoTimer();
+      if (undo) set({ lastDiscardUndo: null });
+      return false;
+    }
+
+    clearDiscardUndoTimer();
+    const snap = undo.snapshot;
+    const restored: ActiveTimerState = {
+      ...snap,
+      startedAtEpochMs: snap.status === 'running' ? nowMs : null,
+      version: state.activeTimer.version + 1,
+      updatedAtEpochMs: nowMs,
+      updatedByDeviceId: state.deviceId,
+    };
+
+    set({
+      activeTimer: restored,
+      lastDiscardUndo: null,
+      autoPausedNotice: null,
+    });
+    await getPlatformAdapter().saveActiveTimerState(restored);
+    pushTimerIfConnected(restored);
+    return true;
+  },
+
+  clearDiscardUndo() {
+    clearDiscardUndoTimer();
+    if (get().lastDiscardUndo !== null) {
+      set({ lastDiscardUndo: null });
+    }
+  },
+
   async editSavedSession(
     id: string,
     patch: { name?: string; subject?: string; note?: string; totalMs?: number },
@@ -1076,6 +1247,13 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
 
   async setSetting(key: string, value: string) {
     await getPlatformAdapter().setSetting(key, value);
+    if (key === 'voice_engine_mode') {
+      const mode: VoiceEngineMode =
+        value === 'offline' || value === 'online' ? value : 'auto';
+      getHybridVoiceController().setEngineMode(mode);
+    } else if (key === 'voice_gemini_model') {
+      void get().refreshHybridVoiceState();
+    }
     set((state) => {
       const nextSettings = {
         ...state.settings,
@@ -1594,6 +1772,12 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     return Boolean(res?.success);
   },
 
+  async refreshHybridVoiceState() {
+    const snapshot = await getHybridVoiceController().refreshElectronState();
+    set({ hybridVoiceState: snapshot });
+    return snapshot;
+  },
+
   async startVoiceListening() {
     const settings = get().settings;
     const wakeWord = (settings.voice_wake_word || 'timer').trim() || 'timer';
@@ -1613,6 +1797,11 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       rawSensitivity === 'normal' || rawSensitivity === 'max'
         ? rawSensitivity
         : 'high';
+    const voiceEngineMode: VoiceEngineMode =
+      settings.voice_engine_mode === 'offline' ||
+      settings.voice_engine_mode === 'online'
+        ? settings.voice_engine_mode
+        : 'auto';
     set({
       voiceStatus: 'starting',
       voiceWakeStage: 'off',
@@ -1628,6 +1817,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
           set({ voiceModelProgress: ev.progress });
           if (ev.progress.stage === 'ready') {
             void get().refreshVoiceModelStatus();
+            void get().refreshHybridVoiceState();
           }
         } else if (ev.type === 'level') {
           const nextLevel = ev.level ?? 0;
@@ -1682,7 +1872,10 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
           const wakeLower = wakeWord.toLowerCase();
           const shouldShow =
             stage === 'awake' ||
-            Boolean(rawPartial && rawPartial.toLowerCase().includes(wakeLower));
+            Boolean(rawPartial && rawPartial.toLowerCase().includes(wakeLower)) ||
+            rawPartial === 'Listening...' ||
+            rawPartial === 'Understanding...' ||
+            rawPartial === 'Transcribing offline...';
           const nextPartial = shouldShow ? rawPartial : null;
           if (nextPartial !== cur.voicePartialTranscript) {
             set({ voicePartialTranscript: nextPartial });
@@ -1723,6 +1916,11 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
             voiceModelProgress: null,
             voiceError: ev.message || 'Voice engine error',
           });
+        } else if (ev.type === 'command' && ev.command) {
+          set({ voicePartialTranscript: null });
+          void get().processParsedVoiceCommand(ev.command, ev.text || '', {
+            confidence: ev.confidence,
+          });
         } else if (ev.type === 'transcript' && ev.text) {
           set({ voicePartialTranscript: null });
           void get().processVoiceTranscript(ev.text, {
@@ -1736,6 +1934,35 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
         voskMode: settings.voice_vosk_mode === 'open' ? 'open' : 'focused',
         micSensitivity,
         tags: activeTags,
+        voiceEngineMode,
+        getCommandContext: () => {
+          const cur = get();
+          return {
+            wakeStage: cur.voiceWakeStage,
+            activeTimer: {
+              status: cur.activeTimer.status,
+              lectureName: cur.activeTimer.lectureName,
+              subject: cur.activeTimer.subject || 'General',
+              netMinutes: Math.round(
+                computeNetElapsedMs(cur.activeTimer) / 60_000,
+              ),
+            },
+            tags: getActiveTagsFromSettings(cur.settings.custom_tags_json),
+            canUndoDiscard: Boolean(
+              cur.lastDiscardUndo &&
+                Date.now() <= cur.lastDiscardUndo.expiresAtMs,
+            ),
+          };
+        },
+        onHybridNotify: (message, tone) => {
+          set({
+            lastVoiceToast: {
+              id: ++voiceToastCounter,
+              message,
+              tone,
+            },
+          });
+        },
       },
     );
   },
@@ -1776,17 +2003,12 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     }
   },
 
-  async processVoiceTranscript(
+  async processParsedVoiceCommand(
+    command: VoiceCommand,
     transcript: string,
     options?: { ignoreEchoSuppression?: boolean; confidence?: number },
   ) {
     const state = get();
-    const wakeWord =
-      (state.settings.voice_wake_word || 'timer').trim() || 'timer';
-    const activeTags = getActiveTagsFromSettings(
-      state.settings.custom_tags_json,
-    );
-
     const suppressedByEcho = !options?.ignoreEchoSuppression && isSpeaking();
     if (suppressedByEcho) {
       return {
@@ -1805,9 +2027,6 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     }
 
     const isAwake = state.voiceWakeStage === 'awake';
-    const command = parseVoiceTranscript(transcript, wakeWord, activeTags, {
-      allowWithoutWakeWord: isAwake,
-    });
 
     const scheduleRollingAwake = (latestSettings: Record<string, string>) => {
       clearAwakeWindowTimer();
@@ -1862,7 +2081,6 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     }
 
     if (command.type === 'ignored') {
-      // Keep Standby quiet: never clutter UI with background room/lecture speech
       if (!isAwake && command.reason === 'no-wake-word') {
         return {
           command,
@@ -1927,11 +2145,29 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
           id: ++voiceToastCounter,
           message: result.toastMessage,
           tone: result.tone,
+          hasUndoAction: result.hasUndoAction,
         },
       });
     }
 
     return { command, result };
+  },
+
+  async processVoiceTranscript(
+    transcript: string,
+    options?: { ignoreEchoSuppression?: boolean; confidence?: number },
+  ) {
+    const state = get();
+    const wakeWord =
+      (state.settings.voice_wake_word || 'timer').trim() || 'timer';
+    const activeTags = getActiveTagsFromSettings(
+      state.settings.custom_tags_json,
+    );
+    const isAwake = state.voiceWakeStage === 'awake';
+    const command = parseVoiceTranscript(transcript, wakeWord, activeTags, {
+      allowWithoutWakeWord: isAwake,
+    });
+    return get().processParsedVoiceCommand(command, transcript, options);
   },
 
   dismissAutoPausedNotice() {

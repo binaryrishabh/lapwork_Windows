@@ -16,11 +16,27 @@ import { autoUpdater } from "electron-updater";
 import { VoiceEngineManager } from "./voiceEngine";
 import {
   deleteModel,
+  deleteSileroModel,
+  deleteWhisperModel,
   ensureModelReady,
+  ensureSileroModelReady,
+  ensureWhisperModelReady,
+  getAllVoiceModelStatuses,
+  getHybridRuntimeUrls,
   getModelStatus,
   startLocalModelServer,
   stopLocalModelServer,
 } from "./voiceModelManager";
+import {
+  clearGeminiKey,
+  GEMINI_KEY_SETTING,
+  getGeminiConfigStatus,
+  interpretAudioWithGemini,
+  setGeminiConfig,
+  testGeminiKey,
+  type GeminiBridgeDbHooks,
+  type GeminiInterpretRequest,
+} from "./geminiVoiceBridge";
 import {
   deletePresenceModel,
   ensurePresenceModelReady,
@@ -901,7 +917,7 @@ function setupIpcHandlers() {
       stmt = db.prepare("SELECT key, value FROM app_settings");
       while (stmt.step()) {
         const row = stmt.getAsObject();
-        if (typeof row.key === "string") {
+        if (typeof row.key === "string" && row.key !== GEMINI_KEY_SETTING) {
           settings[row.key] = String(row.value ?? "");
         }
       }
@@ -1204,6 +1220,142 @@ function setupIpcHandlers() {
   ipcMain.handle("voice:delete-model", () => {
     return deleteModel();
   });
+
+  const getGeminiDbHooks = (): GeminiBridgeDbHooks => ({
+    getSetting: (key: string) => {
+      if (!db) return null;
+      let stmt: any = null;
+      try {
+        stmt = db.prepare("SELECT value FROM app_settings WHERE key = ?");
+        stmt.bind([key]);
+        if (stmt.step()) {
+          const row = stmt.getAsObject();
+          return typeof row.value === "string" ? row.value : String(row.value ?? "");
+        }
+        return null;
+      } catch {
+        return null;
+      } finally {
+        if (stmt) stmt.free();
+      }
+    },
+    setSetting: (key: string, value: string) => {
+      if (!db) return;
+      const nowIso = new Date().toISOString();
+      db.run(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)",
+        [key, value, nowIso],
+      );
+      saveDatabase();
+    },
+    deleteSetting: (key: string) => {
+      if (!db) return;
+      db.run("DELETE FROM app_settings WHERE key = ?", [key]);
+      saveDatabase();
+    },
+  });
+
+  ipcMain.handle("voice:get-all-model-statuses", () => {
+    return getAllVoiceModelStatuses();
+  });
+
+  ipcMain.handle("voice:prepare-silero", async () => {
+    try {
+      await ensureSileroModelReady((progress) => {
+        safeSend(mainWindow, "voice:model-progress", progress);
+        safeSend(miniWindow, "voice:model-progress", progress);
+      });
+      const runtime = await getHybridRuntimeUrls({ downloadSileroIfMissing: false });
+      return { ok: true, sileroUrl: runtime.sileroUrl, statuses: runtime.statuses };
+    } catch (err: any) {
+      return {
+        ok: false,
+        error: err?.message || String(err),
+        statuses: getAllVoiceModelStatuses(),
+      };
+    }
+  });
+
+  ipcMain.handle("voice:delete-silero", () => {
+    return deleteSileroModel();
+  });
+
+  ipcMain.handle("voice:prepare-whisper", async () => {
+    try {
+      await ensureWhisperModelReady((progress) => {
+        safeSend(mainWindow, "voice:model-progress", progress);
+        safeSend(miniWindow, "voice:model-progress", progress);
+      });
+      const runtime = await getHybridRuntimeUrls({ downloadSileroIfMissing: false });
+      return {
+        ok: true,
+        hfModelRootUrl: runtime.hfModelRootUrl,
+        ortBaseUrl: runtime.ortBaseUrl,
+        statuses: runtime.statuses,
+      };
+    } catch (err: any) {
+      return {
+        ok: false,
+        error: err?.message || String(err),
+        statuses: getAllVoiceModelStatuses(),
+      };
+    }
+  });
+
+  ipcMain.handle("voice:delete-whisper", () => {
+    return deleteWhisperModel();
+  });
+
+  ipcMain.handle(
+    "voice:prepare-hybrid-runtime",
+    async (_event, options?: { downloadSileroIfMissing?: boolean }) => {
+      try {
+        const runtime = await getHybridRuntimeUrls({
+          downloadSileroIfMissing: Boolean(options?.downloadSileroIfMissing),
+          onProgress: (progress) => {
+            safeSend(mainWindow, "voice:model-progress", progress);
+            safeSend(miniWindow, "voice:model-progress", progress);
+          },
+        });
+        return { ok: true, ...runtime };
+      } catch (err: any) {
+        return {
+          ok: false,
+          error: err?.message || String(err),
+          statuses: getAllVoiceModelStatuses(),
+        };
+      }
+    },
+  );
+
+  ipcMain.handle("voice:get-gemini-config", () => {
+    return getGeminiConfigStatus(getGeminiDbHooks());
+  });
+
+  ipcMain.handle(
+    "voice:set-gemini-config",
+    (_event, options: { apiKey?: string; model?: string }) => {
+      return setGeminiConfig(getGeminiDbHooks(), options || {});
+    },
+  );
+
+  ipcMain.handle("voice:clear-gemini-key", () => {
+    return clearGeminiKey(getGeminiDbHooks());
+  });
+
+  ipcMain.handle(
+    "voice:test-gemini-key",
+    async (_event, options?: { apiKey?: string; model?: string }) => {
+      return testGeminiKey(getGeminiDbHooks(), options);
+    },
+  );
+
+  ipcMain.handle(
+    "voice:gemini-interpret",
+    async (_event, req: GeminiInterpretRequest) => {
+      return interpretAudioWithGemini(getGeminiDbHooks(), req);
+    },
+  );
 
   ipcMain.handle("presence:get-model-status", () => {
     return getPresenceModelStatus();

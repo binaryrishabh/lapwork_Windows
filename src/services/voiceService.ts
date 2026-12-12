@@ -9,14 +9,16 @@ import { formatMs } from '../utils/formatTime';
 import type { VoiceModelProgressPayload } from '../types/global';
 import { getLapworkVoicePlugin, isAndroidNative } from './androidBridge';
 import {
+  getHybridVoiceController,
+  type VoiceEngineMode,
+} from './hybridVoiceController';
+import {
   formatDurationForSpeech,
   isSpeaking,
   speakFeedback,
 } from './ttsService';
 import type { VoiceCommand } from './voiceCommandParser';
 import {
-  buildVoskGrammar,
-  getVoskVoiceEngine,
   type VoiceMicSensitivity,
   type VoskRecognitionMode,
 } from './voskVoiceEngine';
@@ -24,12 +26,20 @@ import {
 export type VoiceStatus = 'off' | 'starting' | 'listening' | 'error';
 
 export interface VoiceControllerEvent {
-  type: 'status' | 'transcript' | 'partial' | 'level' | 'model-progress' | 'error';
+  type:
+    | 'status'
+    | 'transcript'
+    | 'partial'
+    | 'level'
+    | 'model-progress'
+    | 'command'
+    | 'error';
   status?: VoiceStatus;
   locale?: string;
   text?: string;
   level?: number;
   progress?: VoiceModelProgressPayload;
+  command?: VoiceCommand;
   confidence?: number;
   message?: string;
 }
@@ -44,6 +54,22 @@ export interface VoiceController {
       voskMode?: VoskRecognitionMode;
       micSensitivity?: VoiceMicSensitivity;
       tags?: StudyTag[];
+      voiceEngineMode?: VoiceEngineMode;
+      getCommandContext?: () => {
+        wakeStage: 'off' | 'standby' | 'awake';
+        activeTimer: {
+          status: 'idle' | 'running' | 'paused';
+          lectureName: string;
+          subject: string;
+          netMinutes: number;
+        };
+        tags: StudyTag[];
+        canUndoDiscard: boolean;
+      };
+      onHybridNotify?: (
+        message: string,
+        tone: 'info' | 'warning' | 'success',
+      ) => void;
     },
   ) => Promise<void>;
   stop: () => Promise<void>;
@@ -54,6 +80,7 @@ export interface VoiceExecutionResult {
   feedbackText: string;
   toastMessage: string;
   tone: 'success' | 'info' | 'warning';
+  hasUndoAction?: boolean;
 }
 
 export type VoiceCommandStoreSlice = Pick<
@@ -64,11 +91,14 @@ export type VoiceCommandStoreSlice = Pick<
   | 'start'
   | 'pause'
   | 'resume'
+  | 'renameActiveSession'
   | 'adjustActiveTimerByMs'
   | 'subtractActiveTime'
   | 'subtractFromSavedSession'
   | 'saveAndReset'
   | 'saveAndStartNext'
+  | 'discardWithUndo'
+  | 'undoLastDiscard'
   | 'stopVoiceListening'
   | 'sleepVoiceToStandby'
 >;
@@ -426,6 +456,68 @@ export async function executeVoiceCommand(
       };
       break;
     }
+
+    case 'rename': {
+      const updated = await store.renameActiveSession(
+        command.lectureName,
+        command.subject,
+        nowMs,
+      );
+      const targetDesc = updated.lectureName
+        ? updated.subject && command.subject
+          ? `${updated.lectureName} (${updated.subject})`
+          : updated.lectureName
+        : updated.subject;
+      result = {
+        executed: true,
+        feedbackText: `Renamed session to ${targetDesc}`,
+        toastMessage: `Renamed to "${targetDesc}"`,
+        tone: 'info',
+      };
+      break;
+    }
+
+    case 'discard': {
+      const discarded = await store.discardWithUndo(nowMs);
+      if (discarded) {
+        result = {
+          executed: true,
+          feedbackText:
+            'Session discarded. Say undo within six seconds to restore.',
+          toastMessage: 'Session discarded',
+          tone: 'info',
+          hasUndoAction: true,
+        };
+      } else {
+        result = {
+          executed: false,
+          feedbackText: 'Timer is already clear',
+          toastMessage: 'No active timer to discard',
+          tone: 'info',
+        };
+      }
+      break;
+    }
+
+    case 'undo_discard': {
+      const restored = await store.undoLastDiscard(nowMs);
+      if (restored) {
+        result = {
+          executed: true,
+          feedbackText: 'Restored session',
+          toastMessage: 'Restored discarded session',
+          tone: 'success',
+        };
+      } else {
+        result = {
+          executed: false,
+          feedbackText: 'Nothing recent to undo',
+          toastMessage: 'Undo window expired',
+          tone: 'warning',
+        };
+      }
+      break;
+    }
   }
 
   if (result.feedbackText) {
@@ -441,7 +533,10 @@ export async function executeVoiceCommand(
       command.type === 'save' ||
       command.type === 'total' ||
       command.type === 'subtract' ||
-      command.type === 'add') &&
+      command.type === 'add' ||
+      command.type === 'rename' ||
+      command.type === 'discard' ||
+      command.type === 'undo_discard') &&
     typeof window !== 'undefined' &&
     typeof window.electronAPI?.appRevealFromVoice === 'function'
   ) {
@@ -541,10 +636,7 @@ class BrowserSpeechController implements VoiceController {
   }
 }
 
-class ElectronVoskSpeechController implements VoiceController {
-  private unsubProgress: (() => void) | null = null;
-  private startSequence = 0;
-
+class ElectronHybridSpeechController implements VoiceController {
   async start(
     wakeWord: string,
     onEvent: (ev: VoiceControllerEvent) => void,
@@ -554,111 +646,59 @@ class ElectronVoskSpeechController implements VoiceController {
       voskMode?: VoskRecognitionMode;
       micSensitivity?: VoiceMicSensitivity;
       tags?: StudyTag[];
+      voiceEngineMode?: VoiceEngineMode;
+      getCommandContext?: () => {
+        wakeStage: 'off' | 'standby' | 'awake';
+        activeTimer: {
+          status: 'idle' | 'running' | 'paused';
+          lectureName: string;
+          subject: string;
+          netMinutes: number;
+        };
+        tags: StudyTag[];
+        canUndoDiscard: boolean;
+      };
+      onHybridNotify?: (
+        message: string,
+        tone: 'info' | 'warning' | 'success',
+      ) => void;
     },
   ): Promise<void> {
-    const api = window.electronAPI;
-    if (!api?.voicePrepareModel) return;
-
-    const seq = ++this.startSequence;
-    this.clearProgressSub();
-
-    if (api.onVoiceModelProgress) {
-      this.unsubProgress = api.onVoiceModelProgress((progress) => {
-        if (seq !== this.startSequence) return;
-        onEvent({ type: 'model-progress', progress });
-      });
+    const controller = getHybridVoiceController();
+    controller.setNotificationCallback(options?.onHybridNotify);
+    if (options?.voiceEngineMode) {
+      controller.setEngineMode(options.voiceEngineMode);
     }
 
-    onEvent({ type: 'status', status: 'starting', locale: 'en-IN' });
-
-    try {
-      const prep = await api.voicePrepareModel();
-      if (seq !== this.startSequence) return;
-
-      if (!prep.ok || !prep.modelUrl) {
-        this.clearProgressSub();
-        onEvent({
-          type: 'error',
-          message:
-            prep.error || 'Failed to prepare offline en-IN voice model.',
-        });
-        return;
-      }
-
-      onEvent({
-        type: 'model-progress',
-        progress: {
-          stage: 'ready',
-          percent: 100,
-          downloadedMb: prep.status?.sizeMb ?? 0,
-          totalMb: prep.status?.sizeMb ?? 0,
-        },
-      });
-
-      const voskMode: VoskRecognitionMode =
-        options?.voskMode === 'open' ? 'open' : 'focused';
-      const grammarJson =
-        voskMode === 'focused'
-          ? buildVoskGrammar(wakeWord, options?.tags ?? [])
-          : undefined;
-
-      await getVoskVoiceEngine().start(
-        {
-          modelUrl: prep.modelUrl,
-          deviceId: options?.deviceId,
-          mode: voskMode,
-          grammarJson,
-          micSensitivity: options?.micSensitivity,
-        },
-        {
-          onStatus: (status, locale) => {
-            if (seq !== this.startSequence) return;
-            onEvent({ type: 'status', status, locale });
-          },
-          onLevel: (level) => {
-            if (seq !== this.startSequence) return;
-            onEvent({ type: 'level', level });
-          },
-          onPartial: (text) => {
-            if (seq !== this.startSequence) return;
-            onEvent({ type: 'partial', text });
-          },
-          onResult: (text, confidence) => {
-            if (seq !== this.startSequence) return;
-            onEvent({ type: 'transcript', text, confidence });
-          },
-          onError: (message) => {
-            if (seq !== this.startSequence) return;
-            onEvent({ type: 'error', message });
-          },
-        },
-      );
-    } catch (err) {
-      if (seq !== this.startSequence) return;
-      this.clearProgressSub();
-      onEvent({
-        type: 'error',
-        message:
-          err instanceof Error
-            ? err.message
-            : 'Failed to start offline speech engine.',
-      });
-    }
-  }
-
-  private clearProgressSub(): void {
-    if (this.unsubProgress) {
-      try {
-        this.unsubProgress();
-      } catch {}
-      this.unsubProgress = null;
-    }
+    await controller.start(
+      {
+        wakeWord,
+        deviceId: options?.deviceId,
+        voskMode: options?.voskMode,
+        micSensitivity: options?.micSensitivity,
+        tags: options?.tags ?? [],
+        getCommandContext:
+          options?.getCommandContext ??
+          (() => ({
+            wakeStage: 'standby',
+            activeTimer: {
+              status: 'idle',
+              lectureName: '',
+              subject: 'General',
+              netMinutes: 0,
+            },
+            tags: options?.tags ?? [],
+            canUndoDiscard: false,
+          })),
+      },
+      (ev) => {
+        onEvent(ev);
+      },
+    );
   }
 
   async stop(): Promise<void> {
-    this.startSequence++;
-    this.clearProgressSub();
-    await getVoskVoiceEngine().stop();
+    await getHybridVoiceController().stop();
   }
 }
 
@@ -713,16 +753,17 @@ class AndroidSpeechController implements VoiceController {
   }
 }
 
-const electronVoskController = new ElectronVoskSpeechController();
+const electronHybridController = new ElectronHybridSpeechController();
 const androidController = new AndroidSpeechController();
 const browserController = new BrowserSpeechController();
 
 export function getVoiceController(): VoiceController {
   if (
     typeof window !== 'undefined' &&
-    typeof window.electronAPI?.voicePrepareModel === 'function'
+    (typeof window.electronAPI?.voicePrepareHybridRuntime === 'function' ||
+      typeof window.electronAPI?.voicePrepareModel === 'function')
   ) {
-    return electronVoskController;
+    return electronHybridController;
   }
   if (isAndroidNative()) {
     return androidController;

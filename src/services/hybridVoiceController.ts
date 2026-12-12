@@ -1,0 +1,914 @@
+import { interpretWithGeminiBridge } from './geminiVoiceClient';
+import type {
+  CapturedSpeechSegment,
+  SileroVadEngine,
+} from './sileroVadEngine';
+import { isSpeaking } from './ttsService';
+import type { VoiceCommand } from './voiceCommandParser';
+import {
+  buildVoskGrammar,
+  getVoskVoiceEngine,
+  releaseCachedVoskModel,
+  transcribePcm16kWithVosk,
+  type VoiceMicSensitivity,
+  type VoskRecognitionMode,
+} from './voskVoiceEngine';
+import type { StudyTag } from '../types/study';
+import type {
+  VoiceModelProgressPayload,
+  AllVoiceModelsStatusPayload,
+} from '../types/global';
+
+export type VoiceEngineMode = 'auto' | 'offline' | 'online';
+export type ActiveVoiceBackend =
+  | 'online-gemini'
+  | 'offline-whisper'
+  | 'offline-vosk'
+  | 'unconfigured';
+export type OfflineRamState = 'unloaded' | 'loading' | 'loaded';
+
+export const DEFAULT_STABILITY_COOLDOWN_MS = 60_000;
+
+export interface HybridEngineStatus {
+  mode: VoiceEngineMode;
+  activeBackend: ActiveVoiceBackend;
+  offlineRamState: OfflineRamState;
+  inFailover: boolean;
+  failoverReason: string | null;
+  geminiConfigured: boolean;
+  geminiModel: string;
+  isOnline: boolean;
+  sileroReady: boolean;
+  whisperReady: boolean;
+  voskReady: boolean;
+}
+
+export interface HybridStateMachineOptions {
+  stabilityCooldownMs?: number;
+  initialMode?: VoiceEngineMode;
+  initialIsOnline?: boolean;
+  onStatusChange?: (status: HybridEngineStatus) => void;
+  onUnloadOffline?: () => void;
+}
+
+/**
+ * Pure deterministic coordinator for Hybrid Voice mode transitions,
+ * lazy zero-RAM tracking, and 60s stability recovery cooldown.
+ */
+export class HybridVoiceStateMachine {
+  private status: HybridEngineStatus;
+  private readonly stabilityCooldownMs: number;
+  private stabilityTimer: ReturnType<typeof setTimeout> | null = null;
+  private onStatusChange?: (status: HybridEngineStatus) => void;
+  private onUnloadOffline?: () => void;
+
+  constructor(options?: HybridStateMachineOptions) {
+    this.stabilityCooldownMs =
+      options?.stabilityCooldownMs ?? DEFAULT_STABILITY_COOLDOWN_MS;
+    this.onStatusChange = options?.onStatusChange;
+    this.onUnloadOffline = options?.onUnloadOffline;
+
+    const initialIsOnline =
+      options?.initialIsOnline ??
+      (typeof navigator !== 'undefined' ? navigator.onLine : true);
+
+    this.status = {
+      mode: options?.initialMode ?? 'auto',
+      activeBackend: 'unconfigured',
+      offlineRamState: 'unloaded',
+      inFailover: false,
+      failoverReason: null,
+      geminiConfigured: false,
+      geminiModel: 'gemini-2.5-flash',
+      isOnline: initialIsOnline,
+      sileroReady: false,
+      whisperReady: false,
+      voskReady: false,
+    };
+
+    this.recomputeBackend();
+  }
+
+  public getStatus(): HybridEngineStatus {
+    return { ...this.status };
+  }
+
+  private getPreferredOfflineBackend(): ActiveVoiceBackend {
+    if (this.status.whisperReady) return 'offline-whisper';
+    if (this.status.voskReady) return 'offline-vosk';
+    return 'unconfigured';
+  }
+
+  private recomputeBackend(): void {
+    const prev = this.status.activeBackend;
+    let next: ActiveVoiceBackend;
+
+    if (this.status.mode === 'offline') {
+      next = this.getPreferredOfflineBackend();
+    } else if (this.status.mode === 'online') {
+      next = this.status.geminiConfigured ? 'online-gemini' : 'unconfigured';
+    } else {
+      // Auto mode: prefer Gemini online whenever configured, online, and not in failover
+      if (
+        this.status.geminiConfigured &&
+        this.status.isOnline &&
+        !this.status.inFailover
+      ) {
+        next = 'online-gemini';
+      } else {
+        const offline = this.getPreferredOfflineBackend();
+        if (offline !== 'unconfigured') {
+          next = offline;
+        } else if (this.status.geminiConfigured && this.status.isOnline) {
+          next = 'online-gemini';
+        } else {
+          next = 'unconfigured';
+        }
+      }
+    }
+
+    this.status.activeBackend = next;
+    if (prev !== next) {
+      this.emit();
+    }
+  }
+
+  private emit(): void {
+    this.onStatusChange?.(this.getStatus());
+  }
+
+  private cancelStabilityTimer(): void {
+    if (this.stabilityTimer !== null) {
+      clearTimeout(this.stabilityTimer);
+      this.stabilityTimer = null;
+    }
+  }
+
+  public shouldUseGemini(): boolean {
+    return this.status.activeBackend === 'online-gemini';
+  }
+
+  public updateConfig(
+    patch: Partial<{
+      mode: VoiceEngineMode;
+      geminiConfigured: boolean;
+      geminiModel: string;
+      isOnline: boolean;
+      sileroReady: boolean;
+      whisperReady: boolean;
+      voskReady: boolean;
+    }>,
+  ): void {
+    if (patch.mode !== undefined) {
+      this.status.mode = patch.mode;
+    }
+    if (patch.geminiConfigured !== undefined) {
+      this.status.geminiConfigured = patch.geminiConfigured;
+    }
+    if (patch.geminiModel !== undefined) {
+      this.status.geminiModel = patch.geminiModel;
+    }
+    if (patch.isOnline !== undefined) {
+      this.status.isOnline = patch.isOnline;
+    }
+    if (patch.sileroReady !== undefined) {
+      this.status.sileroReady = patch.sileroReady;
+    }
+    if (patch.whisperReady !== undefined) {
+      this.status.whisperReady = patch.whisperReady;
+    }
+    if (patch.voskReady !== undefined) {
+      this.status.voskReady = patch.voskReady;
+    }
+
+    if (this.status.mode === 'offline') {
+      this.cancelStabilityTimer();
+    } else if (this.status.mode === 'online') {
+      this.cancelStabilityTimer();
+      this.status.inFailover = false;
+      this.status.failoverReason = null;
+      if (this.status.offlineRamState !== 'unloaded') {
+        this.unloadOfflineNow();
+      }
+    } else if (
+      this.status.mode === 'auto' &&
+      this.status.geminiConfigured &&
+      this.status.isOnline &&
+      !this.status.inFailover &&
+      this.status.offlineRamState !== 'unloaded'
+    ) {
+      this.unloadOfflineNow();
+    }
+
+    this.recomputeBackend();
+    this.emit();
+  }
+
+  public setOfflineRamState(ramState: OfflineRamState): void {
+    if (this.status.offlineRamState !== ramState) {
+      this.status.offlineRamState = ramState;
+      this.emit();
+    }
+  }
+
+  public onGeminiSuccess(): void {
+    if (this.status.inFailover) {
+      this.status.inFailover = false;
+      this.status.failoverReason = null;
+      this.cancelStabilityTimer();
+      if (this.status.offlineRamState !== 'unloaded') {
+        this.unloadOfflineNow();
+      }
+      this.recomputeBackend();
+      this.emit();
+    }
+  }
+
+  public onGeminiFailure(
+    errorCode: string,
+    reason?: string,
+  ): { switchedToOffline: boolean } {
+    this.cancelStabilityTimer();
+
+    if (this.status.mode === 'online') {
+      this.status.failoverReason = reason || errorCode;
+      this.emit();
+      return { switchedToOffline: false };
+    }
+
+    this.status.inFailover = true;
+    this.status.failoverReason = reason || errorCode;
+    const offline = this.getPreferredOfflineBackend();
+    this.status.activeBackend = offline;
+    this.emit();
+    return { switchedToOffline: offline !== 'unconfigured' };
+  }
+
+  public onNetworkDrop(reason = 'Network unavailable'): void {
+    this.cancelStabilityTimer();
+    this.status.isOnline = false;
+    if (this.status.mode === 'auto' && this.status.geminiConfigured) {
+      this.status.inFailover = true;
+      this.status.failoverReason = reason;
+    }
+    this.recomputeBackend();
+    this.emit();
+  }
+
+  public onConnectionRecovered(): void {
+    this.status.isOnline = true;
+    this.cancelStabilityTimer();
+
+    if (
+      this.status.mode !== 'auto' ||
+      !this.status.inFailover ||
+      !this.status.geminiConfigured
+    ) {
+      this.recomputeBackend();
+      this.emit();
+      return;
+    }
+
+    this.stabilityTimer = setTimeout(() => {
+      this.stabilityTimer = null;
+      if (
+        this.status.mode === 'auto' &&
+        this.status.isOnline &&
+        this.status.geminiConfigured
+      ) {
+        this.status.inFailover = false;
+        this.status.failoverReason = null;
+        this.unloadOfflineNow();
+        this.recomputeBackend();
+        this.emit();
+      }
+    }, this.stabilityCooldownMs);
+    this.emit();
+  }
+
+  public unloadOfflineNow(): void {
+    this.onUnloadOffline?.();
+    this.status.offlineRamState = 'unloaded';
+  }
+
+  public dispose(): void {
+    this.cancelStabilityTimer();
+  }
+}
+
+export interface HybridStartContext {
+  wakeWord: string;
+  voskMode?: VoskRecognitionMode;
+  micSensitivity?: VoiceMicSensitivity;
+  deviceId?: string;
+  tags: StudyTag[];
+  getCommandContext: () => {
+    wakeStage: 'off' | 'standby' | 'awake';
+    activeTimer: {
+      status: 'idle' | 'running' | 'paused';
+      lectureName: string;
+      subject: string;
+      netMinutes: number;
+    };
+    tags: StudyTag[];
+    canUndoDiscard: boolean;
+  };
+}
+
+export type HybridEventCallback = (ev: {
+  type: 'status' | 'transcript' | 'partial' | 'level' | 'error' | 'model-progress' | 'command';
+  status?: 'off' | 'starting' | 'listening' | 'error';
+  locale?: string;
+  text?: string;
+  level?: number;
+  message?: string;
+  progress?: VoiceModelProgressPayload;
+  command?: VoiceCommand;
+}) => void;
+
+export class ElectronHybridVoiceController {
+  private readonly sm: HybridVoiceStateMachine;
+  private vad: SileroVadEngine | null = null;
+  private whisperWorker: Worker | null = null;
+  private whisperInitPromise: Promise<void> | null = null;
+  private whisperReqSeq = 0;
+  private pendingWhisper = new Map<
+    number,
+    { resolve: (text: string) => void }
+  >();
+
+  private hfModelRootUrl: string | null = null;
+  private ortBaseUrl: string | null = null;
+  private voskUrl: string | null = null;
+
+  private active = false;
+  private voskLegacyFallback = false;
+  private startSequence = 0;
+  private unsubProgress: (() => void) | null = null;
+  private healthInterval: ReturnType<typeof setInterval> | null = null;
+  private onlineHandler: (() => void) | null = null;
+  private offlineHandler: (() => void) | null = null;
+  private statusListeners = new Set<(status: HybridEngineStatus) => void>();
+  private lastFailoverToastAt = 0;
+  private onNotify?: (message: string, tone: 'info' | 'warning' | 'success') => void;
+
+  constructor() {
+    this.sm = new HybridVoiceStateMachine({
+      stabilityCooldownMs: DEFAULT_STABILITY_COOLDOWN_MS,
+      onStatusChange: (status) => {
+        for (const listener of this.statusListeners) {
+          listener(status);
+        }
+      },
+      onUnloadOffline: () => {
+        this.terminateOfflineDecoders();
+      },
+    });
+  }
+
+  public getSnapshot(): HybridEngineStatus {
+    return this.sm.getStatus();
+  }
+
+  public subscribeStatus(
+    cb: (status: HybridEngineStatus) => void,
+  ): () => void {
+    this.statusListeners.add(cb);
+    cb(this.sm.getStatus());
+    return () => {
+      this.statusListeners.delete(cb);
+    };
+  }
+
+  public setNotificationCallback(
+    cb: ((message: string, tone: 'info' | 'warning' | 'success') => void) | undefined,
+  ): void {
+    this.onNotify = cb;
+  }
+
+  public setEngineMode(mode: VoiceEngineMode): void {
+    this.sm.updateConfig({ mode });
+  }
+
+  public async refreshElectronState(): Promise<HybridEngineStatus> {
+    const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
+    if (!api) return this.sm.getStatus();
+
+    const [statuses, gemini] = await Promise.all([
+      api.voiceGetAllModelStatuses?.().catch(() => null),
+      api.voiceGetGeminiConfig?.().catch(() => null),
+    ]);
+
+    this.applyElectronMetadata(statuses, gemini);
+    return this.sm.getStatus();
+  }
+
+  private applyElectronMetadata(
+    statuses: AllVoiceModelsStatusPayload | null | undefined,
+    gemini:
+      | { configured: boolean; model: string }
+      | null
+      | undefined,
+  ): void {
+    const patch: Parameters<HybridVoiceStateMachine['updateConfig']>[0] = {
+      isOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
+    };
+    if (statuses) {
+      patch.sileroReady = Boolean(statuses.silero?.ready);
+      patch.whisperReady = Boolean(statuses.whisper?.ready);
+      patch.voskReady = Boolean(statuses.vosk?.ready);
+    }
+    if (gemini) {
+      patch.geminiConfigured = Boolean(gemini.configured);
+      patch.geminiModel = gemini.model || 'gemini-2.5-flash';
+    }
+    this.sm.updateConfig(patch);
+  }
+
+  public async start(
+    context: HybridStartContext,
+    onEvent: HybridEventCallback,
+  ): Promise<void> {
+    const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
+    if (!api?.voicePrepareHybridRuntime) {
+      onEvent({ type: 'error', message: 'Electron voice bridge unavailable.' });
+      return;
+    }
+
+    await this.stop({ preserveOfflineState: false });
+    const seq = ++this.startSequence;
+
+    onEvent({ type: 'status', status: 'starting', locale: 'hybrid' });
+
+    if (api.onVoiceModelProgress) {
+      this.unsubProgress = api.onVoiceModelProgress((progress) => {
+        if (seq !== this.startSequence) return;
+        onEvent({ type: 'model-progress', progress });
+      });
+    }
+
+    try {
+      const [prep, gemini] = await Promise.all([
+        api.voicePrepareHybridRuntime({ downloadSileroIfMissing: true }),
+        api.voiceGetGeminiConfig?.().catch(() => null),
+      ]);
+      if (seq !== this.startSequence) return;
+
+      this.applyElectronMetadata(prep.statuses, gemini);
+      this.hfModelRootUrl = prep.hfModelRootUrl ?? null;
+      this.ortBaseUrl = prep.ortBaseUrl ?? null;
+      this.voskUrl = prep.voskUrl ?? null;
+
+      // Graceful fallback if Silero VAD download fails (e.g. completely offline before first run)
+      if (!prep.ok || !prep.sileroUrl || !prep.ortBaseUrl) {
+        if (prep.voskUrl && prep.statuses?.vosk?.ready) {
+          this.voskLegacyFallback = true;
+          this.active = true;
+          await this.startLegacyVoskMic(context, prep.voskUrl, onEvent, seq);
+          return;
+        }
+        onEvent({
+          type: 'error',
+          message:
+            prep.error ||
+            'Connect briefly once so Lapwork can cache the 2.3 MB Silero VAD model.',
+        });
+        return;
+      }
+
+      const st = this.sm.getStatus();
+      if (st.activeBackend === 'unconfigured') {
+        const msg =
+          st.mode === 'online'
+            ? 'Online mode selected, but no Gemini API key is configured.'
+            : 'No voice decoder available. Add a Gemini API key or download Offline Whisper / Vosk in Settings -> Voice.';
+        onEvent({ type: 'error', message: msg });
+        return;
+      }
+
+      this.attachConnectivityWatchers();
+      this.active = true;
+
+      if (!this.vad) {
+        const { SileroVadEngine: Ctor } = await import('./sileroVadEngine');
+        if (seq !== this.startSequence) return;
+        this.vad = new Ctor();
+      }
+
+      await this.vad.start(prep.sileroUrl, prep.ortBaseUrl, {
+        getWakeStage: () => context.getCommandContext().wakeStage,
+        shouldSuppressInput: () => isSpeaking(),
+        onLevel: (level) => {
+          if (seq !== this.startSequence || !this.active) return;
+          onEvent({ type: 'level', level });
+        },
+        onSpeechStateChange: (isSpeech) => {
+          if (seq !== this.startSequence || !this.active) return;
+          if (isSpeech) {
+            onEvent({ type: 'partial', text: 'Listening...' });
+          }
+        },
+        onSpeechSegment: (segment) => {
+          if (seq !== this.startSequence || !this.active) return;
+          void this.handleSpeechSegment(segment, context, onEvent, seq);
+        },
+        onError: (_code, message) => {
+          if (seq !== this.startSequence) return;
+          onEvent({ type: 'error', message });
+        },
+      });
+
+      if (seq !== this.startSequence) {
+        await this.vad?.stop();
+        return;
+      }
+
+      onEvent({
+        type: 'status',
+        status: 'listening',
+        locale: this.sm.shouldUseGemini() ? 'gemini-audio' : 'offline-vad',
+      });
+    } catch (err: any) {
+      if (seq !== this.startSequence) return;
+      await this.stop();
+      onEvent({
+        type: 'error',
+        message: err?.message || 'Failed to start hybrid voice engine.',
+      });
+    }
+  }
+
+  private async startLegacyVoskMic(
+    context: HybridStartContext,
+    voskUrl: string,
+    onEvent: HybridEventCallback,
+    seq: number,
+  ): Promise<void> {
+    const mode = context.voskMode === 'open' ? 'open' : 'focused';
+    const grammarJson =
+      mode === 'focused'
+        ? buildVoskGrammar(context.wakeWord, context.tags)
+        : undefined;
+
+    await getVoskVoiceEngine().start(
+      {
+        modelUrl: voskUrl,
+        deviceId: context.deviceId,
+        mode,
+        grammarJson,
+        micSensitivity: context.micSensitivity,
+      },
+      {
+        onStatus: (status, locale) => {
+          if (seq !== this.startSequence) return;
+          onEvent({ type: 'status', status, locale });
+        },
+        onLevel: (level) => {
+          if (seq !== this.startSequence) return;
+          onEvent({ type: 'level', level });
+        },
+        onPartial: (text) => {
+          if (seq !== this.startSequence) return;
+          onEvent({ type: 'partial', text });
+        },
+        onResult: (text) => {
+          if (seq !== this.startSequence) return;
+          onEvent({ type: 'transcript', text });
+        },
+        onError: (message) => {
+          if (seq !== this.startSequence) return;
+          onEvent({ type: 'error', message });
+        },
+      },
+    );
+  }
+
+  private async handleSpeechSegment(
+    segment: CapturedSpeechSegment,
+    context: HybridStartContext,
+    onEvent: HybridEventCallback,
+    seq: number,
+  ): Promise<void> {
+    const cmdCtx = context.getCommandContext();
+
+    if (this.sm.shouldUseGemini()) {
+      onEvent({ type: 'partial', text: 'Understanding...' });
+      const res = await interpretWithGeminiBridge({
+        wavBase64: segment.wavBase64,
+        wakeWord: context.wakeWord,
+        wakeStage: cmdCtx.wakeStage === 'awake' ? 'awake' : 'standby',
+        activeTimer: cmdCtx.activeTimer,
+        tags: cmdCtx.tags.map((t) => ({ code: t.code, label: t.label })),
+        canUndoDiscard: cmdCtx.canUndoDiscard,
+      });
+
+      if (seq !== this.startSequence || !this.active) return;
+
+      if (res.ok && res.command) {
+        this.sm.onGeminiSuccess();
+        onEvent({
+          type: 'command',
+          command: res.command,
+          text: res.command.transcript || '',
+        });
+        return;
+      }
+
+      const fail = this.sm.onGeminiFailure(
+        res.errorCode || 'API_ERROR',
+        res.error || 'Gemini failed',
+      );
+      if (!fail.switchedToOffline) {
+        const msg =
+          res.errorCode === 'AUTH'
+            ? 'Gemini API key rejected (AUTH). Update key in Settings -> Voice.'
+            : res.error || 'Gemini online voice request failed.';
+        onEvent({ type: 'error', message: msg });
+        return;
+      }
+
+      const now = Date.now();
+      if (now - this.lastFailoverToastAt > 30_000) {
+        this.lastFailoverToastAt = now;
+        const notice =
+          res.errorCode === 'QUOTA'
+            ? 'Gemini quota reached — switched seamlessly to Offline backup'
+            : res.errorCode === 'AUTH'
+              ? 'Gemini key invalid — switched seamlessly to Offline backup'
+              : 'Network unstable — switched cleanly to Offline backup';
+        this.onNotify?.(notice, 'info');
+      }
+      // Fall through cleanly and replay the EXACT captured PCM clip offline!
+    }
+
+    onEvent({ type: 'partial', text: 'Transcribing offline...' });
+    const text = await this.transcribeOffline(segment.pcm16k, context);
+    if (seq !== this.startSequence || !this.active) return;
+
+    if (text) {
+      onEvent({ type: 'transcript', text });
+    } else {
+      onEvent({ type: 'partial', text: '' });
+    }
+  }
+
+  private async transcribeOffline(
+    pcm16k: Float32Array,
+    context: HybridStartContext,
+  ): Promise<string> {
+    // Refresh disk availability if user just downloaded Whisper/Vosk while idle
+    await this.refreshElectronRuntimeUrlsIfNeeded();
+
+    const st = this.sm.getStatus();
+    if (st.whisperReady && this.hfModelRootUrl && this.ortBaseUrl) {
+      try {
+        await this.ensureWhisperWorkerReady(
+          this.hfModelRootUrl,
+          this.ortBaseUrl,
+        );
+        return await this.runWhisperTranscribe(pcm16k);
+      } catch {
+        // If Whisper fails, try Vosk secondary backup if present
+      }
+    }
+
+    if (st.voskReady && this.voskUrl) {
+      try {
+        this.sm.setOfflineRamState('loaded');
+        const mode = context.voskMode === 'open' ? 'open' : 'focused';
+        const grammarJson =
+          mode === 'focused'
+            ? buildVoskGrammar(context.wakeWord, context.tags)
+            : undefined;
+        return await transcribePcm16kWithVosk(
+          this.voskUrl,
+          pcm16k,
+          grammarJson,
+        );
+      } catch {
+        return '';
+      }
+    }
+
+    return '';
+  }
+
+  private async refreshElectronRuntimeUrlsIfNeeded(): Promise<void> {
+    const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
+    if (!api?.voicePrepareHybridRuntime) return;
+    if (this.hfModelRootUrl && this.ortBaseUrl && this.voskUrl) return;
+
+    try {
+      const prep = await api.voicePrepareHybridRuntime({
+        downloadSileroIfMissing: false,
+      });
+      if (prep.ok) {
+        this.hfModelRootUrl = prep.hfModelRootUrl ?? null;
+        this.ortBaseUrl = prep.ortBaseUrl ?? null;
+        this.voskUrl = prep.voskUrl ?? null;
+        this.applyElectronMetadata(prep.statuses, null);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private async ensureWhisperWorkerReady(
+    hfModelRootUrl: string,
+    ortBaseUrl: string,
+  ): Promise<void> {
+    if (this.whisperWorker && this.whisperInitPromise) {
+      return this.whisperInitPromise;
+    }
+
+    this.sm.setOfflineRamState('loading');
+    const worker = new Worker(
+      new URL('./offlineWhisperWorker.ts', import.meta.url),
+      { type: 'module' },
+    );
+    this.whisperWorker = worker;
+
+    this.whisperInitPromise = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error('Offline Whisper worker initialization timed out.'));
+      }, 45_000);
+
+      worker.onmessage = (event: MessageEvent<any>) => {
+        const msg = event.data;
+        if (!msg) return;
+        if (msg.type === 'ready') {
+          clearTimeout(timer);
+          this.sm.setOfflineRamState('loaded');
+          resolve();
+          return;
+        }
+        if (msg.type === 'error') {
+          clearTimeout(timer);
+          reject(new Error(msg.message || 'Offline Whisper failed to load.'));
+          return;
+        }
+        if (msg.type === 'result') {
+          const entry = this.pendingWhisper.get(msg.id);
+          if (entry) {
+            this.pendingWhisper.delete(msg.id);
+            entry.resolve(typeof msg.text === 'string' ? msg.text.trim() : '');
+          }
+        }
+      };
+
+      worker.onerror = (err) => {
+        clearTimeout(timer);
+        reject(new Error(err?.message || 'Offline Whisper worker error.'));
+      };
+
+      worker.postMessage({
+        type: 'init',
+        hfModelRootUrl,
+        ortBaseUrl,
+      });
+    }).catch((err) => {
+      this.terminateOfflineDecoders();
+      throw err;
+    });
+
+    return this.whisperInitPromise;
+  }
+
+  private async runWhisperTranscribe(pcm16k: Float32Array): Promise<string> {
+    const worker = this.whisperWorker;
+    if (!worker) return '';
+    const id = ++this.whisperReqSeq;
+
+    // Copy Float32Array before transferring buffer so caller owns no dangling view
+    const copy = new Float32Array(pcm16k);
+    return new Promise<string>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingWhisper.delete(id);
+        resolve('');
+      }, 15_000);
+
+      this.pendingWhisper.set(id, {
+        resolve: (text) => {
+          clearTimeout(timer);
+          resolve(text);
+        },
+      });
+
+      worker.postMessage(
+        { type: 'transcribe', id, pcm16k: copy },
+        [copy.buffer],
+      );
+    });
+  }
+
+  private terminateOfflineDecoders(): void {
+    for (const [, entry] of this.pendingWhisper) {
+      entry.resolve('');
+    }
+    this.pendingWhisper.clear();
+
+    if (this.whisperWorker) {
+      try {
+        this.whisperWorker.postMessage({ type: 'dispose' });
+      } catch {}
+      try {
+        this.whisperWorker.terminate();
+      } catch {}
+      this.whisperWorker = null;
+    }
+    this.whisperInitPromise = null;
+    releaseCachedVoskModel();
+  }
+
+  private attachConnectivityWatchers(): void {
+    this.detachConnectivityWatchers();
+    if (typeof window === 'undefined') return;
+
+    this.onlineHandler = () => {
+      void this.probeAndScheduleRecovery();
+    };
+    this.offlineHandler = () => {
+      this.sm.onNetworkDrop('Internet disconnected');
+    };
+    window.addEventListener('online', this.onlineHandler);
+    window.addEventListener('offline', this.offlineHandler);
+
+    this.healthInterval = setInterval(() => {
+      const st = this.sm.getStatus();
+      if (
+        st.mode === 'auto' &&
+        st.inFailover &&
+        st.geminiConfigured &&
+        navigator.onLine
+      ) {
+        void this.probeAndScheduleRecovery();
+      }
+    }, 60_000);
+  }
+
+  private async probeAndScheduleRecovery(): Promise<void> {
+    const st = this.sm.getStatus();
+    if (st.mode !== 'auto' || !st.geminiConfigured) return;
+    if (!st.inFailover) return;
+
+    const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
+    if (!api?.voiceTestGeminiKey) return;
+
+    try {
+      const res = await api.voiceTestGeminiKey();
+      if (res.ok) {
+        this.sm.onConnectionRecovered();
+      } else {
+        this.sm.onGeminiFailure(res.errorCode || 'API_ERROR', res.error);
+      }
+    } catch {
+      this.sm.onNetworkDrop('Connectivity probe failed');
+    }
+  }
+
+  private detachConnectivityWatchers(): void {
+    if (typeof window !== 'undefined') {
+      if (this.onlineHandler) {
+        window.removeEventListener('online', this.onlineHandler);
+        this.onlineHandler = null;
+      }
+      if (this.offlineHandler) {
+        window.removeEventListener('offline', this.offlineHandler);
+        this.offlineHandler = null;
+      }
+    }
+    if (this.healthInterval !== null) {
+      clearInterval(this.healthInterval);
+      this.healthInterval = null;
+    }
+  }
+
+  public async stop(_options?: { preserveOfflineState?: boolean }): Promise<void> {
+    this.startSequence += 1;
+    this.active = false;
+
+    if (this.unsubProgress) {
+      try {
+        this.unsubProgress();
+      } catch {}
+      this.unsubProgress = null;
+    }
+
+    this.detachConnectivityWatchers();
+    this.sm.dispose();
+
+    if (this.voskLegacyFallback) {
+      this.voskLegacyFallback = false;
+      await getVoskVoiceEngine().stop();
+    }
+
+    await this.vad?.stop(true);
+    this.sm.unloadOfflineNow();
+  }
+}
+
+const singletonHybridController = new ElectronHybridVoiceController();
+
+export function getHybridVoiceController(): ElectronHybridVoiceController {
+  return singletonHybridController;
+}

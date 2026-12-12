@@ -10,7 +10,22 @@ const pkg = JSON.parse(
 ) as { version?: string };
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [
+    react(),
+    {
+      name: 'strip-unused-ort-wasm-assets',
+      generateBundle(_options, bundle) {
+        // ORT WASM runtime is explicitly served from Electron extraResources over
+        // local loopback (http://127.0.0.1:<port>/ort-wasm/), so strip the huge
+        // auto-emitted 55MB+ .asyncify/.jsep .wasm copies from dist/assets.
+        for (const fileName of Object.keys(bundle)) {
+          if (/ort-wasm-.*\.wasm$/.test(fileName)) {
+            delete bundle[fileName];
+          }
+        }
+      },
+    },
+  ],
   define: {
     __APP_VERSION__: JSON.stringify(pkg.version || '3.0.0'),
   },

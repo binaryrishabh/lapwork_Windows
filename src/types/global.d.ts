@@ -32,6 +32,7 @@ export interface VoiceEngineEventPayload {
 }
 
 export interface VoiceModelProgressPayload {
+  target?: 'silero' | 'whisper' | 'vosk';
   stage: 'downloading' | 'preparing' | 'ready';
   percent: number;
   downloadedMb: number;
@@ -42,6 +43,41 @@ export interface VoiceModelStatusPayload {
   ready: boolean;
   modelName: string;
   sizeMb: number;
+}
+
+export interface AllVoiceModelsStatusPayload {
+  silero: VoiceModelStatusPayload;
+  whisper: VoiceModelStatusPayload;
+  vosk: VoiceModelStatusPayload;
+}
+
+export interface GeminiConfigPayload {
+  configured: boolean;
+  maskedKey: string;
+  model: string;
+  encryptionAvailable: boolean;
+}
+
+export type GeminiErrorCode =
+  | 'NO_KEY'
+  | 'AUTH'
+  | 'QUOTA'
+  | 'TIMEOUT'
+  | 'NETWORK'
+  | 'API_ERROR';
+
+export interface GeminiInterpretRequestPayload {
+  wavBase64: string;
+  wakeWord: string;
+  wakeStage: 'standby' | 'awake';
+  activeTimer: {
+    status: 'idle' | 'running' | 'paused';
+    lectureName: string;
+    subject: string;
+    netMinutes: number;
+  };
+  tags: Array<{ code: string; label: string }>;
+  canUndoDiscard?: boolean;
 }
 
 export interface PresenceModelProgressPayload {
@@ -207,6 +243,57 @@ export interface ElectronAPI {
   onVoiceModelProgress: (
     callback: (progress: VoiceModelProgressPayload) => void,
   ) => () => void;
+  voiceGetAllModelStatuses: () => Promise<AllVoiceModelsStatusPayload>;
+  voicePrepareSilero: () => Promise<{
+    ok: boolean;
+    sileroUrl?: string | null;
+    error?: string;
+    statuses: AllVoiceModelsStatusPayload;
+  }>;
+  voiceDeleteSilero: () => Promise<{ success: boolean; error?: string }>;
+  voicePrepareWhisper: () => Promise<{
+    ok: boolean;
+    hfModelRootUrl?: string | null;
+    ortBaseUrl?: string | null;
+    error?: string;
+    statuses: AllVoiceModelsStatusPayload;
+  }>;
+  voiceDeleteWhisper: () => Promise<{ success: boolean; error?: string }>;
+  voicePrepareHybridRuntime: (options?: {
+    downloadSileroIfMissing?: boolean;
+  }) => Promise<{
+    ok: boolean;
+    baseUrl?: string;
+    sileroUrl?: string | null;
+    ortBaseUrl?: string | null;
+    hfModelRootUrl?: string | null;
+    voskUrl?: string | null;
+    error?: string;
+    statuses: AllVoiceModelsStatusPayload;
+  }>;
+  voiceGetGeminiConfig: () => Promise<GeminiConfigPayload>;
+  voiceSetGeminiConfig: (options: {
+    apiKey?: string;
+    model?: string;
+  }) => Promise<GeminiConfigPayload>;
+  voiceClearGeminiKey: () => Promise<GeminiConfigPayload>;
+  voiceTestGeminiKey: (options?: {
+    apiKey?: string;
+    model?: string;
+  }) => Promise<{
+    ok: boolean;
+    latencyMs?: number;
+    model: string;
+    errorCode?: GeminiErrorCode;
+    error?: string;
+  }>;
+  voiceGeminiInterpret: (req: GeminiInterpretRequestPayload) => Promise<{
+    ok: boolean;
+    rawText?: string;
+    latencyMs?: number;
+    errorCode?: GeminiErrorCode;
+    error?: string;
+  }>;
 
   presenceGetModelStatus: () => Promise<PresenceModelStatusPayload>;
   presencePrepareModel: () => Promise<{

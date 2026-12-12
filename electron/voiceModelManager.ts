@@ -1,22 +1,74 @@
 import { app } from "electron";
-import { execFile } from "child_process";
 import fs from "fs";
+import path from "path";
 import http from "http";
 import https from "https";
-import path from "path";
+import { execFile } from "child_process";
 import { promisify } from "util";
 
 const execFileAsync = promisify(execFile);
 
-export const VOSK_MODEL_NAME = "vosk-model-small-en-in-0.4";
-export const VOSK_MODEL_ARCHIVE_NAME = `${VOSK_MODEL_NAME}.tar.gz`;
-export const VOSK_MODEL_ZIP_URL =
-  "https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip";
+export const VOSK_MODEL_ID = "vosk-model-small-en-in-0.4";
+export const VOSK_MODEL_ARCHIVE = `${VOSK_MODEL_ID}.tar.gz`;
+export const VOSK_MODEL_URL = `https://alphacephei.com/vosk/models/${VOSK_MODEL_ID}.zip`;
+const MIN_VALID_VOSK_BYTES = 10 * 1024 * 1024;
 
-const MIN_VALID_MODEL_BYTES = 10 * 1024 * 1024; // 10 MB sanity floor
+export const SILERO_MODEL_FILE = "silero_vad_v5.onnx";
+export const SILERO_PRIMARY_URL =
+  "https://cdn.jsdelivr.net/npm/@ricky0123/vad-web@0.0.22/dist/silero_vad_v5.onnx";
+export const SILERO_FALLBACK_URL =
+  "https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx";
+const MIN_VALID_SILERO_BYTES = 500 * 1024;
+
+export const WHISPER_MODEL_ID = "onnx-community/whisper-base.en";
+const WHISPER_HF_BASE =
+  "https://huggingface.co/onnx-community/whisper-base.en/resolve/main";
+
+interface WhisperManifestEntry {
+  relPath: string;
+  approxBytes: number;
+  minBytes: number;
+}
+
+const WHISPER_FILES: WhisperManifestEntry[] = [
+  { relPath: "config.json", approxBytes: 2197, minBytes: 200 },
+  { relPath: "generation_config.json", approxBytes: 1556, minBytes: 100 },
+  { relPath: "preprocessor_config.json", approxBytes: 339, minBytes: 50 },
+  { relPath: "tokenizer.json", approxBytes: 2405679, minBytes: 500000 },
+  { relPath: "tokenizer_config.json", approxBytes: 282662, minBytes: 10000 },
+  { relPath: "vocab.json", approxBytes: 999186, minBytes: 100000 },
+  { relPath: "added_tokens.json", approxBytes: 34604, minBytes: 1000 },
+  { relPath: "normalizer.json", approxBytes: 52666, minBytes: 1000 },
+  { relPath: "special_tokens_map.json", approxBytes: 2173, minBytes: 100 },
+  {
+    relPath: "onnx/encoder_model_quantized.onnx",
+    approxBytes: 23201320,
+    minBytes: 5 * 1024 * 1024,
+  },
+  {
+    relPath: "onnx/decoder_model_merged_quantized.onnx",
+    approxBytes: 53692803,
+    minBytes: 10 * 1024 * 1024,
+  },
+];
+
+const WHISPER_TOTAL_APPROX_BYTES = WHISPER_FILES.reduce(
+  (sum, entry) => sum + entry.approxBytes,
+  0,
+);
+
+const ALLOWED_ORT_FILES = new Set([
+  "ort-wasm-simd-threaded.mjs",
+  "ort-wasm-simd-threaded.wasm",
+]);
+
+const MAX_REDIRECTS = 8;
 const PREFERRED_MODEL_PORT = 47831;
 
+export type VoiceModelTarget = "silero" | "whisper" | "vosk";
+
 export interface VoiceModelProgress {
+  target?: VoiceModelTarget;
   stage: "downloading" | "preparing" | "ready";
   percent: number;
   downloadedMb: number;
@@ -29,329 +81,633 @@ export interface VoiceModelStatus {
   sizeMb: number;
 }
 
-let inFlightPrepare: Promise<string> | null = null;
-let modelHttpServer: http.Server | null = null;
-let modelHttpPort: number | null = null;
+export interface AllVoiceModelsStatus {
+  silero: { ready: boolean; modelName: string; sizeMb: number };
+  whisper: { ready: boolean; modelName: string; sizeMb: number };
+  vosk: { ready: boolean; modelName: string; sizeMb: number };
+}
 
-export function getModelsDir(): string {
+let modelServer: http.Server | null = null;
+let modelServerPort: number | null = null;
+let serverStartPromise: Promise<string> | null = null;
+let prepareVoskPromise: Promise<string> | null = null;
+let prepareSileroPromise: Promise<string> | null = null;
+let prepareWhisperPromise: Promise<string> | null = null;
+
+function getModelsDir(): string {
   return path.join(app.getPath("userData"), "voice-models");
 }
 
-export function getModelArchivePath(): string {
-  return path.join(getModelsDir(), VOSK_MODEL_ARCHIVE_NAME);
+function getArchivePath(): string {
+  return path.join(getModelsDir(), VOSK_MODEL_ARCHIVE);
+}
+
+function getSileroPath(): string {
+  return path.join(getModelsDir(), SILERO_MODEL_FILE);
+}
+
+function getWhisperRootDir(): string {
+  return path.join(getModelsDir(), "whisper");
+}
+
+function getWhisperModelDir(): string {
+  return path.join(getWhisperRootDir(), "onnx-community", "whisper-base.en");
+}
+
+function resolveOrtWasmDir(): string | null {
+  const candidates = [
+    path.join(process.resourcesPath || "", "ort-wasm"),
+    path.join(app.getAppPath(), "node_modules", "onnxruntime-web", "dist"),
+    path.resolve(__dirname, "..", "node_modules", "onnxruntime-web", "dist"),
+    path.resolve(process.cwd(), "node_modules", "onnxruntime-web", "dist"),
+  ];
+  for (const dir of candidates) {
+    try {
+      if (
+        dir &&
+        fs.existsSync(path.join(dir, "ort-wasm-simd-threaded.wasm")) &&
+        fs.existsSync(path.join(dir, "ort-wasm-simd-threaded.mjs"))
+      ) {
+        return dir;
+      }
+    } catch {
+      // keep searching
+    }
+  }
+  return null;
+}
+
+function toMb(bytes: number): number {
+  return Math.round((bytes / (1024 * 1024)) * 10) / 10;
+}
+
+function safeUnlink(filePath: string): void {
+  try {
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function safeRmDir(dirPath: string): void {
+  try {
+    if (fs.existsSync(dirPath)) {
+      fs.rmSync(dirPath, { recursive: true, force: true });
+    }
+  } catch {
+    // ignore
+  }
 }
 
 export function getModelStatus(): VoiceModelStatus {
-  const archivePath = getModelArchivePath();
+  const archivePath = getArchivePath();
   try {
-    const stat = fs.statSync(archivePath);
-    if (stat.isFile() && stat.size >= MIN_VALID_MODEL_BYTES) {
-      return {
-        ready: true,
-        modelName: VOSK_MODEL_NAME,
-        sizeMb: Math.round((stat.size / (1024 * 1024)) * 10) / 10,
-      };
+    if (fs.existsSync(archivePath)) {
+      const stat = fs.statSync(archivePath);
+      if (stat.isFile() && stat.size >= MIN_VALID_VOSK_BYTES) {
+        return {
+          ready: true,
+          modelName: VOSK_MODEL_ID,
+          sizeMb: toMb(stat.size),
+        };
+      }
     }
   } catch {
-    // Model not downloaded yet
+    // ignore
   }
   return {
     ready: false,
-    modelName: VOSK_MODEL_NAME,
+    modelName: VOSK_MODEL_ID,
     sizeMb: 0,
   };
 }
 
-function resolveTarExecutable(): string {
-  if (process.platform === "win32" && process.env.SystemRoot) {
-    const sysTar = path.join(process.env.SystemRoot, "System32", "tar.exe");
-    if (fs.existsSync(sysTar)) return sysTar;
+export function getSileroStatus(): VoiceModelStatus {
+  const filePath = getSileroPath();
+  try {
+    if (fs.existsSync(filePath)) {
+      const stat = fs.statSync(filePath);
+      if (stat.isFile() && stat.size >= MIN_VALID_SILERO_BYTES) {
+        return {
+          ready: true,
+          modelName: SILERO_MODEL_FILE,
+          sizeMb: toMb(stat.size),
+        };
+      }
+    }
+  } catch {
+    // ignore
   }
-  return process.platform === "win32" ? "tar.exe" : "tar";
+  return {
+    ready: false,
+    modelName: SILERO_MODEL_FILE,
+    sizeMb: 0,
+  };
+}
+
+export function getWhisperStatus(): VoiceModelStatus {
+  const baseDir = getWhisperModelDir();
+  try {
+    let totalBytes = 0;
+    for (const entry of WHISPER_FILES) {
+      const full = path.join(baseDir, entry.relPath);
+      if (!fs.existsSync(full)) {
+        return { ready: false, modelName: WHISPER_MODEL_ID, sizeMb: 0 };
+      }
+      const stat = fs.statSync(full);
+      if (!stat.isFile() || stat.size < entry.minBytes) {
+        return { ready: false, modelName: WHISPER_MODEL_ID, sizeMb: 0 };
+      }
+      totalBytes += stat.size;
+    }
+    return {
+      ready: true,
+      modelName: WHISPER_MODEL_ID,
+      sizeMb: toMb(totalBytes),
+    };
+  } catch {
+    return {
+      ready: false,
+      modelName: WHISPER_MODEL_ID,
+      sizeMb: 0,
+    };
+  }
+}
+
+export function getAllVoiceModelStatuses(): AllVoiceModelsStatus {
+  return {
+    silero: getSileroStatus(),
+    whisper: getWhisperStatus(),
+    vosk: getModelStatus(),
+  };
 }
 
 function downloadFileWithRedirects(
   urlStr: string,
   destPath: string,
-  onProgress: (downloadedBytes: number, totalBytes: number) => void,
-  maxHops = 6,
+  onBytes: (downloadedBytes: number, totalBytes: number) => void,
+  redirectCount = 0,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
-    const visit = (currentUrl: string, hopsRemaining: number) => {
-      let parsed: URL;
-      try {
-        parsed = new URL(currentUrl);
-      } catch (err) {
-        reject(err);
-        return;
-      }
+    if (redirectCount > MAX_REDIRECTS) {
+      reject(new Error("Too many redirects while downloading model."));
+      return;
+    }
 
-      const transport = parsed.protocol === "http:" ? http : https;
-      const req = transport.get(
-        parsed,
-        {
-          headers: {
-            "User-Agent": "Lapwork-Desktop-VoskModelDownloader",
-          },
-          timeout: 30_000,
+    const client = urlStr.startsWith("https:") ? https : http;
+    const req = client.get(
+      urlStr,
+      {
+        headers: {
+          "User-Agent": "Lapwork-Desktop-Voice/3.4.1",
         },
-        (res) => {
-          const code = res.statusCode ?? 0;
-          if (
-            (code === 301 ||
-              code === 302 ||
-              code === 303 ||
-              code === 307 ||
-              code === 308) &&
-            res.headers.location
-          ) {
-            res.resume();
-            if (hopsRemaining <= 0) {
-              reject(new Error("Too many redirects while downloading voice model"));
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+
+        if (
+          status >= 300 &&
+          status < 400 &&
+          typeof res.headers.location === "string"
+        ) {
+          res.resume();
+          const nextUrl = new URL(res.headers.location, urlStr).toString();
+          downloadFileWithRedirects(
+            nextUrl,
+            destPath,
+            onBytes,
+            redirectCount + 1,
+          )
+            .then(resolve)
+            .catch(reject);
+          return;
+        }
+
+        if (status !== 200) {
+          res.resume();
+          reject(new Error(`Download failed with HTTP ${status} (${urlStr})`));
+          return;
+        }
+
+        const totalBytes = Number(res.headers["content-length"] ?? 0) || 0;
+        let downloadedBytes = 0;
+
+        fs.mkdirSync(path.dirname(destPath), { recursive: true });
+        const out = fs.createWriteStream(destPath);
+        let settled = false;
+
+        const fail = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          try {
+            out.close();
+          } catch {}
+          safeUnlink(destPath);
+          reject(err);
+        };
+
+        res.on("data", (chunk: Buffer) => {
+          downloadedBytes += chunk.length;
+          onBytes(downloadedBytes, totalBytes);
+        });
+
+        res.on("error", (err) => fail(err));
+        out.on("error", (err) => fail(err));
+
+        out.on("finish", () => {
+          out.close((closeErr) => {
+            if (closeErr) {
+              fail(closeErr);
               return;
             }
-            const nextUrl = new URL(res.headers.location, parsed).toString();
-            visit(nextUrl, hopsRemaining - 1);
-            return;
-          }
-
-          if (code < 200 || code >= 300) {
-            res.resume();
-            reject(new Error(`HTTP ${code} downloading en-IN speech model`));
-            return;
-          }
-
-          const totalBytes = Number(res.headers["content-length"] || 0);
-          let downloadedBytes = 0;
-          let lastEmitMs = 0;
-
-          const out = fs.createWriteStream(destPath);
-          let settled = false;
-
-          const fail = (err: Error) => {
-            if (settled) return;
-            settled = true;
-            try {
-              out.close();
-            } catch {}
-            reject(err);
-          };
-
-          res.on("data", (chunk: Buffer) => {
-            downloadedBytes += chunk.length;
-            const now = Date.now();
-            if (now - lastEmitMs >= 120) {
-              lastEmitMs = now;
-              onProgress(downloadedBytes, totalBytes);
+            if (!settled) {
+              settled = true;
+              resolve();
             }
           });
+        });
 
-          res.on("error", fail);
-          out.on("error", fail);
+        res.pipe(out);
+      },
+    );
 
-          out.on("finish", () => {
-            if (settled) return;
-            settled = true;
-            onProgress(downloadedBytes, totalBytes || downloadedBytes);
-            resolve();
-          });
+    req.setTimeout(90_000, () => {
+      req.destroy(new Error("Download timed out."));
+    });
 
-          res.pipe(out);
-        },
-      );
-
-      req.on("timeout", () => {
-        req.destroy(new Error("Timed out downloading en-IN speech model"));
-      });
-      req.on("error", reject);
-    };
-
-    visit(urlStr, maxHops);
+    req.on("error", (err) => {
+      safeUnlink(destPath);
+      reject(err);
+    });
   });
 }
 
-function findModelRootName(extractDir: string): string {
-  const entries = fs.readdirSync(extractDir, { withFileTypes: true });
-  const dirs = entries.filter((e) => e.isDirectory());
+async function repackZipToTarGz(
+  zipPath: string,
+  tarGzPath: string,
+  extractDir: string,
+): Promise<void> {
+  safeRmDir(extractDir);
+  fs.mkdirSync(extractDir, { recursive: true });
 
-  // Official alphacephei archives unpack into a single folder (vosk-model-small-en-in-0.4)
-  if (dirs.length === 1 && entries.length === 1) {
-    return dirs[0].name;
+  await execFileAsync(
+    "tar.exe",
+    ["-xf", zipPath, "-C", extractDir],
+    { timeout: 120_000, windowsHide: true },
+  );
+
+  const entries = fs.readdirSync(extractDir);
+  if (entries.length === 0) {
+    throw new Error("Extracted model zip directory was empty.");
   }
 
-  // Fallback: wrap loose root files inside MODEL_NAME folder so Vosk's stripFirstComponent=true works cleanly
-  const wrappedDir = path.join(extractDir, VOSK_MODEL_NAME);
-  fs.mkdirSync(wrappedDir, { recursive: true });
-  for (const entry of entries) {
-    if (entry.name === VOSK_MODEL_NAME) continue;
-    fs.renameSync(
-      path.join(extractDir, entry.name),
-      path.join(wrappedDir, entry.name),
-    );
+  const folderName = entries.includes(VOSK_MODEL_ID) ? VOSK_MODEL_ID : entries[0];
+  const extractedModelDir = path.join(extractDir, folderName);
+  if (
+    !fs.existsSync(extractedModelDir) ||
+    !fs.statSync(extractedModelDir).isDirectory()
+  ) {
+    throw new Error("Model directory missing after extraction.");
   }
-  return VOSK_MODEL_NAME;
+
+  const tmpTar = `${tarGzPath}.tmp`;
+  safeUnlink(tmpTar);
+
+  await execFileAsync(
+    "tar.exe",
+    ["-czf", tmpTar, "-C", extractDir, folderName],
+    { timeout: 120_000, windowsHide: true },
+  );
+
+  const stat = fs.statSync(tmpTar);
+  if (stat.size < MIN_VALID_VOSK_BYTES) {
+    safeUnlink(tmpTar);
+    throw new Error("Repacked Vosk model archive is unexpectedly small.");
+  }
+
+  safeUnlink(tarGzPath);
+  fs.renameSync(tmpTar, tarGzPath);
 }
 
 export async function ensureModelReady(
   onProgress?: (progress: VoiceModelProgress) => void,
 ): Promise<string> {
   const existing = getModelStatus();
+  const archivePath = getArchivePath();
   if (existing.ready) {
     onProgress?.({
+      target: "vosk",
       stage: "ready",
       percent: 100,
       downloadedMb: existing.sizeMb,
       totalMb: existing.sizeMb,
     });
-    return getModelArchivePath();
+    return archivePath;
   }
 
-  if (inFlightPrepare) {
-    return inFlightPrepare;
+  if (prepareVoskPromise) {
+    return prepareVoskPromise;
   }
 
-  inFlightPrepare = (async () => {
+  prepareVoskPromise = (async () => {
     const modelsDir = getModelsDir();
     fs.mkdirSync(modelsDir, { recursive: true });
 
-    const archivePath = getModelArchivePath();
-    const tmpWorkDir = path.join(modelsDir, `.tmp-${Date.now()}`);
-    const zipPath = path.join(tmpWorkDir, `${VOSK_MODEL_NAME}.zip`);
-    const extractDir = path.join(tmpWorkDir, "extracted");
-    const tmpTarGz = path.join(modelsDir, `${VOSK_MODEL_ARCHIVE_NAME}.tmp`);
+    const tmpZip = path.join(modelsDir, `${VOSK_MODEL_ID}.zip.tmp`);
+    const extractDir = path.join(modelsDir, `${VOSK_MODEL_ID}.extract`);
+    safeUnlink(tmpZip);
+    safeRmDir(extractDir);
 
-    fs.mkdirSync(extractDir, { recursive: true });
-
+    let lastEmitAt = 0;
     try {
-      let lastKnownTotalMb = 36;
-      onProgress?.({
-        stage: "downloading",
-        percent: 0,
-        downloadedMb: 0,
-        totalMb: lastKnownTotalMb,
-      });
-
       await downloadFileWithRedirects(
-        VOSK_MODEL_ZIP_URL,
-        zipPath,
-        (downloadedBytes, totalBytes) => {
-          const downloadedMb =
-            Math.round((downloadedBytes / (1024 * 1024)) * 10) / 10;
-          const totalMb =
-            totalBytes > 0
-              ? Math.round((totalBytes / (1024 * 1024)) * 10) / 10
-              : Math.max(36, Math.ceil(downloadedMb));
-          lastKnownTotalMb = totalMb;
-          const rawPct =
-            totalBytes > 0
-              ? Math.round((downloadedBytes / totalBytes) * 85)
-              : Math.min(80, Math.round((downloadedMb / 36) * 80));
+        VOSK_MODEL_URL,
+        tmpZip,
+        (downloaded, total) => {
+          const now = Date.now();
+          if (now - lastEmitAt < 180 && downloaded < total) return;
+          lastEmitAt = now;
+          const totalBytes = total > 0 ? total : 36 * 1024 * 1024;
+          const percent = Math.min(
+            90,
+            Math.max(1, Math.round((downloaded / totalBytes) * 90)),
+          );
           onProgress?.({
+            target: "vosk",
             stage: "downloading",
-            percent: Math.max(1, Math.min(85, rawPct)),
-            downloadedMb,
-            totalMb,
+            percent,
+            downloadedMb: toMb(downloaded),
+            totalMb: toMb(totalBytes),
           });
         },
       );
 
-      const zipStat = fs.statSync(zipPath);
-      if (!zipStat.isFile() || zipStat.size < MIN_VALID_MODEL_BYTES) {
-        throw new Error(
-          `Downloaded model archive is incomplete (${zipStat.size} bytes)`,
-        );
-      }
-
       onProgress?.({
+        target: "vosk",
         stage: "preparing",
-        percent: 90,
-        downloadedMb: lastKnownTotalMb,
-        totalMb: lastKnownTotalMb,
+        percent: 94,
+        downloadedMb: toMb(fs.statSync(tmpZip).size),
+        totalMb: toMb(fs.statSync(tmpZip).size),
       });
 
-      const tarExe = resolveTarExecutable();
-      await execFileAsync(tarExe, ["-xf", zipPath, "-C", extractDir], {
-        windowsHide: true,
-        timeout: 120_000,
-      });
+      await repackZipToTarGz(tmpZip, archivePath, extractDir);
 
-      const topFolder = findModelRootName(extractDir);
+      const finalStatus = getModelStatus();
+      if (!finalStatus.ready) {
+        throw new Error("Prepared Vosk model failed verification.");
+      }
 
       onProgress?.({
-        stage: "preparing",
-        percent: 95,
-        downloadedMb: lastKnownTotalMb,
-        totalMb: lastKnownTotalMb,
-      });
-
-      if (fs.existsSync(tmpTarGz)) {
-        fs.unlinkSync(tmpTarGz);
-      }
-
-      await execFileAsync(
-        tarExe,
-        ["-czf", tmpTarGz, "-C", extractDir, topFolder],
-        {
-          windowsHide: true,
-          timeout: 120_000,
-        },
-      );
-
-      const tarStat = fs.statSync(tmpTarGz);
-      if (!tarStat.isFile() || tarStat.size < MIN_VALID_MODEL_BYTES) {
-        throw new Error(
-          `Prepared tar.gz voice model is invalid (${tarStat.size} bytes)`,
-        );
-      }
-
-      if (fs.existsSync(archivePath)) {
-        fs.unlinkSync(archivePath);
-      }
-      fs.renameSync(tmpTarGz, archivePath);
-
-      const finalMb =
-        Math.round((tarStat.size / (1024 * 1024)) * 10) / 10;
-      onProgress?.({
+        target: "vosk",
         stage: "ready",
         percent: 100,
-        downloadedMb: finalMb,
-        totalMb: finalMb,
+        downloadedMb: finalStatus.sizeMb,
+        totalMb: finalStatus.sizeMb,
       });
 
       return archivePath;
     } finally {
-      try {
-        fs.rmSync(tmpWorkDir, { recursive: true, force: true });
-      } catch {}
-      try {
-        if (fs.existsSync(tmpTarGz)) {
-          fs.unlinkSync(tmpTarGz);
-        }
-      } catch {}
+      safeUnlink(tmpZip);
+      safeRmDir(extractDir);
     }
-  })();
+  })().finally(() => {
+    prepareVoskPromise = null;
+  });
 
+  return prepareVoskPromise;
+}
+
+export async function ensureSileroModelReady(
+  onProgress?: (progress: VoiceModelProgress) => void,
+): Promise<string> {
+  const existing = getSileroStatus();
+  const destPath = getSileroPath();
+  if (existing.ready) {
+    onProgress?.({
+      target: "silero",
+      stage: "ready",
+      percent: 100,
+      downloadedMb: existing.sizeMb,
+      totalMb: existing.sizeMb,
+    });
+    return destPath;
+  }
+
+  if (prepareSileroPromise) {
+    return prepareSileroPromise;
+  }
+
+  prepareSileroPromise = (async () => {
+    const modelsDir = getModelsDir();
+    fs.mkdirSync(modelsDir, { recursive: true });
+    const tmpPath = `${destPath}.tmp`;
+    safeUnlink(tmpPath);
+
+    const urls = [SILERO_PRIMARY_URL, SILERO_FALLBACK_URL];
+    let lastError: unknown = null;
+
+    for (const url of urls) {
+      let lastEmitAt = 0;
+      try {
+        await downloadFileWithRedirects(url, tmpPath, (downloaded, total) => {
+          const now = Date.now();
+          if (now - lastEmitAt < 120 && downloaded < total) return;
+          lastEmitAt = now;
+          const totalBytes = total > 0 ? total : 2_327_524;
+          const percent = Math.min(
+            99,
+            Math.max(1, Math.round((downloaded / totalBytes) * 100)),
+          );
+          onProgress?.({
+            target: "silero",
+            stage: "downloading",
+            percent,
+            downloadedMb: toMb(downloaded),
+            totalMb: toMb(totalBytes),
+          });
+        });
+
+        const stat = fs.statSync(tmpPath);
+        if (!stat.isFile() || stat.size < MIN_VALID_SILERO_BYTES) {
+          throw new Error("Downloaded Silero VAD file is invalid or truncated.");
+        }
+
+        safeUnlink(destPath);
+        fs.renameSync(tmpPath, destPath);
+
+        const finalStatus = getSileroStatus();
+        onProgress?.({
+          target: "silero",
+          stage: "ready",
+          percent: 100,
+          downloadedMb: finalStatus.sizeMb,
+          totalMb: finalStatus.sizeMb,
+        });
+        return destPath;
+      } catch (err) {
+        lastError = err;
+        safeUnlink(tmpPath);
+      }
+    }
+
+    throw lastError instanceof Error
+      ? lastError
+      : new Error("Failed to download Silero VAD model.");
+  })().finally(() => {
+    prepareSileroPromise = null;
+  });
+
+  return prepareSileroPromise;
+}
+
+export async function ensureWhisperModelReady(
+  onProgress?: (progress: VoiceModelProgress) => void,
+): Promise<string> {
+  const existing = getWhisperStatus();
+  const baseDir = getWhisperModelDir();
+  if (existing.ready) {
+    onProgress?.({
+      target: "whisper",
+      stage: "ready",
+      percent: 100,
+      downloadedMb: existing.sizeMb,
+      totalMb: existing.sizeMb,
+    });
+    return baseDir;
+  }
+
+  if (prepareWhisperPromise) {
+    return prepareWhisperPromise;
+  }
+
+  prepareWhisperPromise = (async () => {
+    fs.mkdirSync(baseDir, { recursive: true });
+    let completedBytes = 0;
+
+    // Count already-cached valid files so resumed downloads are accurate.
+    for (const entry of WHISPER_FILES) {
+      const target = path.join(baseDir, entry.relPath);
+      try {
+        if (fs.existsSync(target)) {
+          const st = fs.statSync(target);
+          if (st.isFile() && st.size >= entry.minBytes) {
+            completedBytes += st.size;
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    let lastEmitAt = 0;
+    for (const entry of WHISPER_FILES) {
+      const target = path.join(baseDir, entry.relPath);
+      let alreadyOk = false;
+      try {
+        if (fs.existsSync(target)) {
+          const st = fs.statSync(target);
+          alreadyOk = st.isFile() && st.size >= entry.minBytes;
+        }
+      } catch {
+        alreadyOk = false;
+      }
+      if (alreadyOk) continue;
+
+      const tmpPath = `${target}.tmp`;
+      safeUnlink(tmpPath);
+      const url = `${WHISPER_HF_BASE}/${entry.relPath}`;
+
+      await downloadFileWithRedirects(url, tmpPath, (downloaded, total) => {
+        const now = Date.now();
+        if (now - lastEmitAt < 180 && downloaded < total) return;
+        lastEmitAt = now;
+        const aggregateDownloaded = Math.min(
+          WHISPER_TOTAL_APPROX_BYTES,
+          completedBytes + downloaded,
+        );
+        const percent = Math.min(
+          99,
+          Math.max(
+            1,
+            Math.round((aggregateDownloaded / WHISPER_TOTAL_APPROX_BYTES) * 100),
+          ),
+        );
+        onProgress?.({
+          target: "whisper",
+          stage: "downloading",
+          percent,
+          downloadedMb: toMb(aggregateDownloaded),
+          totalMb: toMb(WHISPER_TOTAL_APPROX_BYTES),
+        });
+      });
+
+      const stat = fs.statSync(tmpPath);
+      if (!stat.isFile() || stat.size < entry.minBytes) {
+        safeUnlink(tmpPath);
+        throw new Error(`Whisper model file failed validation: ${entry.relPath}`);
+      }
+
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      safeUnlink(target);
+      fs.renameSync(tmpPath, target);
+      completedBytes += stat.size;
+    }
+
+    const finalStatus = getWhisperStatus();
+    if (!finalStatus.ready) {
+      throw new Error("Offline Whisper backup verification failed.");
+    }
+
+    onProgress?.({
+      target: "whisper",
+      stage: "ready",
+      percent: 100,
+      downloadedMb: finalStatus.sizeMb,
+      totalMb: finalStatus.sizeMb,
+    });
+
+    return baseDir;
+  })().finally(() => {
+    prepareWhisperPromise = null;
+  });
+
+  return prepareWhisperPromise;
+}
+
+function serveFile(
+  res: http.ServerResponse,
+  filePath: string,
+  contentType: string,
+): void {
   try {
-    return await inFlightPrepare;
-  } finally {
-    inFlightPrepare = null;
+    const stat = fs.statSync(filePath);
+    res.writeHead(200, {
+      "Content-Type": contentType,
+      "Content-Length": stat.size,
+      "Cache-Control": "no-store",
+    });
+    fs.createReadStream(filePath).pipe(res);
+  } catch {
+    if (!res.headersSent) {
+      res.writeHead(500);
+      res.end("Failed to read model asset");
+    }
   }
 }
 
 export async function startLocalModelServer(): Promise<string> {
-  const status = getModelStatus();
-  if (!status.ready) {
-    throw new Error("Offline en-IN speech model is not prepared yet.");
+  if (modelServer && modelServerPort) {
+    return `http://127.0.0.1:${modelServerPort}/${VOSK_MODEL_ARCHIVE}`;
   }
 
-  if (modelHttpServer && modelHttpServer.listening && modelHttpPort) {
-    return `http://127.0.0.1:${modelHttpPort}/${VOSK_MODEL_ARCHIVE_NAME}`;
+  if (serverStartPromise) {
+    return serverStartPromise;
   }
 
-  const archivePath = getModelArchivePath();
-
-  return new Promise((resolve, reject) => {
-    const server = http.createServer((req, res) => {
+  serverStartPromise = (async () => {
+    const srv = http.createServer((req, res) => {
       res.setHeader("Access-Control-Allow-Origin", "*");
       res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
       res.setHeader("Access-Control-Allow-Headers", "*");
@@ -362,98 +718,228 @@ export async function startLocalModelServer(): Promise<string> {
         return;
       }
 
-      const urlPath = (req.url || "/").split("?")[0];
-      if (
-        (req.method !== "GET" && req.method !== "HEAD") ||
-        urlPath !== `/${VOSK_MODEL_ARCHIVE_NAME}`
-      ) {
-        res.writeHead(404);
-        res.end("Not Found");
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        res.writeHead(405);
+        res.end("Method Not Allowed");
         return;
       }
 
-      let stat: fs.Stats;
+      const rawPath = (req.url || "/").split("?")[0];
+      let decodedPath = "/";
       try {
-        stat = fs.statSync(archivePath);
+        decodedPath = decodeURIComponent(rawPath);
       } catch {
-        res.writeHead(404);
-        res.end("Model Missing");
+        res.writeHead(400);
+        res.end("Invalid URL");
         return;
       }
 
-      res.writeHead(200, {
-        "Content-Type": "application/gzip",
-        "Content-Length": stat.size,
-        "Cache-Control": "public, max-age=31536000",
-      });
-
-      if (req.method === "HEAD") {
-        res.end();
+      if (decodedPath.includes("..") || decodedPath.includes("\\")) {
+        res.writeHead(403);
+        res.end("Forbidden");
         return;
       }
 
-      const stream = fs.createReadStream(archivePath);
-      stream.on("error", () => {
-        if (!res.headersSent) {
-          res.writeHead(500);
+      if (decodedPath === `/${VOSK_MODEL_ARCHIVE}`) {
+        const archivePath = getArchivePath();
+        if (!fs.existsSync(archivePath)) {
+          res.writeHead(404);
+          res.end("Vosk model not downloaded");
+          return;
         }
-        res.end();
+        serveFile(res, archivePath, "application/gzip");
+        return;
+      }
+
+      if (decodedPath === `/models/${SILERO_MODEL_FILE}`) {
+        const sileroPath = getSileroPath();
+        if (!fs.existsSync(sileroPath)) {
+          res.writeHead(404);
+          res.end("Silero VAD model not downloaded");
+          return;
+        }
+        serveFile(res, sileroPath, "application/octet-stream");
+        return;
+      }
+
+      if (decodedPath.startsWith("/ort-wasm/")) {
+        const fileName = decodedPath.slice("/ort-wasm/".length);
+        if (!ALLOWED_ORT_FILES.has(fileName)) {
+          res.writeHead(404);
+          res.end("Not Found");
+          return;
+        }
+        const ortDir = resolveOrtWasmDir();
+        if (!ortDir) {
+          res.writeHead(404);
+          res.end("ORT WASM runtime missing");
+          return;
+        }
+        const filePath = path.join(ortDir, fileName);
+        if (!fs.existsSync(filePath)) {
+          res.writeHead(404);
+          res.end("Not Found");
+          return;
+        }
+        const mime = fileName.endsWith(".wasm")
+          ? "application/wasm"
+          : "application/javascript; charset=utf-8";
+        serveFile(res, filePath, mime);
+        return;
+      }
+
+      const hfPrefix = "/hf-models/";
+      if (decodedPath.startsWith(hfPrefix)) {
+        const subPath = decodedPath.slice(hfPrefix.length);
+        const expectedPrefix = "onnx-community/whisper-base.en/";
+        if (!subPath.startsWith(expectedPrefix)) {
+          res.writeHead(404);
+          res.end("Not Found");
+          return;
+        }
+        const rel = subPath.slice(expectedPrefix.length);
+        const allowed = WHISPER_FILES.some((entry) => entry.relPath === rel);
+        if (!allowed) {
+          res.writeHead(404);
+          res.end("Not Found");
+          return;
+        }
+        const baseDir = getWhisperModelDir();
+        const resolved = path.resolve(baseDir, rel);
+        if (!resolved.startsWith(path.resolve(baseDir) + path.sep)) {
+          res.writeHead(403);
+          res.end("Forbidden");
+          return;
+        }
+        if (!fs.existsSync(resolved)) {
+          res.writeHead(404);
+          res.end("Whisper file missing");
+          return;
+        }
+        const mime = rel.endsWith(".json")
+          ? "application/json; charset=utf-8"
+          : "application/octet-stream";
+        serveFile(res, resolved, mime);
+        return;
+      }
+
+      res.writeHead(404);
+      res.end("Not Found");
+    });
+
+    const listenOnPort = (port: number) =>
+      new Promise<number>((resolve, reject) => {
+        const onErr = (err: Error) => {
+          srv.removeListener("listening", onListen);
+          reject(err);
+        };
+        const onListen = () => {
+          srv.removeListener("error", onErr);
+          const addr = srv.address();
+          if (!addr || typeof addr === "string") {
+            reject(new Error("Invalid loopback server address."));
+            return;
+          }
+          resolve(addr.port);
+        };
+        srv.once("error", onErr);
+        srv.once("listening", onListen);
+        srv.listen(port, "127.0.0.1");
       });
-      stream.pipe(res);
-    });
 
-    let fellBackToEphemeral = false;
-
-    server.on("error", (err: NodeJS.ErrnoException) => {
-      if (err.code === "EADDRINUSE" && !fellBackToEphemeral) {
-        fellBackToEphemeral = true;
-        server.listen(0, "127.0.0.1");
-        return;
-      }
-      if (modelHttpServer === server) {
-        modelHttpServer = null;
-        modelHttpPort = null;
-      }
-      reject(err);
-    });
-
-    server.on("listening", () => {
-      const addr = server.address();
-      if (!addr || typeof addr === "string") {
-        server.close();
-        reject(new Error("Failed to resolve loopback port for model server"));
-        return;
-      }
-      modelHttpServer = server;
-      modelHttpPort = addr.port;
-      resolve(`http://127.0.0.1:${addr.port}/${VOSK_MODEL_ARCHIVE_NAME}`);
-    });
-
-    server.listen(PREFERRED_MODEL_PORT, "127.0.0.1");
+    try {
+      const boundPort = await listenOnPort(PREFERRED_MODEL_PORT).catch(() =>
+        listenOnPort(0),
+      );
+      modelServer = srv;
+      modelServerPort = boundPort;
+      return `http://127.0.0.1:${boundPort}/${VOSK_MODEL_ARCHIVE}`;
+    } catch (err) {
+      try {
+        srv.close();
+      } catch {}
+      throw err;
+    }
+  })().finally(() => {
+    serverStartPromise = null;
   });
+
+  return serverStartPromise;
+}
+
+export async function getHybridRuntimeUrls(options?: {
+  downloadSileroIfMissing?: boolean;
+  onProgress?: (progress: VoiceModelProgress) => void;
+}): Promise<{
+  baseUrl: string;
+  sileroUrl: string | null;
+  ortBaseUrl: string | null;
+  hfModelRootUrl: string | null;
+  voskUrl: string | null;
+  statuses: AllVoiceModelsStatus;
+}> {
+  if (options?.downloadSileroIfMissing && !getSileroStatus().ready) {
+    await ensureSileroModelReady(options.onProgress);
+  }
+  await startLocalModelServer();
+  const port = modelServerPort;
+  if (!port) {
+    throw new Error("Local voice loopback server failed to bind.");
+  }
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const statuses = getAllVoiceModelStatuses();
+  const hasOrt = Boolean(resolveOrtWasmDir());
+
+  return {
+    baseUrl,
+    sileroUrl: statuses.silero.ready
+      ? `${baseUrl}/models/${SILERO_MODEL_FILE}`
+      : null,
+    ortBaseUrl: hasOrt ? `${baseUrl}/ort-wasm/` : null,
+    hfModelRootUrl: statuses.whisper.ready ? `${baseUrl}/hf-models/` : null,
+    voskUrl: statuses.vosk.ready ? `${baseUrl}/${VOSK_MODEL_ARCHIVE}` : null,
+    statuses,
+  };
 }
 
 export function stopLocalModelServer(): void {
-  if (!modelHttpServer) return;
-  try {
-    modelHttpServer.close();
-  } catch {}
-  modelHttpServer = null;
-  modelHttpPort = null;
+  if (modelServer) {
+    try {
+      modelServer.close();
+    } catch {
+      // ignore
+    }
+    modelServer = null;
+    modelServerPort = null;
+  }
 }
 
 export function deleteModel(): { success: boolean; error?: string } {
-  stopLocalModelServer();
   try {
-    const archivePath = getModelArchivePath();
-    if (fs.existsSync(archivePath)) {
-      fs.unlinkSync(archivePath);
-    }
+    safeUnlink(getArchivePath());
+    safeUnlink(path.join(getModelsDir(), `${VOSK_MODEL_ID}.zip.tmp`));
+    safeRmDir(path.join(getModelsDir(), `${VOSK_MODEL_ID}.extract`));
     return { success: true };
   } catch (err: any) {
-    return {
-      success: false,
-      error: err?.message || String(err),
-    };
+    return { success: false, error: err?.message || String(err) };
+  }
+}
+
+export function deleteSileroModel(): { success: boolean; error?: string } {
+  try {
+    safeUnlink(getSileroPath());
+    safeUnlink(`${getSileroPath()}.tmp`);
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, error: err?.message || String(err) };
+  }
+}
+
+export function deleteWhisperModel(): { success: boolean; error?: string } {
+  try {
+    safeRmDir(getWhisperRootDir());
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, error: err?.message || String(err) };
   }
 }

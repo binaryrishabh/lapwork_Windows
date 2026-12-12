@@ -7,6 +7,9 @@ export type VoiceCommand =
   | { type: 'add'; minutes: number }
   | { type: 'save' }
   | { type: 'next'; lectureName: string; subject?: string }
+  | { type: 'rename'; lectureName: string; subject?: string }
+  | { type: 'discard' }
+  | { type: 'undo_discard' }
   | { type: 'total' }
   | { type: 'open_window' }
   | { type: 'hide_window' }
@@ -502,7 +505,7 @@ export function parseVoiceTranscript(
   // mentioning "timer" never false-triggers.
   if (remainder === null) {
     const commandVerbRe =
-      /^(?:start|begin|pause|hold|break|take|resume|continue|unpause|minus|subtract|remove|deduct|plus|add|save|finish|done|stop|end|next|total|daily|today|todays|today's|status|check|current|what|show|open|maximize|hide|minimize|close|mic|mute|sleep|standby|go\s+to\s+sleep|voice)\b/;
+      /^(?:start|begin|pause|hold|break|take|resume|continue|unpause|minus|subtract|remove|deduct|plus|add|save|finish|done|stop|end|next|rename|change|title|discard|cancel|drop|undo|restore|total|daily|today|todays|today's|status|check|current|what|show|open|maximize|hide|minimize|close|mic|mute|sleep|standby|go\s+to\s+sleep|voice)\b/;
     for (const w of wakeVariants) {
       const escapedWake = w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const boundaryRe = new RegExp(`(?:^|\\s)${escapedWake}\\s+(.+)$`);
@@ -564,6 +567,56 @@ export function parseVoiceTranscript(
     )
   ) {
     return { type: 'hide_window' };
+  }
+
+  // Undo recent discard
+  if (
+    matchesRelaxedCommand(
+      remainder,
+      ['undo', 'undo discard', 'undo delete', 'restore', 'restore session'],
+      [],
+    )
+  ) {
+    return { type: 'undo_discard' };
+  }
+
+  // Discard current unsaved session (kept strict to prevent accidental loss)
+  if (
+    matchesRelaxedCommand(
+      remainder,
+      ['discard', 'discard session', 'discard timer', 'cancel session', 'drop session'],
+      [],
+    )
+  ) {
+    return { type: 'discard' };
+  }
+
+  // Rename active session / tag
+  const renamePrefixes = [
+    'rename session to ',
+    'rename session ',
+    'rename this session to ',
+    'rename this to ',
+    'rename to ',
+    'rename ',
+    'change title to ',
+    'change name to ',
+    'set title to ',
+    'set name to ',
+  ];
+  for (const prefix of renamePrefixes) {
+    if (remainder.startsWith(prefix)) {
+      const arg = remainder.slice(prefix.length).trim();
+      const { lectureName, subject } = extractSubjectAndLecture(arg, customTags);
+      if (lectureName || subject) {
+        return {
+          type: 'rename',
+          lectureName,
+          ...(subject ? { subject } : {}),
+        };
+      }
+      return { type: 'ignored', reason: 'unrecognized', raw };
+    }
   }
 
   // Check Next / Save and Start Next BEFORE relaxed Save so "save and start 3B" never matches Save!

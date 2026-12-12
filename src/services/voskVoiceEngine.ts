@@ -141,6 +141,15 @@ export function buildVoskGrammar(
     'how',
     'much',
     'reset',
+    'rename',
+    'change',
+    'title',
+    'name',
+    'discard',
+    'cancel',
+    'drop',
+    'undo',
+    'restore',
     'open',
     'show',
     'window',
@@ -907,4 +916,66 @@ const singletonVoskEngine = new VoskVoiceEngine();
 
 export function getVoskVoiceEngine(): VoskVoiceEngine {
   return singletonVoskEngine;
+}
+
+/**
+ * One-shot offline transcription of a 16kHz Float32 speech segment via Vosk.
+ * Used as a fallback inside the Hybrid engine if Gemini fails and Whisper
+ * has not been downloaded yet.
+ */
+export async function transcribePcm16kWithVosk(
+  modelUrl: string,
+  pcm16k: Float32Array,
+  grammarJson?: string,
+): Promise<string> {
+  if (!modelUrl || pcm16k.length === 0) return '';
+  const model = await loadVoskModel(modelUrl);
+
+  let recognizer: KaldiRecognizer;
+  if (grammarJson) {
+    try {
+      recognizer = new model.KaldiRecognizer(16000, grammarJson);
+    } catch {
+      recognizer = new model.KaldiRecognizer(16000);
+    }
+  } else {
+    recognizer = new model.KaldiRecognizer(16000);
+  }
+  recognizer.setWords(false);
+
+  try {
+    return await new Promise<string>((resolve) => {
+      let settled = false;
+      const done = (text: string) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        resolve(text);
+      };
+
+      const timer = window.setTimeout(() => done(''), 3000);
+
+      recognizer.on('result', (msg) => {
+        const rawText =
+          'result' in msg &&
+          msg.result &&
+          'text' in msg.result &&
+          typeof msg.result.text === 'string'
+            ? msg.result.text.trim()
+            : '';
+        done(stripVoskUnknownTokens(rawText));
+      });
+
+      recognizer.on('error', () => done(''));
+
+      recognizer.acceptWaveformFloat(pcm16k, 16000);
+      recognizer.retrieveFinalResult();
+    });
+  } finally {
+    try {
+      recognizer.remove();
+    } catch {
+      // ignore
+    }
+  }
 }

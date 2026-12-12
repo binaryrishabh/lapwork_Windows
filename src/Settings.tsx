@@ -22,7 +22,11 @@ import {
   useStudyStore,
 } from './store/useStudyStore';
 import { getLocalDateKey, type StudySession } from './types/study';
-import type { IdleNudgeLiveStatusPayload } from './types/global';
+import type {
+  GeminiConfigPayload,
+  IdleNudgeLiveStatusPayload,
+} from './types/global';
+import type { VoiceEngineMode } from './services/hybridVoiceController';
 import { formatMs } from './utils/formatTime';
 import { showToast } from './Components/Toast';
 import VoiceMicMeter from './Components/VoiceMicMeter';
@@ -141,6 +145,7 @@ function Settings() {
   const lastCloudSyncAt = useStudyStore((s) => s.lastCloudSyncAt);
   const voiceStatus = useStudyStore((s) => s.voiceStatus);
   const voiceLocale = useStudyStore((s) => s.voiceLocale);
+  const hybridVoiceState = useStudyStore((s) => s.hybridVoiceState);
   const voicePartialTranscript = useStudyStore((s) => s.voicePartialTranscript);
   const voiceModelProgress = useStudyStore((s) => s.voiceModelProgress);
   const voiceModelStatus = useStudyStore((s) => s.voiceModelStatus);
@@ -159,6 +164,7 @@ function Settings() {
   const pullFullCloudHistory = useStudyStore((s) => s.pullFullCloudHistory);
   const testCloudSyncConnection = useStudyStore((s) => s.testCloudSyncConnection);
   const refreshVoiceModelStatus = useStudyStore((s) => s.refreshVoiceModelStatus);
+  const refreshHybridVoiceState = useStudyStore((s) => s.refreshHybridVoiceState);
   const prepareVoiceModel = useStudyStore((s) => s.prepareVoiceModel);
   const deleteVoiceModel = useStudyStore((s) => s.deleteVoiceModel);
   const startVoiceListening = useStudyStore((s) => s.startVoiceListening);
@@ -222,6 +228,29 @@ function Settings() {
       : '60',
   );
   const [modelBusy, setModelBusy] = useState(false);
+  const [sileroBusy, setSileroBusy] = useState(false);
+  const [whisperBusy, setWhisperBusy] = useState(false);
+  const [voiceEngineMode, setVoiceEngineMode] = useState<VoiceEngineMode>(
+    settings.voice_engine_mode === 'offline' ||
+      settings.voice_engine_mode === 'online'
+      ? settings.voice_engine_mode
+      : 'auto',
+  );
+  const [geminiConfig, setGeminiConfig] = useState<GeminiConfigPayload>({
+    configured: false,
+    maskedKey: '',
+    model: 'gemini-2.5-flash',
+    encryptionAvailable: true,
+  });
+  const [geminiKeyInput, setGeminiKeyInput] = useState('');
+  const [geminiModel, setGeminiModel] = useState(
+    settings.voice_gemini_model || 'gemini-2.5-flash',
+  );
+  const [geminiBusy, setGeminiBusy] = useState(false);
+  const [geminiTestStatus, setGeminiTestStatus] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
   const [voiceDrawerOpen, setVoiceDrawerOpen] = useState(false);
   const [voiceTestPhrase, setVoiceTestPhrase] = useState(
     'Timer minus 60 minutes',
@@ -312,6 +341,15 @@ function Settings() {
     setAlwaysListen(settings.voice_auto_listen !== 'false');
     setCloseToTray(settings.close_to_tray !== 'false');
     setVoskMode(settings.voice_vosk_mode === 'open' ? 'open' : 'focused');
+    setVoiceEngineMode(
+      settings.voice_engine_mode === 'offline' ||
+        settings.voice_engine_mode === 'online'
+        ? settings.voice_engine_mode
+        : 'auto',
+    );
+    if (settings.voice_gemini_model) {
+      setGeminiModel(settings.voice_gemini_model);
+    }
     setMicSensitivity(
       settings.voice_mic_sensitivity === 'normal' ||
         settings.voice_mic_sensitivity === 'max'
@@ -366,6 +404,9 @@ function Settings() {
   const hasDesktopVosk =
     typeof window !== 'undefined' &&
     typeof window.electronAPI?.voicePrepareModel === 'function';
+  const hasDesktopHybrid =
+    typeof window !== 'undefined' &&
+    typeof window.electronAPI?.voicePrepareHybridRuntime === 'function';
   const hasDesktopAutomation =
     typeof window !== 'undefined' &&
     typeof window.electronAPI?.presencePrepareModel === 'function';
@@ -409,6 +450,18 @@ function Settings() {
 
     if (hasDesktopVosk) {
       void refreshVoiceModelStatus();
+      if (hasDesktopHybrid) {
+        void refreshHybridVoiceState();
+        void window.electronAPI
+          ?.voiceGetGeminiConfig?.()
+          .then((cfg) => {
+            if (active && cfg) {
+              setGeminiConfig(cfg);
+              if (cfg.model) setGeminiModel(cfg.model);
+            }
+          })
+          .catch(() => {});
+      }
       void window.electronAPI
         ?.appGetWakeStartup?.()
         .then((res) => {
@@ -569,7 +622,11 @@ function Settings() {
     setAlwaysListen(checked);
     await setSetting('voice_auto_listen', String(checked));
     if (checked && voiceStatus === 'off') {
-      if (hasDesktopVosk && !voiceModelStatus?.ready) {
+      const hasReadyHybrid =
+        hybridVoiceState.geminiConfigured ||
+        hybridVoiceState.whisperReady ||
+        hybridVoiceState.voskReady;
+      if (hasDesktopVosk && !hasReadyHybrid && !voiceModelStatus?.ready) {
         return;
       }
       if (isAndroidNative()) {
@@ -588,6 +645,7 @@ function Settings() {
         await deleteVoiceModel();
       }
       const res = await prepareVoiceModel();
+      await refreshHybridVoiceState();
       if (res.ok) {
         showToast('Offline en-IN speech model is ready', 'success');
       } else {
@@ -603,9 +661,154 @@ function Settings() {
     setModelBusy(true);
     try {
       await deleteVoiceModel();
+      await refreshHybridVoiceState();
       showToast('Cached en-IN voice model removed', 'info');
     } finally {
       setModelBusy(false);
+    }
+  };
+
+  const handleEngineModeChange = async (nextMode: VoiceEngineMode) => {
+    setVoiceEngineMode(nextMode);
+    await setSetting('voice_engine_mode', nextMode);
+    await refreshHybridVoiceState();
+  };
+
+  const handleSaveGeminiConfig = async () => {
+    const api = window.electronAPI;
+    if (!api?.voiceSetGeminiConfig || geminiBusy) return;
+    setGeminiBusy(true);
+    setGeminiTestStatus(null);
+    try {
+      const nextCfg = await api.voiceSetGeminiConfig({
+        ...(geminiKeyInput.trim() ? { apiKey: geminiKeyInput.trim() } : {}),
+        model: geminiModel,
+      });
+      setGeminiConfig(nextCfg);
+      setGeminiKeyInput('');
+      await setSetting('voice_gemini_model', nextCfg.model);
+      await refreshHybridVoiceState();
+      showToast(
+        nextCfg.configured
+          ? 'Gemini Voice AI configured securely'
+          : 'Gemini model preference saved',
+        'success',
+      );
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to save Gemini config', 'error');
+    } finally {
+      setGeminiBusy(false);
+    }
+  };
+
+  const handleClearGeminiKey = async () => {
+    const api = window.electronAPI;
+    if (!api?.voiceClearGeminiKey || geminiBusy) return;
+    setGeminiBusy(true);
+    setGeminiTestStatus(null);
+    try {
+      const nextCfg = await api.voiceClearGeminiKey();
+      setGeminiConfig(nextCfg);
+      setGeminiKeyInput('');
+      await refreshHybridVoiceState();
+      showToast('Gemini API key cleared', 'info');
+    } finally {
+      setGeminiBusy(false);
+    }
+  };
+
+  const handleTestGeminiConnection = async () => {
+    const api = window.electronAPI;
+    if (!api?.voiceTestGeminiKey || geminiBusy) return;
+    setGeminiBusy(true);
+    setGeminiTestStatus(null);
+    try {
+      const res = await api.voiceTestGeminiKey({
+        ...(geminiKeyInput.trim() ? { apiKey: geminiKeyInput.trim() } : {}),
+        model: geminiModel,
+      });
+      if (res.ok) {
+        const msg = `Connected (${res.model}) in ${res.latencyMs ?? 0}ms`;
+        setGeminiTestStatus({ ok: true, text: msg });
+        showToast(msg, 'success');
+      } else {
+        const msg = `${res.errorCode || 'ERROR'}: ${res.error || 'Connection failed'}`;
+        setGeminiTestStatus({ ok: false, text: msg });
+        showToast(msg, 'error');
+      }
+    } finally {
+      setGeminiBusy(false);
+    }
+  };
+
+  const handlePrepareSilero = async (redownload: boolean) => {
+    const api = window.electronAPI;
+    if (!api?.voicePrepareSilero || sileroBusy) return;
+    setSileroBusy(true);
+    try {
+      if (redownload) {
+        await api.voiceDeleteSilero?.();
+      }
+      const res = await api.voicePrepareSilero();
+      await refreshHybridVoiceState();
+      if (res.ok) {
+        showToast('Silero VAD v5 model (~2.3 MB) is ready', 'success');
+      } else {
+        showToast(res.error || 'Failed to download Silero VAD', 'error');
+      }
+    } finally {
+      setSileroBusy(false);
+    }
+  };
+
+  const handleDeleteSilero = async () => {
+    const api = window.electronAPI;
+    if (!api?.voiceDeleteSilero || sileroBusy) return;
+    setSileroBusy(true);
+    try {
+      await api.voiceDeleteSilero();
+      await refreshHybridVoiceState();
+      showToast('Silero VAD cache removed', 'info');
+    } finally {
+      setSileroBusy(false);
+    }
+  };
+
+  const handlePrepareWhisper = async (redownload: boolean) => {
+    const api = window.electronAPI;
+    if (!api?.voicePrepareWhisper || whisperBusy) return;
+    setWhisperBusy(true);
+    const unsub = api.onVoiceModelProgress?.((progress) => {
+      useStudyStore.setState({ voiceModelProgress: progress });
+    });
+    try {
+      if (redownload) {
+        await api.voiceDeleteWhisper?.();
+      }
+      const res = await api.voicePrepareWhisper();
+      useStudyStore.setState({ voiceModelProgress: null });
+      await refreshHybridVoiceState();
+      if (res.ok) {
+        showToast('Offline Whisper backup (~80 MB) is ready', 'success');
+      } else {
+        showToast(res.error || 'Failed to download Whisper backup', 'error');
+      }
+    } finally {
+      unsub?.();
+      setWhisperBusy(false);
+    }
+  };
+
+  const handleDeleteWhisper = async () => {
+    const api = window.electronAPI;
+    if (!api?.voiceDeleteWhisper || whisperBusy) return;
+    setWhisperBusy(true);
+    try {
+      await api.voiceDeleteWhisper();
+      await refreshHybridVoiceState();
+      showToast('Offline Whisper backup removed', 'info');
+    } finally {
+      setWhisperBusy(false);
     }
   };
 
@@ -1184,9 +1387,11 @@ function Settings() {
                     Hands-Free Voice Control
                   </h2>
                   <p className="card-subheading">
-                    {hasDesktopVosk
-                      ? 'Offline neural en-IN engine (Vosk) · Toggle Ctrl+Shift+V'
-                      : 'Offline voice control & spoken readouts'}
+                    {hasDesktopHybrid
+                      ? 'Local Silero VAD + Gemini Audio AI with zero-RAM Offline Whisper/Vosk backup · Ctrl+Shift+V'
+                      : hasDesktopVosk
+                        ? 'Offline neural en-IN engine (Vosk) · Toggle Ctrl+Shift+V'
+                        : 'Offline voice control & spoken readouts'}
                   </p>
                 </div>
                 <span
@@ -1199,7 +1404,11 @@ function Settings() {
                   }`}
                 >
                   {voiceStatus === 'listening'
-                    ? `Listening (${voiceLocale || 'en-IN'})`
+                    ? hybridVoiceState.activeBackend === 'online-gemini'
+                      ? 'AI Active'
+                      : hybridVoiceState.activeBackend === 'offline-whisper'
+                        ? 'Offline Whisper'
+                        : `Listening (${voiceLocale || 'Offline'})`
                     : voiceStatus === 'starting'
                       ? 'Starting…'
                       : voiceStatus === 'error'
@@ -1209,6 +1418,164 @@ function Settings() {
               </div>
 
               <div className="settings-form-row">
+                {hasDesktopHybrid && (
+                  <>
+                    <div className="settings-field">
+                      <span>Voice Engine Mode</span>
+                      <div className="voice-mode-group">
+                        <button
+                          type="button"
+                          className={`voice-mode-btn ${voiceEngineMode === 'auto' ? 'active' : ''}`}
+                          onClick={() => void handleEngineModeChange('auto')}
+                        >
+                          <strong>Auto (Gemini + Offline)</strong>
+                          <span>Best accuracy &amp; auto failover</span>
+                        </button>
+                        <button
+                          type="button"
+                          className={`voice-mode-btn ${voiceEngineMode === 'offline' ? 'active' : ''}`}
+                          onClick={() => void handleEngineModeChange('offline')}
+                        >
+                          <strong>Offline Only</strong>
+                          <span>100% local · Zero cloud calls</span>
+                        </button>
+                        <button
+                          type="button"
+                          className={`voice-mode-btn ${voiceEngineMode === 'online' ? 'active' : ''}`}
+                          onClick={() => void handleEngineModeChange('online')}
+                        >
+                          <strong>Online Gemini Only</strong>
+                          <span>Low RAM · Requires internet</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="voice-gemini-card">
+                      <div className="voice-gemini-card-top">
+                        <div>
+                          <strong style={{ fontSize: 13 }}>
+                            Gemini Audio AI (Online Primary)
+                          </strong>
+                          <div
+                            style={{
+                              fontSize: 11.5,
+                              color: 'var(--text-muted)',
+                              marginTop: 2,
+                            }}
+                          >
+                            Understands English, Hindi &amp; Hinglish natively · Encrypted on-device via Windows DPAPI
+                          </div>
+                        </div>
+                        <span
+                          className={`voice-ram-pill ${
+                            hybridVoiceState.offlineRamState === 'unloaded'
+                              ? 'is-zero'
+                              : ''
+                          }`}
+                        >
+                          {hybridVoiceState.activeBackend === 'online-gemini'
+                            ? 'Online Gemini · Offline RAM 0 MB'
+                            : hybridVoiceState.offlineRamState === 'loaded'
+                              ? `Failover Active · ${
+                                  hybridVoiceState.activeBackend === 'offline-whisper'
+                                    ? 'Whisper'
+                                    : 'Vosk'
+                                } Loaded`
+                              : hybridVoiceState.inFailover
+                                ? 'Failover Ready'
+                                : geminiConfig.configured
+                                  ? `Key Saved (${geminiConfig.maskedKey})`
+                                  : 'Key Not Set'}
+                        </span>
+                      </div>
+
+                      <div className="settings-form-row two-col">
+                        <label className="settings-field">
+                          <span>Gemini API Key</span>
+                          <input
+                            type="password"
+                            className="input-field mono"
+                            value={geminiKeyInput}
+                            onChange={(e) => setGeminiKeyInput(e.target.value)}
+                            placeholder={
+                              geminiConfig.configured
+                                ? `Saved (${geminiConfig.maskedKey}) — enter to replace`
+                                : 'Paste Gemini API key (AIza...)'
+                            }
+                          />
+                        </label>
+
+                        <label className="settings-field">
+                          <span>Gemini Model</span>
+                          <select
+                            className="input-field"
+                            value={geminiModel}
+                            onChange={(e) => {
+                              const nextM = e.target.value;
+                              setGeminiModel(nextM);
+                              void window.electronAPI
+                                ?.voiceSetGeminiConfig?.({ model: nextM })
+                                .then((cfg) => {
+                                  if (cfg) setGeminiConfig(cfg);
+                                  return refreshHybridVoiceState();
+                                });
+                            }}
+                          >
+                            <option value="gemini-2.5-flash">
+                              gemini-2.5-flash (Default · Best Audio)
+                            </option>
+                            <option value="gemini-2.5-flash-lite">
+                              gemini-2.5-flash-lite (Ultra Fast)
+                            </option>
+                            <option value="gemini-2.0-flash">
+                              gemini-2.0-flash
+                            </option>
+                          </select>
+                        </label>
+                      </div>
+
+                      <div className="settings-actions" style={{ marginTop: 0, gap: 8 }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-surface"
+                          disabled={geminiBusy}
+                          onClick={() => void handleSaveGeminiConfig()}
+                        >
+                          {geminiBusy ? 'Saving…' : 'Save Key'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-surface"
+                          disabled={geminiBusy || (!geminiConfig.configured && !geminiKeyInput.trim())}
+                          onClick={() => void handleTestGeminiConnection()}
+                        >
+                          Test Connection
+                        </button>
+                        {geminiConfig.configured && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost danger-text"
+                            disabled={geminiBusy}
+                            onClick={() => void handleClearGeminiKey()}
+                          >
+                            Clear Key
+                          </button>
+                        )}
+                        {geminiTestStatus && (
+                          <span
+                            className={`mono ${
+                              geminiTestStatus.ok ? 'tag-configured-text' : 'sheets-error-inline'
+                            }`}
+                            style={{ fontSize: 11.5 }}
+                          >
+                            {geminiTestStatus.text}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </>
+                )}
+
                 <label className="settings-toggle-row">
                   <div>
                     <strong>Always Listen on App Open</strong>
@@ -1339,81 +1706,208 @@ function Settings() {
                   </div>
                 )}
 
-                {hasDesktopVosk && (
+                {(hasDesktopVosk || hasDesktopHybrid) && (
                   <div className={`settings-drawer ${voiceDrawerOpen ? 'open' : ''}`}>
                     <button
                       type="button"
                       className="settings-drawer-trigger"
                       onClick={() => setVoiceDrawerOpen((v) => !v)}
                     >
-                      <span>Offline Model &amp; Diagnostics</span>
+                      <span>Offline Models &amp; Diagnostics</span>
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
                         <span
-                          className={`status-tag ${voiceModelStatus?.ready ? 'configured' : ''}`}
+                          className={`status-tag ${
+                            hybridVoiceState.sileroReady &&
+                            (hybridVoiceState.whisperReady || voiceModelStatus?.ready)
+                              ? 'configured'
+                              : ''
+                          }`}
                         >
                           {voiceModelProgress && voiceModelProgress.stage !== 'ready'
                             ? `${voiceModelProgress.percent}%`
-                            : voiceModelStatus?.ready
-                              ? `en-IN Ready · ${voiceModelStatus.sizeMb} MB`
-                              : 'Not downloaded'}
+                            : hybridVoiceState.whisperReady
+                              ? `Whisper + Silero Ready`
+                              : voiceModelStatus?.ready
+                                ? `Vosk Ready · ${voiceModelStatus.sizeMb} MB`
+                                : 'Setup Offline Models'}
                         </span>
                         <IconChevronDown size={14} className="settings-drawer-chevron" />
                       </span>
                     </button>
 
                     {voiceDrawerOpen && (
-                      <div className="settings-drawer-body">
-                        <div className="voice-model-header">
-                          <div className="voice-model-meta">
-                            <strong>Offline en-IN Model (Vosk)</strong>
-                            <span className="mono">
-                              {voiceModelProgress &&
-                              voiceModelProgress.stage !== 'ready'
-                                ? voiceModelProgress.stage === 'preparing'
-                                  ? `Extracting archive… ${voiceModelProgress.percent}%`
-                                  : `Downloading… ${voiceModelProgress.percent}% (${voiceModelProgress.downloadedMb}/${voiceModelProgress.totalMb} MB)`
-                                : voiceModelStatus?.ready
-                                  ? `Cached · ${voiceModelStatus.sizeMb} MB`
-                                  : 'Not downloaded (~37 MB)'}
-                            </span>
-                          </div>
-                          <div className="settings-actions" style={{ marginTop: 0, gap: 6 }}>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-surface"
-                              disabled={modelBusy || voiceStatus === 'starting'}
-                              onClick={() =>
-                                void handleModelAction(Boolean(voiceModelStatus?.ready))
-                              }
-                            >
-                              {modelBusy
-                                ? 'Working…'
-                                : voiceModelStatus?.ready
-                                  ? 'Re-download'
-                                  : 'Download Now'}
-                            </button>
-                            {voiceModelStatus?.ready && (
+                      <div className="settings-drawer-body voice-model-stack">
+                        {hasDesktopHybrid && (
+                          <>
+                            <div className="voice-model-row">
+                              <div className="voice-model-header">
+                                <div className="voice-model-meta">
+                                  <strong>Silero Neural VAD v5 (Local Mic Gate)</strong>
+                                  <span className="mono">
+                                    {voiceModelProgress?.target === 'silero' &&
+                                    voiceModelProgress.stage !== 'ready'
+                                      ? `Downloading… ${voiceModelProgress.percent}%`
+                                      : hybridVoiceState.sileroReady
+                                        ? 'Cached · ~2.3 MB · Always-light speech gate'
+                                        : 'Not downloaded (~2.3 MB · Auto-downloads on first start)'}
+                                  </span>
+                                </div>
+                                <div className="settings-actions" style={{ marginTop: 0, gap: 6 }}>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-surface"
+                                    disabled={sileroBusy}
+                                    onClick={() =>
+                                      void handlePrepareSilero(
+                                        Boolean(hybridVoiceState.sileroReady),
+                                      )
+                                    }
+                                  >
+                                    {sileroBusy
+                                      ? 'Working…'
+                                      : hybridVoiceState.sileroReady
+                                        ? 'Re-download'
+                                        : 'Download'}
+                                  </button>
+                                  {hybridVoiceState.sileroReady && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm btn-ghost danger-text"
+                                      disabled={sileroBusy}
+                                      onClick={() => void handleDeleteSilero()}
+                                    >
+                                      Delete
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                              {voiceModelProgress?.target === 'silero' &&
+                                voiceModelProgress.stage !== 'ready' && (
+                                  <div className="voice-model-progress">
+                                    <div
+                                      className="voice-model-progress-fill"
+                                      style={{ width: `${voiceModelProgress.percent}%` }}
+                                    />
+                                  </div>
+                                )}
+                            </div>
+
+                            <div className="voice-model-row">
+                              <div className="voice-model-header">
+                                <div className="voice-model-meta">
+                                  <strong>Offline Whisper Backup (whisper-base.en)</strong>
+                                  <span className="mono">
+                                    {voiceModelProgress?.target === 'whisper' &&
+                                    voiceModelProgress.stage !== 'ready'
+                                      ? `Downloading… ${voiceModelProgress.percent}% (${voiceModelProgress.downloadedMb}/${voiceModelProgress.totalMb} MB)`
+                                      : hybridVoiceState.whisperReady
+                                        ? `Cached (~80 MB) · RAM: ${
+                                            hybridVoiceState.offlineRamState === 'loaded'
+                                              ? 'Loaded'
+                                              : '0 MB Unloaded'
+                                          }`
+                                        : 'Not downloaded (~80 MB · Lazy loads only when offline)'}
+                                  </span>
+                                </div>
+                                <div className="settings-actions" style={{ marginTop: 0, gap: 6 }}>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-surface"
+                                    disabled={whisperBusy}
+                                    onClick={() =>
+                                      void handlePrepareWhisper(
+                                        Boolean(hybridVoiceState.whisperReady),
+                                      )
+                                    }
+                                  >
+                                    {whisperBusy
+                                      ? 'Working…'
+                                      : hybridVoiceState.whisperReady
+                                        ? 'Re-download'
+                                        : 'Download Backup'}
+                                  </button>
+                                  {hybridVoiceState.whisperReady && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm btn-ghost danger-text"
+                                      disabled={whisperBusy}
+                                      onClick={() => void handleDeleteWhisper()}
+                                    >
+                                      Delete
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                              {voiceModelProgress?.target === 'whisper' &&
+                                voiceModelProgress.stage !== 'ready' && (
+                                  <div className="voice-model-progress">
+                                    <div
+                                      className="voice-model-progress-fill"
+                                      style={{ width: `${voiceModelProgress.percent}%` }}
+                                    />
+                                  </div>
+                                )}
+                            </div>
+                          </>
+                        )}
+
+                        <div className="voice-model-row">
+                          <div className="voice-model-header">
+                            <div className="voice-model-meta">
+                              <strong>Offline en-IN Model (Vosk Backup)</strong>
+                              <span className="mono">
+                                {(!voiceModelProgress?.target ||
+                                  voiceModelProgress.target === 'vosk') &&
+                                voiceModelProgress &&
+                                voiceModelProgress.stage !== 'ready'
+                                  ? voiceModelProgress.stage === 'preparing'
+                                    ? `Extracting archive… ${voiceModelProgress.percent}%`
+                                    : `Downloading… ${voiceModelProgress.percent}% (${voiceModelProgress.downloadedMb}/${voiceModelProgress.totalMb} MB)`
+                                  : voiceModelStatus?.ready
+                                    ? `Cached · ${voiceModelStatus.sizeMb} MB`
+                                    : 'Not downloaded (~37 MB)'}
+                              </span>
+                            </div>
+                            <div className="settings-actions" style={{ marginTop: 0, gap: 6 }}>
                               <button
                                 type="button"
-                                className="btn btn-sm btn-ghost danger-text"
+                                className="btn btn-sm btn-surface"
                                 disabled={modelBusy || voiceStatus === 'starting'}
-                                onClick={() => void handleDeleteVoiceModel()}
+                                onClick={() =>
+                                  void handleModelAction(Boolean(voiceModelStatus?.ready))
+                                }
                               >
-                                Delete
+                                {modelBusy
+                                  ? 'Working…'
+                                  : voiceModelStatus?.ready
+                                    ? 'Re-download'
+                                    : 'Download Now'}
                               </button>
-                            )}
-                          </div>
-                        </div>
-
-                        {voiceModelProgress &&
-                          voiceModelProgress.stage !== 'ready' && (
-                            <div className="voice-model-progress">
-                              <div
-                                className="voice-model-progress-fill"
-                                style={{ width: `${voiceModelProgress.percent}%` }}
-                              />
+                              {voiceModelStatus?.ready && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost danger-text"
+                                  disabled={modelBusy || voiceStatus === 'starting'}
+                                  onClick={() => void handleDeleteVoiceModel()}
+                                >
+                                  Delete
+                                </button>
+                              )}
                             </div>
-                          )}
+                          </div>
+
+                          {(!voiceModelProgress?.target ||
+                            voiceModelProgress.target === 'vosk') &&
+                            voiceModelProgress &&
+                            voiceModelProgress.stage !== 'ready' && (
+                              <div className="voice-model-progress">
+                                <div
+                                  className="voice-model-progress-fill"
+                                  style={{ width: `${voiceModelProgress.percent}%` }}
+                                />
+                              </div>
+                            )}
+                        </div>
 
                         {(voicePartialTranscript ||
                           voiceTestOutput ||

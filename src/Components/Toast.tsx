@@ -1,81 +1,126 @@
-import React, { useEffect, useState, useCallback, useRef } from 'react';
-import { IconAlert, IconCheck, IconInfo } from './icons';
+import React, { useEffect, useState } from 'react';
+import { IconCheck, IconAlert, IconInfo } from './icons';
 
-export type ToastType = 'success' | 'error' | 'info';
+export type ToastType = 'success' | 'info' | 'error';
 
-interface ToastItem {
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
+export interface ToastOptions {
+  durationMs?: number;
+  action?: ToastAction;
+}
+
+export interface ToastItem {
   id: number;
   message: string;
   type: ToastType;
+  action?: ToastAction;
 }
 
-let toastId = 0;
-let addToastFn: ((toast: ToastItem) => void) | null = null;
+type Listener = (toast: ToastItem, durationMs: number) => void;
 
-export function showToast(message: string, type: ToastType = 'info'): void {
-  if (addToastFn) {
-    addToastFn({ id: ++toastId, message, type });
-  }
+const listeners = new Set<Listener>();
+let toastCounter = 0;
+
+export function showToast(
+  message: string,
+  type: ToastType = 'info',
+  options?: ToastOptions,
+): void {
+  const id = ++toastCounter;
+  const durationMs = options?.durationMs ?? 3200;
+  const item: ToastItem = {
+    id,
+    message,
+    type,
+    ...(options?.action ? { action: options.action } : {}),
+  };
+  listeners.forEach((fn) => fn(item, durationMs));
 }
 
 const ToastContainer: React.FC = () => {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const activeToastsRef = useRef<ToastItem[]>([]);
-  const timersRef = useRef<Map<number, number>>(new Map());
-
-  const addToast = useCallback((toast: ToastItem) => {
-    const existing = activeToastsRef.current.find(
-      (t) => t.message === toast.message && t.type === toast.type,
-    );
-    const targetId = existing ? existing.id : toast.id;
-
-    if (existing) {
-      const prevTimer = timersRef.current.get(targetId);
-      if (prevTimer !== undefined) {
-        window.clearTimeout(prevTimer);
-      }
-    } else {
-      const next = [...activeToastsRef.current.slice(-3), toast];
-      activeToastsRef.current = next;
-      setToasts(next);
-    }
-
-    const timer = window.setTimeout(() => {
-      timersRef.current.delete(targetId);
-      const filtered = activeToastsRef.current.filter((t) => t.id !== targetId);
-      activeToastsRef.current = filtered;
-      setToasts(filtered);
-    }, 3000);
-    timersRef.current.set(targetId, timer);
-  }, []);
 
   useEffect(() => {
-    addToastFn = addToast;
-    return () => {
-      addToastFn = null;
-      for (const timerId of timersRef.current.values()) {
-        window.clearTimeout(timerId);
-      }
-      timersRef.current.clear();
+    const timers = new Map<number, ReturnType<typeof setTimeout>>();
+
+    const onToast: Listener = (toast, durationMs) => {
+      setToasts((prev) => [...prev.slice(-3), toast]);
+      const timer = setTimeout(() => {
+        timers.delete(toast.id);
+        setToasts((prev) => prev.filter((t) => t.id !== toast.id));
+      }, durationMs);
+      timers.set(toast.id, timer);
     };
-  }, [addToast]);
+
+    listeners.add(onToast);
+    return () => {
+      listeners.delete(onToast);
+      for (const timer of timers.values()) {
+        clearTimeout(timer);
+      }
+      timers.clear();
+    };
+  }, []);
+
+  const dismiss = (id: number) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  };
 
   if (toasts.length === 0) return null;
 
   return (
     <div className="toast-container" role="status" aria-live="polite">
       {toasts.map((toast) => (
-        <div key={toast.id} className={`toast toast-${toast.type}`}>
-          <span className="toast-icon">
-            {toast.type === 'error' ? (
-              <IconAlert size={15} style={{ color: 'var(--accent-danger)' }} />
-            ) : toast.type === 'success' ? (
-              <IconCheck size={15} style={{ color: 'var(--accent-running)' }} />
-            ) : (
-              <IconInfo size={15} style={{ color: 'var(--accent-primary)' }} />
-            )}
-          </span>
-          <span className="toast-message">{toast.message}</span>
+        <div
+          key={toast.id}
+          className="toast"
+          style={{
+            borderColor:
+              toast.type === 'success'
+                ? 'var(--running-border)'
+                : toast.type === 'error'
+                  ? 'var(--danger-border)'
+                  : undefined,
+          }}
+        >
+          {toast.type === 'success' && (
+            <IconCheck
+              size={14}
+              style={{ color: 'var(--accent-running)', flexShrink: 0 }}
+            />
+          )}
+          {toast.type === 'error' && (
+            <IconAlert
+              size={14}
+              style={{ color: 'var(--accent-danger)', flexShrink: 0 }}
+            />
+          )}
+          {toast.type === 'info' && (
+            <IconInfo
+              size={14}
+              style={{ color: 'var(--accent-primary)', flexShrink: 0 }}
+            />
+          )}
+          <span>{toast.message}</span>
+          {toast.action && (
+            <button
+              type="button"
+              className="toast-action-btn"
+              onClick={() => {
+                try {
+                  toast.action?.onClick();
+                } finally {
+                  dismiss(toast.id);
+                }
+              }}
+            >
+              {toast.action.label}
+            </button>
+          )}
         </div>
       ))}
     </div>

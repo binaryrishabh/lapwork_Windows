@@ -63,6 +63,7 @@ function Stopwatch() {
   const lastCloudSyncAt = useStudyStore((s) => s.lastCloudSyncAt);
   const voiceStatus = useStudyStore((s) => s.voiceStatus);
   const voiceWakeStage = useStudyStore((s) => s.voiceWakeStage);
+  const hybridVoiceState = useStudyStore((s) => s.hybridVoiceState);
   const voicePartialTranscript = useStudyStore((s) => s.voicePartialTranscript);
   const voiceModelProgress = useStudyStore((s) => s.voiceModelProgress);
   const lastVoiceTranscript = useStudyStore((s) => s.lastVoiceTranscript);
@@ -83,7 +84,7 @@ function Stopwatch() {
   const adjustActiveTimerByMs = useStudyStore((s) => s.adjustActiveTimerByMs);
   const saveAndReset = useStudyStore((s) => s.saveAndReset);
   const saveAndStartNext = useStudyStore((s) => s.saveAndStartNext);
-  const resetTimer = useStudyStore((s) => s.resetTimer);
+  const discardWithUndo = useStudyStore((s) => s.discardWithUndo);
   const editSavedSession = useStudyStore((s) => s.editSavedSession);
   const adjustSavedSessionByMs = useStudyStore(
     (s) => s.adjustSavedSessionByMs,
@@ -378,11 +379,28 @@ function Stopwatch() {
       setConfirmDiscard(true);
       return;
     }
-    await resetTimer();
+    const snap = await discardWithUndo();
     setConfirmDiscard(false);
     setShowNextPrompt(false);
     setShowNoteField(false);
-    showToast('Session discarded', 'info');
+    if (snap) {
+      showToast('Session discarded', 'info', {
+        durationMs: 6000,
+        action: {
+          label: 'Undo',
+          onClick: () => {
+            void useStudyStore
+              .getState()
+              .undoLastDiscard()
+              .then((restored) => {
+                if (restored) showToast('Session restored', 'success');
+              });
+          },
+        },
+      });
+    } else {
+      showToast('Session discarded', 'info');
+    }
   };
 
   // Keyboard shortcuts (Space, Ctrl+S, Ctrl+Enter)
@@ -507,17 +525,17 @@ function Stopwatch() {
     voiceWakeWord.charAt(0).toUpperCase() + voiceWakeWord.slice(1);
 
   const isVoiceAwake = voiceStatus === 'listening' && voiceWakeStage === 'awake';
+  const isAiBackend = hybridVoiceState.activeBackend === 'online-gemini';
+  const voiceBackendShort = isAiBackend ? 'AI' : 'Offline';
 
   const voicePillLabel =
     voiceStatus === 'listening'
-      ? isVoiceAwake
-        ? 'Awake · Say any command (or "Sleep")'
-        : `Standby · Say "${wakeLabel}"`
+      ? `${voiceBackendShort} · ${isVoiceAwake ? 'Awake' : 'Standby'}`
       : voiceStatus === 'starting'
         ? voiceModelProgress && voiceModelProgress.stage !== 'ready'
           ? voiceModelProgress.stage === 'preparing'
-            ? 'Preparing en-IN…'
-            : `Downloading en-IN ${voiceModelProgress.percent}%…`
+            ? 'Preparing Model…'
+            : `Downloading ${voiceModelProgress.percent}%…`
           : 'Starting Voice…'
         : voiceStatus === 'error'
           ? 'Voice Error'
@@ -528,9 +546,9 @@ function Stopwatch() {
       ? `${voiceError || 'Voice engine error'} · Click to retry (Ctrl+Shift+V)`
       : voiceStatus === 'listening'
         ? isVoiceAwake
-          ? 'Awake — speak any bare command (start, pause, plus 10m, minus 5m, open, hide, sleep, mic off)'
-          : `Standby offline listening · Say "${wakeLabel}" to chime & wake · Click or Ctrl+Shift+V to pause mic`
-        : 'Start offline hands-free voice control (Ctrl+Shift+V)';
+          ? `${isAiBackend ? 'Gemini Audio AI (0 MB offline RAM)' : 'Offline Whisper/Vosk'} · Awake — speak any command ("start", "rename", "discard", "undo", "sleep")`
+          : `${isAiBackend ? 'Online Gemini AI + Silero VAD' : 'Offline Standby'} · Say "${wakeLabel}" to wake · Click or Ctrl+Shift+V to pause mic`
+        : 'Start hands-free voice control (Ctrl+Shift+V)';
 
   const syncStatusChip = (() => {
     if (cloudSyncStatus === 'error') {
@@ -713,8 +731,14 @@ function Stopwatch() {
                 <span className="voice-strip-badge">MODEL SETUP</span>
                 <span className="mono">
                   {voiceModelProgress.stage === 'preparing'
-                    ? 'Extracting offline en-IN voice model…'
-                    : `Downloading en-IN model ${voiceModelProgress.percent}% (${voiceModelProgress.downloadedMb}/${voiceModelProgress.totalMb} MB)`}
+                    ? 'Preparing local voice model…'
+                    : `Downloading ${
+                        voiceModelProgress.target === 'silero'
+                          ? 'Silero VAD'
+                          : voiceModelProgress.target === 'whisper'
+                            ? 'Whisper AI backup'
+                            : 'Vosk en-IN'
+                      } ${voiceModelProgress.percent}% (${voiceModelProgress.downloadedMb}/${voiceModelProgress.totalMb} MB)`}
                 </span>
               </div>
               <div className="voice-model-progress" style={{ marginTop: 6 }}>
@@ -734,16 +758,16 @@ function Stopwatch() {
               <span
                 className={`voice-strip-badge${isVoiceAwake ? ' is-awake' : ''}`}
               >
-                {isVoiceAwake ? 'AWAKE' : 'STANDBY'}
+                {voiceBackendShort} · {isVoiceAwake ? 'AWAKE' : 'STANDBY'}
               </span>
               <VoiceMicMeter />
               {voicePartialTranscript ? (
                 <span className="mono">
-                  Heard: &ldquo;{voicePartialTranscript}&rdquo;
+                  {voicePartialTranscript}
                 </span>
               ) : isVoiceAwake ? (
                 <span>
-                  Speak command: &ldquo;start 7B&rdquo; · &ldquo;pause&rdquo; · &ldquo;plus 10 minutes&rdquo; · &ldquo;minus 5 minutes&rdquo; · &ldquo;open&rdquo; · &ldquo;hide&rdquo; · &ldquo;sleep&rdquo; · &ldquo;mic off&rdquo;
+                  Speak command: &ldquo;start 7B&rdquo; · &ldquo;rename ...&rdquo; · &ldquo;plus 10m&rdquo; · &ldquo;minus 5m&rdquo; · &ldquo;save&rdquo; · &ldquo;discard&rdquo; · &ldquo;undo&rdquo; · &ldquo;sleep&rdquo;
                 </span>
               ) : lastVoiceTranscript ? (
                 <span className="mono">

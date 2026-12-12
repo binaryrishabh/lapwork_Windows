@@ -122,6 +122,22 @@ contextBridge.exposeInMainWorld("electronAPI", {
   voiceDeleteModel: () => ipcRenderer.invoke("voice:delete-model"),
   onVoiceModelProgress: (callback) =>
     subscribeChannel("voice:model-progress", callback),
+  voiceGetAllModelStatuses: () =>
+    ipcRenderer.invoke("voice:get-all-model-statuses"),
+  voicePrepareSilero: () => ipcRenderer.invoke("voice:prepare-silero"),
+  voiceDeleteSilero: () => ipcRenderer.invoke("voice:delete-silero"),
+  voicePrepareWhisper: () => ipcRenderer.invoke("voice:prepare-whisper"),
+  voiceDeleteWhisper: () => ipcRenderer.invoke("voice:delete-whisper"),
+  voicePrepareHybridRuntime: (options) =>
+    ipcRenderer.invoke("voice:prepare-hybrid-runtime", options),
+  voiceGetGeminiConfig: () => ipcRenderer.invoke("voice:get-gemini-config"),
+  voiceSetGeminiConfig: (options) =>
+    ipcRenderer.invoke("voice:set-gemini-config", options),
+  voiceClearGeminiKey: () => ipcRenderer.invoke("voice:clear-gemini-key"),
+  voiceTestGeminiKey: (options) =>
+    ipcRenderer.invoke("voice:test-gemini-key", options),
+  voiceGeminiInterpret: (req) =>
+    ipcRenderer.invoke("voice:gemini-interpret", req),
 
   presenceGetModelStatus: () =>
     ipcRenderer.invoke("presence:get-model-status"),
