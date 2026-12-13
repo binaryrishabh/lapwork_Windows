@@ -5,6 +5,7 @@ import {
   setPlatformAdapter,
   webFallbackAdapter,
 } from '../index';
+import { resetWebFallbackStorage } from '../webFallbackAdapter';
 import {
   setAndroidBridgeForTesting,
   type AndroidVoiceEventPayload,
@@ -28,6 +29,7 @@ import type { StudySession } from '../../types/study';
 
 describe('IndexedDB Adapter Fallback & Android Voice Bridge Routing', () => {
   beforeEach(async () => {
+    resetWebFallbackStorage();
     setPlatformAdapter(null);
     setAndroidBridgeForTesting(null);
     clearSheetsSyncDebounce();
@@ -58,6 +60,7 @@ describe('IndexedDB Adapter Fallback & Android Voice Bridge Routing', () => {
   });
 
   afterEach(() => {
+    resetWebFallbackStorage();
     setPlatformAdapter(null);
     setAndroidBridgeForTesting(null);
     clearSheetsSyncDebounce();

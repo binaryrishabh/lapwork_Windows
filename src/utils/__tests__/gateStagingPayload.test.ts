@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import {
   computeDueStagingDates,
   isValidAppsScriptWebhookUrl,
@@ -7,8 +7,15 @@ import {
   type StagingPushLogRow,
 } from '../../../electron/stagingSyncScheduler';
 import { setPlatformAdapter } from '../../platform';
-import { webFallbackAdapter } from '../../platform/webFallbackAdapter';
-import { useStudyStore } from '../../store/useStudyStore';
+import {
+  resetWebFallbackStorage,
+  webFallbackAdapter,
+} from '../../platform/webFallbackAdapter';
+import {
+  clearSheetsSyncDebounce,
+  createIdleTimerState,
+  useStudyStore,
+} from '../../store/useStudyStore';
 import {
   buildGateStagingPayload,
   extractItemNo,
@@ -22,9 +29,29 @@ import {
 } from '../gateStagingPayload';
 
 describe('GATE CSE Auto-Log (Raw) staging payload & 23:55 IST scheduler', () => {
-  afterEach(() => {
-    setPlatformAdapter(webFallbackAdapter);
-  });
+  const resetState = () => {
+    resetWebFallbackStorage();
+    setPlatformAdapter(null);
+    clearSheetsSyncDebounce();
+    useStudyStore.getState().clearDiscardUndo();
+    useStudyStore.setState({
+      activeTimer: createIdleTimerState('', 0, 0),
+      sessions: [],
+      todaySessions: [],
+      chapters: [],
+      settings: {},
+      deviceId: '',
+      isHydrated: false,
+      pendingSheetDates: [],
+      lastDiscardUndo: null,
+      autoPausedNotice: null,
+      voiceStatus: 'off',
+      voiceWakeStage: 'off',
+    });
+  };
+
+  beforeEach(resetState);
+  afterEach(resetState);
 
   test('maps all 13 GATE CSE codes to exact Master Tracker names and preserves others trimmed', () => {
     expect(mapSubjectToMasterTrackerName('EM')).toBe('Engineering Mathematics');

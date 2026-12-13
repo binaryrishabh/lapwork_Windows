@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import {
   clearGeminiKey,
   DEFAULT_GEMINI_MODEL,
@@ -14,7 +14,10 @@ import {
   type GeminiFetchLike,
 } from '../../../electron/geminiVoiceBridge';
 import { setPlatformAdapter } from '../../platform';
-import { webFallbackAdapter } from '../../platform/webFallbackAdapter';
+import {
+  resetWebFallbackStorage,
+  webFallbackAdapter,
+} from '../../platform/webFallbackAdapter';
 import {
   parseGeminiVoiceActions,
   parseGeminiVoiceResponse,
@@ -41,7 +44,45 @@ import {
   parseVoiceTranscript,
 } from '../voiceCommandParser';
 import { executeVoiceCommand } from '../voiceService';
-import { computeNetElapsedMs, UNDO_WINDOW_MS, useStudyStore } from '../../store/useStudyStore';
+import {
+  clearSheetsSyncDebounce,
+  computeNetElapsedMs,
+  createIdleTimerState,
+  UNDO_WINDOW_MS,
+  useStudyStore,
+} from '../../store/useStudyStore';
+
+function resetIsolatedTestStoreState(): void {
+  resetWebFallbackStorage();
+  setPlatformAdapter(null);
+  clearSheetsSyncDebounce();
+  useStudyStore.getState().clearDiscardUndo();
+  useStudyStore.setState({
+    activeTimer: createIdleTimerState('', 0, 0),
+    sessions: [],
+    todaySessions: [],
+    chapters: [],
+    settings: {},
+    deviceId: '',
+    isHydrated: false,
+    pendingSheetDates: [],
+    lastSheetsSyncAt: null,
+    lastSheetsSyncError: null,
+    lastDiscardUndo: null,
+    autoPausedNotice: null,
+    zenMode: false,
+    voiceStatus: 'off',
+    voiceWakeStage: 'off',
+  });
+}
+
+beforeEach(() => {
+  resetIsolatedTestStoreState();
+});
+
+afterEach(() => {
+  resetIsolatedTestStoreState();
+});
 import { ALL_BUILTIN_TAGS } from '../../utils/subjects';
 
 describe('HybridVoiceStateMachine (online priority, zero offline RAM, 60s stability)', () => {

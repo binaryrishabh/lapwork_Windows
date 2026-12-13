@@ -1,8 +1,13 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { IdleNudgeStateMachine } from '../../../electron/idleNudgeState';
 import { setPlatformAdapter } from '../../platform';
-import { webFallbackAdapter } from '../../platform/webFallbackAdapter';
 import {
+  resetWebFallbackStorage,
+  webFallbackAdapter,
+} from '../../platform/webFallbackAdapter';
+import {
+  clearSheetsSyncDebounce,
+  createIdleTimerState,
   getTodayTotalMs,
   useStudyStore,
 } from '../../store/useStudyStore';
@@ -26,6 +31,26 @@ import {
 } from '../pomodoro';
 
 describe('Adaptive Pomodoro, Flow-State Overtime, Separate Breaks & Guided Micro-Breaks', () => {
+  const resetState = () => {
+    resetWebFallbackStorage();
+    setPlatformAdapter(null);
+    clearSheetsSyncDebounce();
+    useStudyStore.getState().clearDiscardUndo();
+    useStudyStore.setState({
+      activeTimer: createIdleTimerState('', 0, 0),
+      sessions: [],
+      todaySessions: [],
+      chapters: [],
+      settings: {},
+      deviceId: '',
+      isHydrated: false,
+      lastDiscardUndo: null,
+    });
+  };
+
+  beforeEach(resetState);
+  afterEach(resetState);
+
   test('presets, custom clamping, Flowmodoro break calculation, and long-break round math', () => {
     expect({
       focusMinutes: POMODORO_PRESETS.classic.focusMinutes,

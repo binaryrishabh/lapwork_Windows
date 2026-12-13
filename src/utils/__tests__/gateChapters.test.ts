@@ -1,7 +1,15 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { setPlatformAdapter } from '../../platform';
-import { webFallbackAdapter } from '../../platform/webFallbackAdapter';
-import { computeNetElapsedMs, useStudyStore } from '../../store/useStudyStore';
+import {
+  resetWebFallbackStorage,
+  webFallbackAdapter,
+} from '../../platform/webFallbackAdapter';
+import {
+  clearSheetsSyncDebounce,
+  computeNetElapsedMs,
+  createIdleTimerState,
+  useStudyStore,
+} from '../../store/useStudyStore';
 import { computeSubjectChapterStats } from '../studyMetrics';
 import {
   buildInitialSeededChapters,
@@ -13,6 +21,26 @@ import {
 } from '../gateChapters';
 
 describe('Step 18 — Subject -> Chapter Catalog, Metrics & Store Lifecycle', () => {
+  const resetState = () => {
+    resetWebFallbackStorage();
+    setPlatformAdapter(null);
+    clearSheetsSyncDebounce();
+    useStudyStore.getState().clearDiscardUndo();
+    useStudyStore.setState({
+      activeTimer: createIdleTimerState('', 0, 0),
+      sessions: [],
+      todaySessions: [],
+      chapters: [],
+      settings: {},
+      deviceId: '',
+      isHydrated: false,
+      lastDiscardUndo: null,
+    });
+  };
+
+  beforeEach(resetState);
+  afterEach(resetState);
+
   test('1. Idempotent GATE CS & IT seeding respects existing tags and never resurrects deleted defaults', async () => {
     const seeded1 = buildInitialSeededChapters([], false, '2026-12-13T00:00:00.000Z');
     expect(seeded1.didSeed).toBe(true);

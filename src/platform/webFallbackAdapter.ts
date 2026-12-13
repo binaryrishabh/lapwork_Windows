@@ -15,6 +15,24 @@ const DEVICE_ID_KEY = 'lapwork:v3:deviceId';
 
 const memoryStorage = new Map<string, string>();
 
+/**
+ * Clears all persisted webFallbackAdapter state (useful between tests).
+ */
+export function resetWebFallbackStorage(): void {
+  memoryStorage.clear();
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(SESSIONS_KEY);
+      localStorage.removeItem(ACTIVE_TIMER_KEY);
+      localStorage.removeItem(SETTINGS_KEY);
+      localStorage.removeItem(CHAPTERS_KEY);
+      localStorage.removeItem(DEVICE_ID_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
 function readRaw(key: string): string | null {
   try {
     if (typeof localStorage !== 'undefined') {
