@@ -1,11 +1,12 @@
 import React, { useMemo, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   DEFAULT_WEEKDAY_GOAL_HOURS,
   getDailyGoalMs,
   useStudyStore,
 } from './store/useStudyStore';
 import { getLocalDateKey, type StudySession } from './types/study';
-import { formatFullDate, formatMs } from './utils/formatTime';
+import { formatFullDate, formatHoursDecimal, formatMs } from './utils/formatTime';
 import {
   computeStudyStreaks,
   computeSubjectChapterStats,
@@ -13,19 +14,18 @@ import {
 } from './utils/studyMetrics';
 import { getActiveTagsFromSettings, getSubjectMeta } from './utils/subjects';
 import { formatVideoLength } from './utils/videoLength';
-import StatsCards, { type AnalyticsSummary } from './Components/StatsCards';
+import ContributionGraph from './Components/ContributionGraph';
+import DayRule from './Components/DayRule';
 import TimeChart, { type ChartBarPoint } from './Components/TimeChart';
 import { showToast } from './Components/Toast';
 import {
   IconCheck,
   IconChevronDown,
-  IconEdit,
+  IconDotsThree,
   IconPlus,
-  IconTrash,
-  IconVideo,
-  IconX,
 } from './Components/icons';
 
+type ProgressTab = 'overview' | 'subjects';
 type AnalyticsPeriod = 'week' | 'month' | 'year';
 
 const MONTH_NAMES = [
@@ -44,6 +44,8 @@ const MONTH_NAMES = [
 ];
 
 function Stats() {
+  const navigate = useNavigate();
+
   const sessions = useStudyStore((s) => s.sessions);
   const chapters = useStudyStore((s) => s.chapters);
   const settings = useStudyStore((s) => s.settings);
@@ -52,9 +54,22 @@ function Stats() {
   const addChapter = useStudyStore((s) => s.addChapter);
   const renameChapter = useStudyStore((s) => s.renameChapter);
   const deleteChapter = useStudyStore((s) => s.deleteChapter);
+
+  const [tab, setTab] = useState<ProgressTab>('overview');
   const [period, setPeriod] = useState<AnalyticsPeriod>('week');
-  const [expandedSubjects, setExpandedSubjects] = useState<Record<string, boolean>>({});
-  const [newChapterDrafts, setNewChapterDrafts] = useState<Record<string, string>>({});
+  const [showAllSubjectsBreakdown, setShowAllSubjectsBreakdown] =
+    useState(false);
+
+  const [expandedSubjects, setExpandedSubjects] = useState<
+    Record<string, boolean>
+  >({});
+  const [showZeroHourSubjects, setShowZeroHourSubjects] = useState(false);
+  const [newChapterDrafts, setNewChapterDrafts] = useState<
+    Record<string, string>
+  >({});
+  const [openChapterMenuId, setOpenChapterMenuId] = useState<string | null>(
+    null,
+  );
   const [editingChapterId, setEditingChapterId] = useState<string | null>(null);
   const [editingChapterName, setEditingChapterName] = useState('');
 
@@ -63,56 +78,22 @@ function Stats() {
     [sessions, chapters, settings.custom_tags_json],
   );
 
-  const toggleSubjectExpanded = (subject: string) => {
-    setExpandedSubjects((prev) => ({
-      ...prev,
-      [subject]: !prev[subject],
-    }));
-  };
-
-  const handleToggleChapterDoneClick = async (
-    chapterId: string | null,
-    subject: string,
-    name: string,
-  ) => {
-    if (chapterId) {
-      await toggleChapterDone(chapterId);
-      return;
-    }
-    const created = await addChapter(subject, name);
-    if (created) {
-      await toggleChapterDone(created.id, true);
-    }
-  };
-
-  const handleAddChapterSubmit = async (subject: string) => {
-    const draft = (newChapterDrafts[subject] || '').trim();
-    if (!draft) return;
-    const created = await addChapter(subject, draft);
-    setNewChapterDrafts((prev) => ({ ...prev, [subject]: '' }));
-    if (created) {
-      showToast(`Added "${created.name}" to ${subject}`, 'success');
-    }
-  };
-
-  const handleSaveChapterRename = async (id: string) => {
-    const clean = editingChapterName.trim();
-    setEditingChapterId(null);
-    if (!clean) return;
-    await renameChapter(id, clean);
-    showToast('Chapter renamed', 'success');
-  };
-
   const weekdayGoalHours =
     Number(settings.weekday_goal_hours ?? DEFAULT_WEEKDAY_GOAL_HOURS) ||
     DEFAULT_WEEKDAY_GOAL_HOURS;
 
-  const { summary, chartPoints, subjectBreakdown, periodLabel, videoCoverage } = useMemo(() => {
+  const {
+    summary,
+    chartPoints,
+    subjectBreakdown,
+    periodLabel,
+    videoCoverage,
+    streaks,
+  } = useMemo(() => {
     const now = new Date();
     now.setHours(0, 0, 0, 0);
-    const streaks = computeStudyStreaks(sessions, now);
+    const computedStreaks = computeStudyStreaks(sessions, now);
 
-    // Group active sessions by local YYYY-MM-DD
     const daySessionsMap = new Map<string, StudySession[]>();
     for (const s of sessions) {
       if (s.deletedAt) continue;
@@ -173,7 +154,6 @@ function Stats() {
         });
       }
     } else {
-      // Year: 12 months of current year
       const year = now.getFullYear();
       const startOfYear = new Date(year, 0, 1);
       const dayOfYear =
@@ -198,7 +178,6 @@ function Stats() {
             bestDayMs = dayMs;
             bestDayLabel = formatFullDate(key);
           }
-
           const [yy, mm, dd] = key.split('-').map(Number);
           const dayDate = new Date(yy, mm - 1, dd);
           if (dayDate <= now && dayMs >= getDailyGoalMs(settings, dayDate)) {
@@ -223,7 +202,6 @@ function Stats() {
       (goalDaysMet / Math.max(1, totalPeriodDays)) * 100,
     );
 
-    // Category distribution
     const activeTags = getActiveTagsFromSettings(settings.custom_tags_json);
     const bySubjectMap = new Map<string, { ms: number; count: number }>();
     for (const s of periodSessions) {
@@ -242,27 +220,14 @@ function Stats() {
         meta: getSubjectMeta(code, activeTags),
         totalMs: data.ms,
         count: data.count,
-        pct: totalMs > 0 ? Math.round((data.ms / totalMs) * 100) : 0,
       }))
       .sort((a, b) => b.totalMs - a.totalMs);
 
-    const summaryObj: AnalyticsSummary = {
-      totalMs,
-      dailyAvgMs,
-      bestDayMs,
-      bestDayLabel,
-      currentStreak: streaks.currentStreak,
-      longestStreak: streaks.longestStreak,
-      goalHitRate,
-      goalDaysMet,
-      totalPeriodDays,
-    };
-
     const label =
       period === 'week'
-        ? 'Last 7 local days'
+        ? 'Last 7 days'
         : period === 'month'
-          ? 'Last 30 local days'
+          ? 'Last 30 days'
           : `${now.getFullYear()} monthly breakdown`;
 
     let totalVideoSeconds = 0;
@@ -280,7 +245,15 @@ function Stats() {
       totalVideoSeconds > 0 ? studiedVideoMs / 1000 / totalVideoSeconds : 0;
 
     return {
-      summary: summaryObj,
+      summary: {
+        totalMs,
+        dailyAvgMs,
+        bestDayMs,
+        bestDayLabel,
+        goalDaysMet,
+        totalPeriodDays,
+        goalHitRate,
+      },
       chartPoints: points,
       subjectBreakdown: breakdown,
       periodLabel: label,
@@ -290,385 +263,549 @@ function Stats() {
         studiedVideoMs,
         paceRatio,
       },
+      streaks: computedStreaks,
     };
   }, [sessions, settings, period]);
 
-  return (
-    <div className="page-container">
-      <header className="page-header analytics-header">
-        <div>
-          <h1 className="page-title">Analytics</h1>
-          <p className="page-subtitle">
-            Focus output, target adherence, and category breakdown
-          </p>
-        </div>
+  const todayKey = getLocalDateKey();
+  const todayGoalMs = getDailyGoalMs(settings);
+  const todaySessions = useMemo(
+    () =>
+      sessions.filter(
+        (s) =>
+          !s.deletedAt &&
+          (extractDateKey(s.date) ||
+            extractDateKey(s.startedAt) ||
+            extractDateKey(s.createdAt)) === todayKey,
+      ),
+    [sessions, todayKey],
+  );
 
-        <div className="segmented-control" role="tablist" aria-label="Time range">
-          {(
-            [
-              ['week', 'Week'],
-              ['month', 'Month'],
-              ['year', 'Year'],
-            ] as const
-          ).map(([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              role="tab"
-              aria-selected={period === key}
-              className={`segmented-btn ${period === key ? 'active' : ''}`}
-              onClick={() => setPeriod(key)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-      </header>
+  const todayRest = breakHistoryByDate[todayKey] ?? {
+    totalSeconds: 0,
+    breakCount: 0,
+    focusBlocksCompleted: 0,
+  };
+  const restMins = Math.round(todayRest.totalSeconds / 60);
 
-      <StatsCards summary={summary} />
+  const activeGroups = chapterGroups.filter(
+    (g) => g.totalStudyMs > 0 || g.doneCount > 0,
+  );
+  const zeroHourGroups = chapterGroups.filter(
+    (g) => g.totalStudyMs === 0 && g.doneCount === 0,
+  );
 
-      {(() => {
-        const todayRest = breakHistoryByDate[getLocalDateKey()] ?? {
-          totalSeconds: 0,
-          breakCount: 0,
-          focusBlocksCompleted: 0,
-        };
-        const restMins = Math.round(todayRest.totalSeconds / 60);
-        if (
-          todayRest.breakCount === 0 &&
-          todayRest.focusBlocksCompleted === 0
-        ) {
-          return null;
-        }
-        return (
-          <div className="rest-summary-line mono">
-            <span>
-              Today&apos;s Rest: <strong>{restMins}m</strong> ({todayRest.breakCount}{' '}
-              {todayRest.breakCount === 1 ? 'break' : 'breaks'})
-            </span>
-            {todayRest.focusBlocksCompleted > 0 && (
-              <span>
-                · <strong>{todayRest.focusBlocksCompleted}</strong> focus{' '}
-                {todayRest.focusBlocksCompleted === 1 ? 'block' : 'blocks'} completed
-              </span>
-            )}
-            <span className="rest-summary-note">
-              · Separate from study totals
-            </span>
-          </div>
-        );
-      })()}
+  const visibleSubjectBars = showAllSubjectsBreakdown
+    ? subjectBreakdown
+    : subjectBreakdown.slice(0, 6);
+  const maxSubjectMs = Math.max(1, subjectBreakdown[0]?.totalMs || 1);
 
-      {videoCoverage.count > 0 && (
-        <section className="surface-card video-coverage-banner">
-          <div className="video-coverage-item">
-            <span className="video-coverage-label">
-              <IconVideo size={14} /> Total Video Covered
-            </span>
-            <strong className="video-coverage-value mono">
-              {formatVideoLength(videoCoverage.totalVideoSeconds)}
-            </strong>
-            <span className="video-coverage-sub">
-              Across {videoCoverage.count} logged lecture
-              {videoCoverage.count === 1 ? '' : 's'}
-            </span>
-          </div>
+  const handleToggleChapterDoneClick = async (
+    chapterId: string | null,
+    subject: string,
+    name: string,
+  ) => {
+    if (chapterId) {
+      await toggleChapterDone(chapterId);
+      return;
+    }
+    const created = await addChapter(subject, name);
+    if (created) {
+      await toggleChapterDone(created.id, true);
+    }
+  };
 
-          <div className="video-coverage-divider" aria-hidden="true" />
+  const handleAddChapterSubmit = async (subject: string) => {
+    const draft = (newChapterDrafts[subject] || '').trim();
+    if (!draft) return;
+    const created = await addChapter(subject, draft);
+    setNewChapterDrafts((prev) => ({ ...prev, [subject]: '' }));
+    if (created) {
+      showToast(`Added "${created.name}" to ${subject}`, 'success');
+    }
+  };
 
-          <div className="video-coverage-item">
-            <span className="video-coverage-label">Study-to-Video Pace</span>
-            <strong className="video-coverage-value mono">
-              {videoCoverage.paceRatio.toFixed(2)}×
-            </strong>
-            <span className="video-coverage-sub">
-              Studied {formatMs(videoCoverage.studiedVideoMs, true)} vs{' '}
-              {formatVideoLength(videoCoverage.totalVideoSeconds)} video
+  const handleSaveChapterRename = async (id: string) => {
+    const clean = editingChapterName.trim();
+    setEditingChapterId(null);
+    if (!clean) return;
+    await renameChapter(id, clean);
+    showToast('Chapter renamed', 'success');
+  };
+
+  const renderLedgerGroup = (group: (typeof chapterGroups)[number]) => {
+    const isExpanded = Boolean(expandedSubjects[group.subject]);
+    return (
+      <section key={group.subject} className="subject-ledger-group">
+        <button
+          type="button"
+          className="subject-ledger-header"
+          aria-expanded={isExpanded}
+          onClick={() =>
+            setExpandedSubjects((prev) => ({
+              ...prev,
+              [group.subject]: !prev[group.subject],
+            }))
+          }
+        >
+          <div className="subject-ledger-left">
+            <span className="subject-ledger-title">{group.meta.label}</span>
+            <span className="subject-ledger-done-count num">
+              {group.doneCount} / {group.totalChaptersCount} done
             </span>
           </div>
-        </section>
-      )}
-
-      <div className="analytics-main-grid">
-        <section className="surface-card">
-          <TimeChart
-            points={chartPoints}
-            targetHours={period === 'year' ? null : weekdayGoalHours}
-            periodLabel={periodLabel}
-          />
-        </section>
-
-        <section className="surface-card subject-breakdown-card">
-          <div className="time-chart-header">
-            <div>
-              <h3 className="card-heading">Category Breakdown</h3>
-              <p className="card-subheading">
-                {subjectBreakdown.length} active tag
-                {subjectBreakdown.length === 1 ? '' : 's'}
-              </p>
-            </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--s-3)' }}>
+            <span className="subject-ledger-hours num">
+              {formatHoursDecimal(group.totalStudyMs)}
+            </span>
+            <IconChevronDown size={15} />
           </div>
+        </button>
 
-          {subjectBreakdown.length === 0 ? (
-            <div className="empty-state-compact">
-              No sessions recorded in this period.
-            </div>
-          ) : (
-            <div className="subject-bars-list">
-              {subjectBreakdown.map((item) => (
-                <div key={item.meta.code} className="subject-bar-row">
-                  <div className="subject-bar-head">
-                    <div className="subject-bar-name">
-                      <span
-                        className="subject-pill"
-                        data-subject={item.meta.colorToken}
-                      >
-                        <span className="subject-dot" />
-                        {item.meta.code}
-                      </span>
-                      <span className="subject-bar-label">{item.meta.label}</span>
-                    </div>
-
-                    <div className="subject-bar-stats mono">
-                      <span>{formatMs(item.totalMs, true)}</span>
-                      <span className="muted">{item.pct}%</span>
-                    </div>
-                  </div>
-
-                  <div className="subject-progress-track">
-                    <div
-                      className="subject-progress-fill subject-color"
-                      data-subject={item.meta.colorToken}
-                      style={{ width: `${Math.max(item.pct, 3)}%` }}
-                    />
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-      </div>
-
-      {/* Collapsible Subject -> Chapter Hours Breakdown */}
-      {chapterGroups.length > 0 && (
-        <section className="surface-card chapter-progress-card">
-          <div className="time-chart-header" style={{ marginBottom: 4 }}>
-            <div>
-              <h3 className="card-heading">Subject → Chapter Hours</h3>
-              <p className="card-subheading">
-                Cumulative hours logged per chapter and optional completion check
-              </p>
-            </div>
-          </div>
-
-          <div className="chapter-accordion-list">
-            {chapterGroups.map((group, idx) => {
-              const isExpanded =
-                expandedSubjects[group.subject] !== undefined
-                  ? expandedSubjects[group.subject]
-                  : idx === 0 && group.totalStudyMs > 0;
-
+        {isExpanded && (
+          <div className="chapter-ledger-body">
+            {group.chapters.map((row) => {
+              const isEditing =
+                editingChapterId !== null && editingChapterId === row.chapterId;
+              const menuOpen =
+                openChapterMenuId !== null && openChapterMenuId === row.key;
               return (
-                <div key={group.subject} className="chapter-subject-group">
+                <div key={row.key} className="chapter-ledger-row">
+                  {row.isUnassigned ? (
+                    <span />
+                  ) : (
+                    <button
+                      type="button"
+                      className="chapter-check-btn"
+                      aria-label={
+                        row.isDone
+                          ? `Mark "${row.name}" incomplete`
+                          : `Mark "${row.name}" complete`
+                      }
+                      aria-pressed={row.isDone}
+                      onClick={() =>
+                        void handleToggleChapterDoneClick(
+                          row.chapterId,
+                          group.subject,
+                          row.name,
+                        )
+                      }
+                    >
+                      <span
+                        className={`chapter-check-box ${
+                          row.isDone ? 'checked' : ''
+                        }`}
+                      >
+                        {row.isDone && <IconCheck size={12} />}
+                      </span>
+                    </button>
+                  )}
+
+                  {isEditing && row.chapterId ? (
+                    <input
+                      type="text"
+                      className="field-input"
+                      autoFocus
+                      value={editingChapterName}
+                      onChange={(e) => setEditingChapterName(e.target.value)}
+                      onBlur={() =>
+                        void handleSaveChapterRename(row.chapterId!)
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          void handleSaveChapterRename(row.chapterId!);
+                        } else if (e.key === 'Escape') {
+                          setEditingChapterId(null);
+                        }
+                      }}
+                    />
+                  ) : (
+                    <span
+                      className={`chapter-ledger-name ${
+                        row.isDone ? 'is-done' : ''
+                      } ${row.isUnassigned ? 'is-unassigned' : ''}`}
+                      title={row.name}
+                    >
+                      {row.name}
+                    </span>
+                  )}
+
+                  <span className="chapter-ledger-cell hide-mobile num">
+                    {row.totalVideoSeconds > 0
+                      ? formatVideoLength(row.totalVideoSeconds)
+                      : '—'}
+                  </span>
+
+                  <span className="chapter-ledger-cell hide-mobile num">
+                    {row.paceRatio ? `${row.paceRatio.toFixed(2)}×` : '—'}
+                  </span>
+
+                  <span className="chapter-ledger-cell hide-mobile num">
+                    {row.sessionCount > 0 ? `${row.sessionCount}` : '—'}
+                  </span>
+
                   <button
                     type="button"
-                    className="chapter-subject-header"
-                    aria-expanded={isExpanded}
-                    onClick={() => toggleSubjectExpanded(group.subject)}
+                    className="chapter-hours-link num"
+                    title="Filter History to this chapter"
+                    onClick={() => {
+                      const params = new URLSearchParams();
+                      params.set('subject', group.subject);
+                      if (row.isUnassigned) {
+                        params.set('chapter', '__unassigned__');
+                      } else {
+                        params.set('chapter', row.name);
+                      }
+                      navigate(`/history?${params.toString()}`);
+                    }}
                   >
-                    <div className="chapter-subject-left">
-                      <span
-                        className="subject-pill"
-                        data-subject={group.meta.colorToken}
-                      >
-                        <span className="subject-dot" />
-                        {group.meta.code}
-                      </span>
-                      <span className="chapter-subject-title">
-                        {group.meta.label}
-                      </span>
-                    </div>
-
-                    <div className="chapter-subject-right mono">
-                      {group.totalChaptersCount > 0 && (
-                        <span>
-                          {group.doneCount}/{group.totalChaptersCount} done
-                        </span>
-                      )}
-                      <strong>{formatMs(group.totalStudyMs, true)}</strong>
-                      <IconChevronDown
-                        size={14}
-                        className={`chapter-subject-chevron ${isExpanded ? 'open' : ''}`}
-                      />
-                    </div>
+                    {formatHoursDecimal(row.totalStudyMs)}
                   </button>
 
-                  {isExpanded && (
-                    <div className="chapter-rows-body">
-                      {group.chapters.map((row) => (
-                        <div key={row.key} className="chapter-stat-row">
-                          <div className="chapter-stat-left">
-                            {!row.isUnassigned ? (
-                              <button
-                                type="button"
-                                className={`chapter-done-check ${row.isDone ? 'checked' : ''}`}
-                                aria-label={
-                                  row.isDone
-                                    ? `Mark ${row.name} not done`
-                                    : `Mark ${row.name} done`
-                                }
-                                title={row.isDone ? 'Done' : 'Mark Done'}
-                                onClick={() =>
-                                  void handleToggleChapterDoneClick(
-                                    row.chapterId,
-                                    row.subject,
-                                    row.name,
-                                  )
-                                }
-                              >
-                                <IconCheck size={11} />
-                              </button>
-                            ) : (
-                              <span
-                                className="chapter-done-check disabled"
-                                aria-hidden="true"
-                              />
-                            )}
-
-                            {editingChapterId &&
-                            editingChapterId === row.chapterId ? (
-                              <form
-                                className="chapter-inline-edit"
-                                onSubmit={(e) => {
-                                  e.preventDefault();
-                                  void handleSaveChapterRename(row.chapterId!);
-                                }}
-                              >
-                                <input
-                                  type="text"
-                                  className="input-field input-sm"
-                                  value={editingChapterName}
-                                  onChange={(e) =>
-                                    setEditingChapterName(e.target.value)
-                                  }
-                                  autoFocus
-                                  onKeyDown={(e) => {
-                                    if (e.key === 'Escape') {
-                                      setEditingChapterId(null);
-                                    }
-                                  }}
-                                />
-                                <button
-                                  type="submit"
-                                  className="icon-btn"
-                                  title="Save chapter name"
-                                >
-                                  <IconCheck size={13} />
-                                </button>
-                                <button
-                                  type="button"
-                                  className="icon-btn"
-                                  title="Cancel"
-                                  onClick={() => setEditingChapterId(null)}
-                                >
-                                  <IconX size={13} />
-                                </button>
-                              </form>
-                            ) : (
-                              <span
-                                className={`chapter-row-name ${
-                                  row.isDone ? 'is-done' : ''
-                                } ${row.isUnassigned ? 'is-unassigned' : ''}`}
-                                title={row.name}
-                              >
-                                {row.name}
-                              </span>
-                            )}
-                          </div>
-
-                          <div className="chapter-row-right">
-                            {!row.isUnassigned &&
-                              row.chapterId &&
-                              editingChapterId !== row.chapterId && (
-                                <div className="chapter-row-actions">
-                                  <button
-                                    type="button"
-                                    className="icon-btn"
-                                    title="Rename chapter"
-                                    onClick={() => {
-                                      setEditingChapterId(row.chapterId);
-                                      setEditingChapterName(row.name);
-                                    }}
-                                  >
-                                    <IconEdit size={12} />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="icon-btn danger"
-                                    title="Remove chapter from catalog"
-                                    onClick={() => {
-                                      void deleteChapter(row.chapterId!);
-                                      showToast(
-                                        `Removed "${row.name}" from ${group.subject}`,
-                                        'info',
-                                      );
-                                    }}
-                                  >
-                                    <IconTrash size={12} />
-                                  </button>
-                                </div>
-                              )}
-
-                            <span className="chapter-row-meta mono">
-                              {row.sessionCount} session
-                              {row.sessionCount === 1 ? '' : 's'}
-                              {row.totalVideoSeconds > 0 && row.paceRatio !== null
-                                ? ` · Video ${formatVideoLength(row.totalVideoSeconds)} (${row.paceRatio.toFixed(2)}×)`
-                                : ''}
-                            </span>
-
-                            <span className="chapter-row-hours mono">
-                              {formatMs(row.totalStudyMs, true)}
-                            </span>
-                          </div>
-                        </div>
-                      ))}
-
-                      <form
-                        className="chapter-add-row"
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          void handleAddChapterSubmit(group.subject);
-                        }}
+                  {row.isUnassigned || !row.chapterId ? (
+                    <span />
+                  ) : (
+                    <div className="popover-anchor" style={{ justifySelf: 'end' }}>
+                      <button
+                        type="button"
+                        className="row-menu-btn"
+                        aria-label={`Chapter options for ${row.name}`}
+                        aria-expanded={menuOpen}
+                        onClick={() =>
+                          setOpenChapterMenuId((prev) =>
+                            prev === row.key ? null : row.key,
+                          )
+                        }
                       >
-                        <input
-                          type="text"
-                          className="input-field input-sm"
-                          placeholder={`+ Add ${group.subject} chapter...`}
-                          value={newChapterDrafts[group.subject] || ''}
-                          onChange={(e) =>
-                            setNewChapterDrafts((prev) => ({
-                              ...prev,
-                              [group.subject]: e.target.value,
-                            }))
-                          }
-                          maxLength={80}
-                        />
-                        <button
-                          type="submit"
-                          className="btn btn-sm btn-surface"
-                          disabled={!(newChapterDrafts[group.subject] || '').trim()}
-                        >
-                          <IconPlus size={12} /> Add Chapter
-                        </button>
-                      </form>
+                        <IconDotsThree size={15} />
+                      </button>
+
+                      {menuOpen && (
+                        <div className="row-menu-popover" role="menu">
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="popover-option"
+                            onClick={() => {
+                              setOpenChapterMenuId(null);
+                              setEditingChapterId(row.chapterId);
+                              setEditingChapterName(row.name);
+                            }}
+                          >
+                            Rename
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="popover-option btn-danger-text"
+                            onClick={() => {
+                              setOpenChapterMenuId(null);
+                              void deleteChapter(row.chapterId!).then(() =>
+                                showToast('Chapter removed', 'info'),
+                              );
+                            }}
+                          >
+                            Delete
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
               );
             })}
+
+            <form
+              className="chapter-add-inline"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleAddChapterSubmit(group.subject);
+              }}
+            >
+              <input
+                type="text"
+                className="field-input"
+                style={{ maxWidth: 280 }}
+                placeholder={`Add chapter to ${group.subject}...`}
+                value={newChapterDrafts[group.subject] || ''}
+                onChange={(e) =>
+                  setNewChapterDrafts((prev) => ({
+                    ...prev,
+                    [group.subject]: e.target.value,
+                  }))
+                }
+              />
+              <button type="submit" className="btn-outline-sm">
+                <IconPlus size={14} /> Add chapter
+              </button>
+            </form>
           </div>
-        </section>
+        )}
+      </section>
+    );
+  };
+
+  return (
+    <div className="page-wrap medium">
+      <div className="page-header-row">
+        <h1 className="page-heading">Progress</h1>
+      </div>
+
+      {/* Two Underline Text Tabs: Overview | Subjects */}
+      <div className="progress-tabs" role="tablist" aria-label="Progress sections">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'overview'}
+          className={`progress-tab ${tab === 'overview' ? 'active' : ''}`}
+          onClick={() => setTab('overview')}
+        >
+          Overview
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'subjects'}
+          className={`progress-tab ${tab === 'subjects' ? 'active' : ''}`}
+          onClick={() => setTab('subjects')}
+        >
+          Subjects
+        </button>
+      </div>
+
+      {tab === 'overview' ? (
+        <div className="progress-overview-stack">
+          {/* Lead Figure + Today's Day Rule */}
+          <section className="progress-lead-block">
+            <div className="section-header-inline" style={{ marginBottom: 0 }}>
+              <div className="progress-lead-figure num">
+                {formatMs(summary.totalMs, true)}
+              </div>
+              <div className="chart-range-tabs" role="tablist" aria-label="Progress period">
+                {(
+                  [
+                    ['week', '7d'],
+                    ['month', '30d'],
+                    ['year', 'Year'],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    role="tab"
+                    aria-selected={period === key}
+                    className={`chart-range-btn ${period === key ? 'active' : ''}`}
+                    onClick={() => setPeriod(key)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <DayRule
+              sessions={sessions}
+              todayKey={todayKey}
+              goalMs={todayGoalMs}
+              todaySessionCount={todaySessions.length}
+            />
+          </section>
+
+          {/* Single Row of 4 Borderless Serif KPIs */}
+          <section className="progress-kpi-strip" aria-label="Summary figures">
+            <div className="progress-kpi-item">
+              <span className="progress-kpi-value num">
+                {formatMs(summary.dailyAvgMs, true)}
+              </span>
+              <span className="progress-kpi-label">Daily average</span>
+            </div>
+
+            <div className="progress-kpi-item">
+              <span className="progress-kpi-value num">
+                {summary.goalDaysMet} / {summary.totalPeriodDays}
+              </span>
+              <span className="progress-kpi-label num">
+                Goal days met ({summary.goalHitRate}%)
+              </span>
+            </div>
+
+            <div className="progress-kpi-item">
+              <span className="progress-kpi-value num">
+                {streaks.currentStreak}d
+              </span>
+              <span className="progress-kpi-label num">
+                Current streak (best {streaks.longestStreak}d)
+              </span>
+            </div>
+
+            <div className="progress-kpi-item">
+              <span className="progress-kpi-value num">
+                {summary.bestDayMs > 0
+                  ? formatMs(summary.bestDayMs, true)
+                  : '0m'}
+              </span>
+              <span className="progress-kpi-label">
+                {summary.bestDayLabel
+                  ? `Best day · ${summary.bestDayLabel}`
+                  : 'Best day'}
+              </span>
+            </div>
+          </section>
+
+          {/* Calm Rest & Video Prose Notes */}
+          {(todayRest.breakCount > 0 ||
+            todayRest.focusBlocksCompleted > 0 ||
+            videoCoverage.count > 0) && (
+            <section className="progress-prose-notes">
+              {(todayRest.breakCount > 0 ||
+                todayRest.focusBlocksCompleted > 0) && (
+                <p className="num">
+                  Rest today: <strong>{restMins}m</strong> ({todayRest.breakCount}{' '}
+                  {todayRest.breakCount === 1 ? 'break' : 'breaks'}
+                  {todayRest.focusBlocksCompleted > 0
+                    ? `, ${todayRest.focusBlocksCompleted} focus block${todayRest.focusBlocksCompleted === 1 ? '' : 's'} completed`
+                    : ''}
+                  ). Separate from focus totals.
+                </p>
+              )}
+
+              {videoCoverage.count > 0 && (
+                <p className="num">
+                  Video covered:{' '}
+                  <strong>
+                    {formatVideoLength(videoCoverage.totalVideoSeconds)}
+                  </strong>{' '}
+                  across {videoCoverage.count} session
+                  {videoCoverage.count === 1 ? '' : 's'} · Study-to-video pace{' '}
+                  <strong>{videoCoverage.paceRatio.toFixed(2)}×</strong>.
+                </p>
+              )}
+            </section>
+          )}
+
+          {/* Focus Hours Bar Chart */}
+          <section>
+            <div className="section-header-inline">
+              <h2 className="section-heading">Focus hours</h2>
+            </div>
+            <TimeChart
+              points={chartPoints}
+              targetHours={period === 'year' ? null : weekdayGoalHours}
+              periodLabel={periodLabel}
+            />
+          </section>
+
+          {/* Activity Heatmap */}
+          <section>
+            <div className="section-header-inline">
+              <h2 className="section-heading">Activity</h2>
+              <span className="num" style={{ fontSize: 'var(--t-meta)', color: 'var(--ink-3)' }}>
+                {streaks.activeDaysThisYear} active day
+                {streaks.activeDaysThisYear === 1 ? '' : 's'} this year
+              </span>
+            </div>
+            <ContributionGraph
+              byDate={streaks.byDate}
+              selectedDate={null}
+              onSelectDate={(dateKey) => {
+                if (dateKey) navigate(`/history?date=${dateKey}`);
+              }}
+              dailyGoalMs={todayGoalMs}
+            />
+          </section>
+
+          {/* Top 6 Subjects Horizontal Rules */}
+          <section>
+            <div className="section-header-inline">
+              <h2 className="section-heading">Top subjects</h2>
+              <button
+                type="button"
+                className="btn-quiet btn-quiet-sm"
+                onClick={() => setTab('subjects')}
+              >
+                Manage chapters
+              </button>
+            </div>
+
+            {subjectBreakdown.length === 0 ? (
+              <p style={{ color: 'var(--ink-3)' }}>
+                No sessions recorded in this period.
+              </p>
+            ) : (
+              <>
+                <div className="subject-rule-list">
+                  {visibleSubjectBars.map((item) => (
+                    <div key={item.meta.code} className="subject-rule-row">
+                      <span
+                        className="subject-rule-name"
+                        title={item.meta.label}
+                      >
+                        {item.meta.label}
+                      </span>
+                      <div className="subject-rule-track">
+                        <div
+                          className="subject-rule-fill"
+                          style={{
+                            width: `${Math.max(2, Math.round((item.totalMs / maxSubjectMs) * 100))}%`,
+                          }}
+                        />
+                      </div>
+                      <span className="subject-rule-hours num">
+                        {formatMs(item.totalMs, true)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+
+                {subjectBreakdown.length > 6 && (
+                  <button
+                    type="button"
+                    className="disclosure-btn"
+                    onClick={() =>
+                      setShowAllSubjectsBreakdown((prev) => !prev)
+                    }
+                  >
+                    {showAllSubjectsBreakdown
+                      ? 'Show top 6'
+                      : `Show all ${subjectBreakdown.length} subjects`}
+                  </button>
+                )}
+              </>
+            )}
+          </section>
+        </div>
+      ) : (
+        <div className="subjects-ledger">
+          {activeGroups.length === 0 && zeroHourGroups.length === 0 ? (
+            <p style={{ color: 'var(--ink-3)' }}>No subjects tracked yet.</p>
+          ) : (
+            <>
+              {activeGroups.map(renderLedgerGroup)}
+
+              {zeroHourGroups.length > 0 && (
+                <div>
+                  <button
+                    type="button"
+                    className="disclosure-btn"
+                    aria-expanded={showZeroHourSubjects}
+                    onClick={() =>
+                      setShowZeroHourSubjects((prev) => !prev)
+                    }
+                  >
+                    <IconChevronDown size={14} />
+                    <span>
+                      {showZeroHourSubjects ? 'Hide' : 'Show'}{' '}
+                      {zeroHourGroups.length} subject
+                      {zeroHourGroups.length === 1 ? '' : 's'} with 0h
+                    </span>
+                  </button>
+
+                  {showZeroHourSubjects && zeroHourGroups.map(renderLedgerGroup)}
+                </div>
+              )}
+            </>
+          )}
+        </div>
       )}
     </div>
   );

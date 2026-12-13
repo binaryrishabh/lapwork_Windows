@@ -15,21 +15,31 @@ interface TimeChartProps {
   points: ChartBarPoint[];
   targetHours: number | null;
   periodLabel: string;
+  hoveredIdx?: number | null;
+  onHoveredIdxChange?: (idx: number | null) => void;
 }
 
 const SVG_WIDTH = 760;
-const SVG_HEIGHT = 240;
-const PAD_TOP = 20;
-const PAD_BOTTOM = 32;
+const SVG_HEIGHT = 200;
+const PAD_TOP = 16;
+const PAD_BOTTOM = 28;
 const PAD_LEFT = 40;
-const PAD_RIGHT = 16;
+const PAD_RIGHT = 12;
 
 const TimeChart: React.FC<TimeChartProps> = ({
   points,
   targetHours,
   periodLabel,
+  hoveredIdx: controlledIdx,
+  onHoveredIdxChange,
 }) => {
-  const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+  const [internalIdx, setInternalIdx] = useState<number | null>(null);
+  const activeIdx =
+    controlledIdx !== undefined ? controlledIdx : internalIdx;
+  const setActiveIdx = (idx: number | null) => {
+    setInternalIdx(idx);
+    onHoveredIdxChange?.(idx);
+  };
 
   const maxBarHours = points.reduce(
     (max, p) => (p.hours > max ? p.hours : max),
@@ -45,7 +55,7 @@ const TimeChart: React.FC<TimeChartProps> = ({
   const plotW = SVG_WIDTH - PAD_LEFT - PAD_RIGHT;
   const plotH = SVG_HEIGHT - PAD_TOP - PAD_BOTTOM;
 
-  const yTicks = [0, 0.25, 0.5, 0.75, 1].map((t) => ({
+  const yTicks = [0, 0.5, 1].map((t) => ({
     value: Math.round(niceMax * t * 10) / 10,
     y: PAD_TOP + plotH * (1 - t),
   }));
@@ -56,32 +66,31 @@ const TimeChart: React.FC<TimeChartProps> = ({
       : null;
 
   const slotW = points.length > 0 ? plotW / points.length : plotW;
-  const barW = Math.min(34, Math.max(8, slotW * 0.56));
-
-  const hoveredPoint = hoveredIdx !== null ? points[hoveredIdx] : null;
+  const barW = Math.min(34, Math.max(8, slotW * 0.54));
+  const hoveredPoint = activeIdx !== null ? points[activeIdx] : null;
 
   return (
-    <div className="time-chart-box">
-      <div className="time-chart-header">
-        <div>
-          <h3 className="card-heading">Focus Hours Trend</h3>
-          <p className="card-subheading">{periodLabel}</p>
-        </div>
-
+    <div>
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          minHeight: 22,
+          marginBottom: 'var(--s-2)',
+        }}
+      >
+        <span className="chart-tooltip-inline">{periodLabel}</span>
         {hoveredPoint ? (
-          <div className="chart-hover-readout mono">
-            <span>{hoveredPoint.label}</span>
-            <strong>{formatMs(hoveredPoint.totalMs, true)}</strong>
-            <span className="muted">
-              ({hoveredPoint.sessionCount} session
-              {hoveredPoint.sessionCount === 1 ? '' : 's'})
-            </span>
-          </div>
+          <span className="chart-tooltip-inline num">
+            <strong>{hoveredPoint.label}</strong> ·{' '}
+            {formatMs(hoveredPoint.totalMs, true)} ({hoveredPoint.sessionCount}{' '}
+            session{hoveredPoint.sessionCount === 1 ? '' : 's'})
+          </span>
         ) : targetHours ? (
-          <div className="chart-target-legend mono">
-            <span className="chart-target-dash" />
+          <span className="chart-tooltip-inline num">
             Target {targetHours}h/day
-          </div>
+          </span>
         ) : null}
       </div>
 
@@ -92,7 +101,6 @@ const TimeChart: React.FC<TimeChartProps> = ({
           role="img"
           aria-label="Focus hours bar chart"
         >
-          {/* Y-axis gridlines */}
           {yTicks.map((tick, idx) => (
             <g key={idx}>
               <line
@@ -106,14 +114,13 @@ const TimeChart: React.FC<TimeChartProps> = ({
                 x={PAD_LEFT - 8}
                 y={tick.y + 4}
                 textAnchor="end"
-                className="chart-axis-text mono"
+                className="chart-axis-text num"
               >
                 {tick.value}h
               </text>
             </g>
           ))}
 
-          {/* Target dashed reference line */}
           {targetY !== null && (
             <line
               x1={PAD_LEFT}
@@ -124,7 +131,6 @@ const TimeChart: React.FC<TimeChartProps> = ({
             />
           )}
 
-          {/* Bars */}
           {points.map((pt, idx) => {
             const xCenter = PAD_LEFT + slotW * idx + slotW / 2;
             const barH = Math.max(
@@ -133,9 +139,7 @@ const TimeChart: React.FC<TimeChartProps> = ({
             );
             const x = xCenter - barW / 2;
             const y = PAD_TOP + plotH - barH;
-            const isHovered = hoveredIdx === idx;
-            const hitTarget = pt.targetHours ? pt.hours >= pt.targetHours : false;
-
+            const isHovered = activeIdx === idx;
             const showLabel =
               points.length <= 14 ||
               idx === 0 ||
@@ -145,9 +149,13 @@ const TimeChart: React.FC<TimeChartProps> = ({
             return (
               <g
                 key={pt.key}
-                className="chart-bar-group"
-                onMouseEnter={() => setHoveredIdx(idx)}
-                onMouseLeave={() => setHoveredIdx(null)}
+                tabIndex={0}
+                role="button"
+                aria-label={`${pt.label}: ${formatMs(pt.totalMs, true)}`}
+                onMouseEnter={() => setActiveIdx(idx)}
+                onMouseLeave={() => setActiveIdx(null)}
+                onFocus={() => setActiveIdx(idx)}
+                onBlur={() => setActiveIdx(null)}
               >
                 <rect
                   x={PAD_LEFT + slotW * idx}
@@ -162,10 +170,8 @@ const TimeChart: React.FC<TimeChartProps> = ({
                     y={y}
                     width={barW}
                     height={barH}
-                    rx={Math.min(6, barW / 2)}
-                    className={`chart-bar ${hitTarget ? 'hit' : ''} ${
-                      isHovered ? 'hovered' : ''
-                    }`}
+                    rx={2}
+                    className={`chart-bar ${isHovered ? 'hovered' : ''}`}
                   />
                 ) : (
                   <rect
@@ -180,9 +186,9 @@ const TimeChart: React.FC<TimeChartProps> = ({
                 {showLabel && (
                   <text
                     x={xCenter}
-                    y={SVG_HEIGHT - 8}
+                    y={SVG_HEIGHT - 6}
                     textAnchor="middle"
-                    className={`chart-axis-text ${isHovered ? 'active' : ''}`}
+                    className={`chart-axis-text num ${isHovered ? 'active' : ''}`}
                   >
                     {pt.shortLabel}
                   </text>

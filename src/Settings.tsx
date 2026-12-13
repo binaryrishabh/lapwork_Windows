@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useTheme } from './hooks/useTheme';
 import { exportSetupBundle, parseSetupBundle } from './services/configBundle';
@@ -19,14 +19,14 @@ import {
 import {
   DEFAULT_WEEKDAY_GOAL_HOURS,
   DEFAULT_WEEKEND_GOAL_HOURS,
+  isSingleKeyShortcutsEnabled,
   useStudyStore,
 } from './store/useStudyStore';
-import { getLocalDateKey, type PomodoroPresetId, type StudySession, type TimerMode } from './types/study';
 import {
-  POMODORO_LIMITS,
-  POMODORO_PRESETS,
-  POMODORO_PRESET_ORDER,
-} from './utils/pomodoro';
+  getLocalDateKey,
+  type StudySession,
+  type TagPresetPack,
+} from './types/study';
 import {
   MICRO_BREAK_DURATION_OPTIONS,
   MICRO_BREAK_INTERVAL_OPTIONS,
@@ -38,6 +38,7 @@ import type {
   StagingStatusSnapshot,
 } from './types/global';
 import { formatDateIST } from './utils/gateStagingPayload';
+import { getActiveTagsFromSettings } from './utils/subjects';
 import {
   getHybridVoiceController,
   type VoiceEngineMode,
@@ -54,17 +55,7 @@ import { formatMs } from './utils/formatTime';
 import { formatVideoLength } from './utils/videoLength';
 import { showToast } from './Components/Toast';
 import VoiceMicMeter from './Components/VoiceMicMeter';
-import {
-  IconCheck,
-  IconChevronDown,
-  IconDatabase,
-  IconDownload,
-  IconMic,
-  IconMoon,
-  IconSettings,
-  IconSun,
-  IconTarget,
-} from './Components/icons';
+import { IconChevronDown, IconPlay, IconPlus } from './Components/icons';
 
 type SettingsTab = 'general' | 'voice' | 'guard' | 'sync' | 'updates';
 
@@ -189,6 +180,7 @@ function Settings() {
   const { theme, setTheme } = useTheme();
   const settings = useStudyStore((s) => s.settings);
   const sessions = useStudyStore((s) => s.sessions);
+  const chapters = useStudyStore((s) => s.chapters);
   const deviceId = useStudyStore((s) => s.deviceId);
   const sheetsSyncStatus = useStudyStore((s) => s.sheetsSyncStatus);
   const lastSheetsSyncAt = useStudyStore((s) => s.lastSheetsSyncAt);
@@ -199,14 +191,9 @@ function Settings() {
   const cloudSyncError = useStudyStore((s) => s.cloudSyncError);
   const lastCloudSyncAt = useStudyStore((s) => s.lastCloudSyncAt);
   const voiceStatus = useStudyStore((s) => s.voiceStatus);
-  const voiceWakeStage = useStudyStore((s) => s.voiceWakeStage);
-  const timerMode = useStudyStore((s) => s.timerMode);
-  const pomodoroConfig = useStudyStore((s) => s.pomodoroConfig);
   const microBreakConfig = useStudyStore((s) => s.microBreakConfig);
-  const setTimerModeConfig = useStudyStore((s) => s.setTimerModeConfig);
   const setMicroBreakConfig = useStudyStore((s) => s.setMicroBreakConfig);
   const hybridVoiceState = useStudyStore((s) => s.hybridVoiceState);
-  const voicePartialTranscript = useStudyStore((s) => s.voicePartialTranscript);
   const voiceModelProgress = useStudyStore((s) => s.voiceModelProgress);
   const voiceModelStatus = useStudyStore((s) => s.voiceModelStatus);
   const lastVoiceTranscript = useStudyStore((s) => s.lastVoiceTranscript);
@@ -215,7 +202,10 @@ function Settings() {
   const voiceError = useStudyStore((s) => s.voiceError);
 
   const setSetting = useStudyStore((s) => s.setSetting);
-  const chapters = useStudyStore((s) => s.chapters);
+  const addCustomTag = useStudyStore((s) => s.addCustomTag);
+  const renameTag = useStudyStore((s) => s.renameTag);
+  const removeCustomTag = useStudyStore((s) => s.removeCustomTag);
+  const applyTagPreset = useStudyStore((s) => s.applyTagPreset);
   const importSessions = useStudyStore((s) => s.importSessions);
   const importChapters = useStudyStore((s) => s.importChapters);
   const testSheetsConnection = useStudyStore((s) => s.testSheetsConnection);
@@ -256,6 +246,12 @@ function Settings() {
   const [closeToTray, setCloseToTray] = useState(
     settings.close_to_tray !== 'false',
   );
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [tagsOpen, setTagsOpen] = useState(false);
+  const [newTagCode, setNewTagCode] = useState('');
+  const [newTagLabel, setNewTagLabel] = useState('');
+  const [editingTagCode, setEditingTagCode] = useState<string | null>(null);
+  const [editingTagLabel, setEditingTagLabel] = useState('');
 
   // Voice
   const [wakeWord, setWakeWord] = useState(
@@ -299,6 +295,10 @@ function Settings() {
       ? settings.voice_awake_seconds
       : '60',
   );
+  const [micTesting, setMicTesting] = useState(false);
+  const [micTestLevel, setMicTestLevel] = useState(0);
+  const micTestCleanupRef = useRef<(() => void) | null>(null);
+
   const [modelBusy, setModelBusy] = useState(false);
   const [sileroBusy, setSileroBusy] = useState(false);
   const [whisperBusy, setWhisperBusy] = useState(false);
@@ -320,7 +320,6 @@ function Settings() {
   const [localWakeGate, setLocalWakeGate] = useState(
     settings.voice_local_wake_gate !== 'false',
   );
-  const [geminiEditing, setGeminiEditing] = useState(false);
   const [geminiKeyInput, setGeminiKeyInput] = useState('');
   const [geminiModel, setGeminiModel] = useState(
     settings.voice_gemini_model || DEFAULT_GEMINI_MODEL_ID,
@@ -336,7 +335,8 @@ function Settings() {
     ok: boolean;
     text: string;
   } | null>(null);
-  const [voiceDrawerOpen, setVoiceDrawerOpen] = useState(false);
+  const [voiceDiagOpen, setVoiceDiagOpen] = useState(false);
+  const [voiceCommandsOpen, setVoiceCommandsOpen] = useState(false);
   const [voiceTestPhrase, setVoiceTestPhrase] = useState(
     'Timer minus 60 minutes',
   );
@@ -368,25 +368,6 @@ function Settings() {
     useState<IdleNudgeLiveStatusPayload | null>(null);
 
   // Sync & Data
-  const [sheetsUrl, setSheetsUrl] = useState(
-    settings.sheets_webhook_url ?? '',
-  );
-  const [sheetsSecret, setSheetsSecret] = useState(
-    settings.sheets_webhook_secret ?? '',
-  );
-  const [showSecret, setShowSecret] = useState(false);
-  const [sheetsAutoSync, setSheetsAutoSync] = useState(
-    settings.sheets_auto_sync !== 'false',
-  );
-  const [sheetsBusyAction, setSheetsBusyAction] = useState<
-    'test' | 'today' | 'week' | null
-  >(null);
-  const [sheetsDrawerOpen, setSheetsDrawerOpen] = useState(false);
-  const [legacySheetsExpanded, setLegacySheetsExpanded] = useState(() =>
-    Boolean((settings.sheets_webhook_url ?? '').trim()),
-  );
-
-  // Nightly GATE CSE Auto-Log (Raw) Staging Push
   const [stagingEnabled, setStagingEnabled] = useState(
     settings.staging_sync_enabled === 'true',
   );
@@ -408,6 +389,23 @@ function Settings() {
     'save' | 'secret' | 'test' | 'today' | 'date' | null
   >(null);
 
+  const [sheetsUrl, setSheetsUrl] = useState(
+    settings.sheets_webhook_url ?? '',
+  );
+  const [sheetsSecret, setSheetsSecret] = useState(
+    settings.sheets_webhook_secret ?? '',
+  );
+  const [showSecret, setShowSecret] = useState(false);
+  const [sheetsAutoSync, setSheetsAutoSync] = useState(
+    settings.sheets_auto_sync !== 'false',
+  );
+  const [sheetsBusyAction, setSheetsBusyAction] = useState<
+    'test' | 'today' | 'week' | null
+  >(null);
+  const [legacySheetsExpanded, setLegacySheetsExpanded] = useState(() =>
+    Boolean((settings.sheets_webhook_url ?? '').trim()),
+  );
+
   const [firebaseEnabled, setFirebaseEnabled] = useState(
     settings.firebase_sync_enabled === 'true',
   );
@@ -421,10 +419,9 @@ function Settings() {
   const [cloudBusyAction, setCloudBusyAction] = useState<
     'save' | 'test' | 'sync' | 'pull' | null
   >(null);
-  const [cloudDrawerOpen, setCloudDrawerOpen] = useState(false);
-  const [transferDrawerOpen, setTransferDrawerOpen] = useState(false);
   const [setupPasteInput, setSetupPasteInput] = useState('');
   const [importingBundle, setImportingBundle] = useState(false);
+  const jsonImportRef = useRef<HTMLInputElement>(null);
 
   // Updates
   const [installedVersion, setInstalledVersion] = useState(() =>
@@ -434,6 +431,12 @@ function Settings() {
     status: 'idle',
     platform: getUpdatePlatform(),
   });
+
+  const activeTags = useMemo(
+    () => getActiveTagsFromSettings(settings.custom_tags_json),
+    [settings.custom_tags_json],
+  );
+  const singleKeyEnabled = isSingleKeyShortcutsEnabled(settings);
 
   useEffect(() => {
     setWeekdayGoal(
@@ -479,6 +482,7 @@ function Settings() {
         ? settings.voice_awake_seconds
         : '60',
     );
+    setLocalWakeGate(settings.voice_local_wake_gate !== 'false');
     setPresenceEnabled(settings.presence_auto_pause_enabled === 'true');
     setPresenceGrace(settings.presence_grace_seconds ?? '45');
     setSelectedCameraId(settings.presence_camera_device_id ?? '');
@@ -516,10 +520,13 @@ function Settings() {
     };
   }, []);
 
-  const totalStudyMs = sessions.reduce(
-    (sum, s) => sum + (s.deletedAt ? 0 : Math.max(0, s.totalMs)),
-    0,
-  );
+  useEffect(() => {
+    return () => {
+      micTestCleanupRef.current?.();
+      micTestCleanupRef.current = null;
+    };
+  }, []);
+
   const isElectron =
     typeof window !== 'undefined' && typeof window.electronAPI !== 'undefined';
   const hasDesktopVosk =
@@ -589,14 +596,6 @@ function Settings() {
               if (cfg.model) {
                 setGeminiModel(cfg.model);
                 setIsCustomGeminiModel(!isGeminiPresetModel(cfg.model));
-                if (settings.voice_gemini_model !== cfg.model) {
-                  useStudyStore.setState((s) => ({
-                    settings: {
-                      ...s.settings,
-                      voice_gemini_model: cfg.model,
-                    },
-                  }));
-                }
               }
             }
           })
@@ -627,16 +626,6 @@ function Settings() {
               setNudgeSnoozedUntilMs(res.snoozedUntilMs || 0);
             })
             .catch(() => {});
-        } else {
-          void window.electronAPI
-            ?.appGetIdleNudgeConfig?.()
-            .then((res) => {
-              if (!active || !res) return;
-              setNudgeEnabled(res.config.enabled);
-              setNudgeRepeatMins(String(res.config.repeatMinutes));
-              setNudgeSnoozedUntilMs(res.snoozedUntilMs || 0);
-            })
-            .catch(() => {});
         }
       };
       pollNudgeStatus();
@@ -664,9 +653,7 @@ function Settings() {
 
     return () => {
       active = false;
-      if (nudgePollTimer !== null) {
-        window.clearInterval(nudgePollTimer);
-      }
+      if (nudgePollTimer !== null) window.clearInterval(nudgePollTimer);
       unsubStaging?.();
       navigator.mediaDevices?.removeEventListener?.(
         'devicechange',
@@ -675,12 +662,14 @@ function Settings() {
     };
   }, [
     hasDesktopVosk,
+    hasDesktopHybrid,
     hasDesktopAutomation,
     refreshVoiceModelStatus,
+    refreshHybridVoiceState,
     refreshPresenceModelStatus,
-    voiceStatus,
   ]);
 
+  // Handlers
   const saveTargets = async (e: React.FormEvent) => {
     e.preventDefault();
     const wd = Math.min(
@@ -693,21 +682,17 @@ function Settings() {
     );
     await setSetting('weekday_goal_hours', String(wd));
     await setSetting('weekend_goal_hours', String(we));
-    showToast('Focus targets saved', 'success');
+    showToast('Daily goals saved', 'success');
   };
 
   const handleToggleCloseToTray = async (checked: boolean) => {
     setCloseToTray(checked);
     await setSetting('close_to_tray', String(checked));
-    const api =
-      typeof window !== 'undefined' ? window.electronAPI : undefined;
-    if (api?.appSetCloseToTray) {
-      await api.appSetCloseToTray(checked);
-    }
+    await window.electronAPI?.appSetCloseToTray?.(checked);
     showToast(
       checked
-        ? 'Lapwork will keep running in System Tray on close'
-        : 'Window close button will confirm & exit Lapwork',
+        ? 'Closing window hides to System Tray'
+        : 'Closing window confirms & quits',
       'success',
     );
   };
@@ -715,21 +700,109 @@ function Settings() {
   const handleToggleWakeStartup = async (checked: boolean) => {
     setWakeStartup(checked);
     await setSetting('voice_wake_on_startup', String(checked));
-    const api =
-      typeof window !== 'undefined' ? window.electronAPI : undefined;
-    if (api?.appSetWakeStartup) {
-      const res = await api.appSetWakeStartup(checked);
-      if (!res.ok) {
-        showToast(res.error || 'Could not update Windows startup setting', 'error');
-        return;
-      }
+    const res = await window.electronAPI?.appSetWakeStartup?.(checked);
+    if (res && !res.ok) {
+      showToast(res.error || 'Could not update Windows startup', 'error');
+      return;
     }
     showToast(
-      checked
-        ? 'Windows startup enabled'
-        : 'Windows startup disabled',
+      checked ? 'Windows startup enabled' : 'Windows startup disabled',
       'success',
     );
+  };
+
+  const handleAddTagSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const label = newTagLabel.trim();
+    const code = (newTagCode.trim() || label).slice(0, 14);
+    if (!code || !label) return;
+    await addCustomTag({
+      code,
+      label,
+      colorToken: 'subject-general',
+      custom: true,
+    });
+    setNewTagCode('');
+    setNewTagLabel('');
+    showToast(`Added subject "${label}"`, 'success');
+  };
+
+  const handleToggleMicTest = async () => {
+    if (micTesting) {
+      micTestCleanupRef.current?.();
+      micTestCleanupRef.current = null;
+      setMicTesting(false);
+      setMicTestLevel(0);
+      return;
+    }
+
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices?.getUserMedia
+    ) {
+      showToast('Microphone API unavailable', 'error');
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: selectedMicId
+          ? {
+              deviceId: { exact: selectedMicId },
+              autoGainControl: true,
+              noiseSuppression: true,
+              echoCancellation: true,
+            }
+          : {
+              autoGainControl: true,
+              noiseSuppression: true,
+              echoCancellation: true,
+            },
+      });
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext })
+          .webkitAudioContext;
+      const ctx = new AudioCtx();
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      source.connect(analyser);
+      const buffer = new Float32Array(analyser.fftSize);
+      setMicTesting(true);
+
+      const timer = window.setInterval(() => {
+        analyser.getFloatTimeDomainData(buffer);
+        let sq = 0;
+        for (let i = 0; i < buffer.length; i++) {
+          sq += buffer[i] * buffer[i];
+        }
+        const rms = Math.sqrt(sq / buffer.length);
+        const dB = rms > 0 ? 20 * Math.log10(Math.max(rms, 1e-6)) : -120;
+        const pct =
+          dB <= -42
+            ? 0
+            : Math.min(100, Math.max(0, Math.round(((dB + 42) / 36) * 100)));
+        setMicTestLevel(pct);
+      }, 90);
+
+      const autoStop = window.setTimeout(() => {
+        micTestCleanupRef.current?.();
+        micTestCleanupRef.current = null;
+        setMicTesting(false);
+        setMicTestLevel(0);
+      }, 8000);
+
+      micTestCleanupRef.current = () => {
+        window.clearInterval(timer);
+        window.clearTimeout(autoStop);
+        source.disconnect();
+        void ctx.close().catch(() => {});
+        stream.getTracks().forEach((t) => t.stop());
+      };
+    } catch (err: any) {
+      showToast(err?.message || 'Could not access microphone', 'error');
+    }
   };
 
   const saveVoiceConfig = async (e: React.FormEvent) => {
@@ -748,29 +821,6 @@ function Settings() {
       await startVoiceListening();
     }
     showToast('Voice settings saved', 'success');
-  };
-
-  const handleMicChange = async (nextId: string) => {
-    setSelectedMicId(nextId);
-    await setSetting('voice_mic_device_id', nextId);
-    if (voiceStatus === 'listening') {
-      await startVoiceListening();
-    }
-  };
-
-  const handleMicSensitivityChange = async (
-    nextSens: 'normal' | 'high' | 'max',
-  ) => {
-    setMicSensitivity(nextSens);
-    await setSetting('voice_mic_sensitivity', nextSens);
-    if (!hasDesktopHybrid && voiceStatus === 'listening') {
-      await startVoiceListening();
-    }
-  };
-
-  const handleAwakeSecondsChange = async (nextVal: string) => {
-    setAwakeSeconds(nextVal);
-    await setSetting('voice_awake_seconds', nextVal);
   };
 
   const handleToggleAlwaysListen = async (checked: boolean) => {
@@ -792,82 +842,6 @@ function Settings() {
     }
   };
 
-  const handleModelAction = async (redownload: boolean) => {
-    if (modelBusy) return;
-    setModelBusy(true);
-    try {
-      if (redownload) {
-        await deleteVoiceModel();
-      }
-      const res = await prepareVoiceModel();
-      await refreshHybridVoiceState();
-      if (res.ok) {
-        showToast('Offline en-IN speech model is ready', 'success');
-      } else {
-        showToast(res.error || 'Failed to download en-IN speech model', 'error');
-      }
-    } finally {
-      setModelBusy(false);
-    }
-  };
-
-  const handleDeleteVoiceModel = async () => {
-    if (modelBusy) return;
-    setModelBusy(true);
-    try {
-      await deleteVoiceModel();
-      await refreshHybridVoiceState();
-      showToast('Cached en-IN voice model removed', 'info');
-    } finally {
-      setModelBusy(false);
-    }
-  };
-
-  const handleEngineModeChange = async (nextMode: VoiceEngineMode) => {
-    setVoiceEngineMode(nextMode);
-    await setSetting('voice_engine_mode', nextMode);
-    await refreshHybridVoiceState();
-  };
-
-  const handleSaveGeminiConfig = async () => {
-    const api = window.electronAPI;
-    if (!api?.voiceSetGeminiConfig || geminiBusy) return;
-    setGeminiBusy(true);
-    setGeminiTestStatus(null);
-    const cleanedInputModel =
-      geminiModel.trim().replace(/^models\//i, '').trim() ||
-      DEFAULT_GEMINI_MODEL_ID;
-    try {
-      const nextCfg = await api.voiceSetGeminiConfig({
-        ...(geminiKeyInput.trim() ? { apiKey: geminiKeyInput.trim() } : {}),
-        model: cleanedInputModel,
-      });
-      setGeminiConfig(nextCfg);
-      setGeminiModel(nextCfg.model);
-      setIsCustomGeminiModel(!isGeminiPresetModel(nextCfg.model));
-      setGeminiKeyInput('');
-      if (nextCfg.configured) {
-        setGeminiEditing(false);
-      }
-      const nextPool = await api.voiceGetApiKeyPool?.();
-      if (Array.isArray(nextPool)) {
-        setGeminiKeyPool(nextPool);
-      }
-      await setSetting('voice_gemini_model', nextCfg.model);
-      await refreshHybridVoiceState();
-      showToast(
-        geminiKeyInput.trim()
-          ? `Gemini key & model (${nextCfg.model}) saved`
-          : `Gemini model updated to ${nextCfg.model}`,
-        'success',
-      );
-    } catch (err: any) {
-      showToast(err?.message || 'Failed to save Gemini config', 'error');
-    } finally {
-      setGeminiBusy(false);
-    }
-  };
-
   const handleAddPoolKey = async () => {
     const api = window.electronAPI;
     const rawKey = newPoolKeyInput.trim();
@@ -879,17 +853,13 @@ function Settings() {
         apiKey: rawKey,
         ...(newPoolKeyLabel.trim() ? { label: newPoolKeyLabel.trim() } : {}),
       });
-      if (Array.isArray(res.pool)) {
-        setGeminiKeyPool(res.pool);
-      }
-      if (res.config) {
-        setGeminiConfig(res.config);
-      }
+      if (Array.isArray(res.pool)) setGeminiKeyPool(res.pool);
+      if (res.config) setGeminiConfig(res.config);
       if (res.ok) {
         setNewPoolKeyInput('');
         setNewPoolKeyLabel('');
         await refreshHybridVoiceState();
-        showToast('API key added to Gemini rotation pool', 'success');
+        showToast('API key added to pool', 'success');
       } else {
         showToast(res.error || 'Could not add API key', 'error');
       }
@@ -902,58 +872,32 @@ function Settings() {
     const api = window.electronAPI;
     if (!api?.voiceRemoveApiKey || geminiBusy) return;
     setGeminiBusy(true);
-    setGeminiTestStatus(null);
     try {
       const res = await api.voiceRemoveApiKey({ id });
-      if (Array.isArray(res.pool)) {
-        setGeminiKeyPool(res.pool);
-      }
-      if (res.config) {
-        setGeminiConfig(res.config);
-      }
+      if (Array.isArray(res.pool)) setGeminiKeyPool(res.pool);
+      if (res.config) setGeminiConfig(res.config);
       await refreshHybridVoiceState();
-      showToast('Removed API key from pool', 'info');
+      showToast('Removed API key', 'info');
     } finally {
       setGeminiBusy(false);
     }
   };
 
-  const handleResetKeyCooldowns = async () => {
+  const handleSaveGeminiModel = async () => {
     const api = window.electronAPI;
-    if (!api?.voiceResetKeyCooldowns || geminiBusy) return;
+    if (!api?.voiceSetGeminiConfig || geminiBusy) return;
+    const cleaned =
+      geminiModel.trim().replace(/^models\//i, '').trim() ||
+      DEFAULT_GEMINI_MODEL_ID;
     setGeminiBusy(true);
     try {
-      const pool = await api.voiceResetKeyCooldowns();
-      if (Array.isArray(pool)) {
-        setGeminiKeyPool(pool);
-      }
-      await refreshHybridVoiceState();
-      showToast('Cleared quota cooldowns for all keys', 'info');
-    } finally {
-      setGeminiBusy(false);
-    }
-  };
-
-  const handleToggleLocalWakeGate = async (checked: boolean) => {
-    setLocalWakeGate(checked);
-    await setSetting('voice_local_wake_gate', String(checked));
-    getHybridVoiceController().setLocalWakeGateEnabled(checked);
-    await refreshHybridVoiceState();
-  };
-
-  const handleClearGeminiKey = async () => {
-    const api = window.electronAPI;
-    if (!api?.voiceClearGeminiKey || geminiBusy) return;
-    setGeminiBusy(true);
-    setGeminiTestStatus(null);
-    try {
-      const nextCfg = await api.voiceClearGeminiKey();
+      const nextCfg = await api.voiceSetGeminiConfig({ model: cleaned });
       setGeminiConfig(nextCfg);
-      setGeminiKeyPool([]);
-      setGeminiKeyInput('');
-      setGeminiEditing(true);
+      setGeminiModel(nextCfg.model);
+      setIsCustomGeminiModel(!isGeminiPresetModel(nextCfg.model));
+      await setSetting('voice_gemini_model', nextCfg.model);
       await refreshHybridVoiceState();
-      showToast('Gemini API key cleared', 'info');
+      showToast(`Gemini model saved (${nextCfg.model})`, 'success');
     } finally {
       setGeminiBusy(false);
     }
@@ -970,24 +914,43 @@ function Settings() {
         model: geminiModel,
       });
       if (res.ok) {
-        const epLabel =
-          res.endpointMode === 'vertex_express'
-            ? 'Vertex Express'
-            : 'Developer API';
-        const msg = `Connected (${res.model} · ${epLabel}) in ${res.latencyMs ?? 0}ms`;
+        const msg = `Connected (${res.model}) in ${res.latencyMs ?? 0}ms`;
         setGeminiTestStatus({ ok: true, text: msg });
         showToast(msg, 'success');
       } else {
-        const msg = `${res.errorCode || 'ERROR'}: ${res.error || 'Connection failed'}`;
+        const msg = `${res.errorCode || 'ERROR'}: ${res.error || 'Failed'}`;
         setGeminiTestStatus({ ok: false, text: msg });
         showToast(msg, 'error');
       }
       const nextPool = await api.voiceGetApiKeyPool?.();
-      if (Array.isArray(nextPool)) {
-        setGeminiKeyPool(nextPool);
-      }
+      if (Array.isArray(nextPool)) setGeminiKeyPool(nextPool);
     } finally {
       setGeminiBusy(false);
+    }
+  };
+
+  const handleToggleLocalWakeGate = async (checked: boolean) => {
+    setLocalWakeGate(checked);
+    await setSetting('voice_local_wake_gate', String(checked));
+    getHybridVoiceController().setLocalWakeGateEnabled(checked);
+    await refreshHybridVoiceState();
+  };
+
+  const handleModelAction = async (redownload: boolean) => {
+    if (modelBusy) return;
+    setModelBusy(true);
+    try {
+      if (redownload) await deleteVoiceModel();
+      const res = await prepareVoiceModel();
+      await refreshHybridVoiceState();
+      showToast(
+        res.ok
+          ? 'Offline en-IN speech model ready'
+          : res.error || 'Download failed',
+        res.ok ? 'success' : 'error',
+      );
+    } finally {
+      setModelBusy(false);
     }
   };
 
@@ -996,29 +959,13 @@ function Settings() {
     if (!api?.voicePrepareSilero || sileroBusy) return;
     setSileroBusy(true);
     try {
-      if (redownload) {
-        await api.voiceDeleteSilero?.();
-      }
+      if (redownload) await api.voiceDeleteSilero?.();
       const res = await api.voicePrepareSilero();
       await refreshHybridVoiceState();
-      if (res.ok) {
-        showToast('Silero VAD v5 model (~2.3 MB) is ready', 'success');
-      } else {
-        showToast(res.error || 'Failed to download Silero VAD', 'error');
-      }
-    } finally {
-      setSileroBusy(false);
-    }
-  };
-
-  const handleDeleteSilero = async () => {
-    const api = window.electronAPI;
-    if (!api?.voiceDeleteSilero || sileroBusy) return;
-    setSileroBusy(true);
-    try {
-      await api.voiceDeleteSilero();
-      await refreshHybridVoiceState();
-      showToast('Silero VAD cache removed', 'info');
+      showToast(
+        res.ok ? 'Silero VAD v5 ready' : res.error || 'Download failed',
+        res.ok ? 'success' : 'error',
+      );
     } finally {
       setSileroBusy(false);
     }
@@ -1032,62 +979,19 @@ function Settings() {
       useStudyStore.setState({ voiceModelProgress: progress });
     });
     try {
-      if (redownload) {
-        await api.voiceDeleteWhisper?.();
-      }
+      if (redownload) await api.voiceDeleteWhisper?.();
       const res = await api.voicePrepareWhisper();
       useStudyStore.setState({ voiceModelProgress: null });
       await refreshHybridVoiceState();
-      if (res.ok) {
-        showToast('Offline Whisper backup (~80 MB) is ready', 'success');
-      } else {
-        showToast(res.error || 'Failed to download Whisper backup', 'error');
-      }
+      showToast(
+        res.ok
+          ? 'Offline Whisper backup ready'
+          : res.error || 'Download failed',
+        res.ok ? 'success' : 'error',
+      );
     } finally {
       unsub?.();
       setWhisperBusy(false);
-    }
-  };
-
-  const handleDeleteWhisper = async () => {
-    const api = window.electronAPI;
-    if (!api?.voiceDeleteWhisper || whisperBusy) return;
-    setWhisperBusy(true);
-    try {
-      await api.voiceDeleteWhisper();
-      await refreshHybridVoiceState();
-      showToast('Offline Whisper backup removed', 'info');
-    } finally {
-      setWhisperBusy(false);
-    }
-  };
-
-  const handlePresenceModelAction = async (redownload: boolean) => {
-    if (presenceModelBusy) return;
-    setPresenceModelBusy(true);
-    try {
-      if (redownload) {
-        await deletePresenceModel();
-      }
-      const res = await preparePresenceModel();
-      if (res.ok) {
-        showToast('Offline pose detection model (~5.5 MB) is ready', 'success');
-      } else {
-        showToast(res.error || 'Failed to download pose detection model', 'error');
-      }
-    } finally {
-      setPresenceModelBusy(false);
-    }
-  };
-
-  const handleDeletePresenceModel = async () => {
-    if (presenceModelBusy) return;
-    setPresenceModelBusy(true);
-    try {
-      await deletePresenceModel();
-      showToast('Cached pose detection model removed', 'info');
-    } finally {
-      setPresenceModelBusy(false);
     }
   };
 
@@ -1095,158 +999,39 @@ function Settings() {
     setPresenceEnabled(checked);
     await setSetting('presence_auto_pause_enabled', String(checked));
     if (checked && !presenceModelStatus?.ready) {
-      await handlePresenceModelAction(false);
+      setPresenceModelBusy(true);
+      try {
+        const res = await preparePresenceModel();
+        showToast(
+          res.ok
+            ? 'Camera Guard enabled'
+            : res.error || 'Could not prepare pose model',
+          res.ok ? 'success' : 'error',
+        );
+      } finally {
+        setPresenceModelBusy(false);
+      }
     } else {
       showToast(
-        checked
-          ? 'Camera auto-pause enabled while timer runs'
-          : 'Camera auto-pause disabled',
+        checked ? 'Camera auto-pause enabled' : 'Camera auto-pause disabled',
         'success',
       );
-    }
-  };
-
-  const handlePresenceGraceChange = async (val: string) => {
-    setPresenceGrace(val);
-    await setSetting('presence_grace_seconds', val);
-  };
-
-  const handleCameraChange = async (val: string) => {
-    setSelectedCameraId(val);
-    await setSetting('presence_camera_device_id', val);
-  };
-
-  const refreshNudgeLiveStatus = async () => {
-    const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
-    if (api?.appGetIdleNudgeStatus) {
-      try {
-        const res = await api.appGetIdleNudgeStatus();
-        setNudgeLiveStatus(res);
-        setNudgeSnoozedUntilMs(res.snoozedUntilMs || 0);
-      } catch {}
     }
   };
 
   const handleToggleIdleNudge = async (checked: boolean) => {
     setNudgeEnabled(checked);
     await setSetting('idle_nudge_enabled', String(checked));
-    const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
-    if (api?.appSetIdleNudgeConfig) {
-      const res = await api.appSetIdleNudgeConfig({ enabled: checked });
-      setNudgeSnoozedUntilMs(res.snoozedUntilMs || 0);
+    await window.electronAPI?.appSetIdleNudgeConfig?.({ enabled: checked });
+    const status = await window.electronAPI?.appGetIdleNudgeStatus?.().catch(() => null);
+    if (status) {
+      setNudgeLiveStatus(status);
+      setNudgeSnoozedUntilMs(status.snoozedUntilMs || 0);
     }
-    await refreshNudgeLiveStatus();
     showToast(
-      checked ? 'Smart Idle Blink Nudge enabled' : 'Smart Idle Blink Nudge paused',
+      checked ? 'Idle blink nudge enabled' : 'Idle blink nudge paused',
       'success',
     );
-  };
-
-  const handleIdleNudgeRepeatChange = async (val: string) => {
-    setNudgeRepeatMins(val);
-    await setSetting('idle_nudge_repeat_minutes', val);
-    const num = Number(val);
-    const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
-    if (api?.appSetIdleNudgeConfig && Number.isFinite(num)) {
-      await api.appSetIdleNudgeConfig({ repeatMinutes: num });
-    }
-    await refreshNudgeLiveStatus();
-  };
-
-  const handleTestBlinkNow = async () => {
-    const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
-    if (!api?.testIdleNudgeNow) return;
-    await api.testIdleNudgeNow();
-    await refreshNudgeLiveStatus();
-    showToast('Previewing 10-second idle blink nudge (mini-window)', 'info');
-  };
-
-  const handleClearNudgeSnooze = async () => {
-    const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
-    if (!api?.clearIdleNudgeSnooze) return;
-    await api.clearIdleNudgeSnooze();
-    setNudgeSnoozedUntilMs(0);
-    await refreshNudgeLiveStatus();
-    showToast('Idle nudge snooze cleared', 'success');
-  };
-
-  const handleRunVoiceTestPhrase = async () => {
-    const phrase = voiceTestPhrase.trim();
-    if (!phrase) return;
-    const { command, result } = await processVoiceTranscript(phrase, {
-      ignoreEchoSuppression: true,
-    });
-    setVoiceTestOutput(
-      command.type === 'ignored'
-        ? `Ignored (${command.reason})`
-        : `Parsed: ${command.type} -> ${result.toastMessage || result.feedbackText || 'OK'}`,
-    );
-  };
-
-  const handleCopySetupBundle = async () => {
-    const code = exportSetupBundle({
-      ...settings,
-      sheets_webhook_url: sheetsUrl.trim(),
-      sheets_webhook_secret: sheetsSecret,
-      sheets_auto_sync: String(sheetsAutoSync),
-      firebase_config_json: firebaseConfig.trim(),
-      firebase_room_id: firebaseRoomId.trim(),
-      firebase_sync_enabled: String(firebaseEnabled),
-      weekday_goal_hours: String(weekdayGoal),
-      weekend_goal_hours: String(weekendGoal),
-      voice_wake_word: wakeWord.trim() || 'timer',
-      voice_tts_enabled: String(ttsEnabled),
-    });
-
-    try {
-      await navigator.clipboard.writeText(code);
-      showToast('Setup code copied — paste on your other device!', 'success');
-    } catch {
-      setSetupPasteInput(code);
-      showToast('Clipboard blocked — copy code from the input box below', 'info');
-    }
-  };
-
-  const handleImportSetupBundle = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const parsed = parseSetupBundle(setupPasteInput);
-    if (!parsed) {
-      showToast('Invalid setup code (must start with LAPWORK_CFG_V1:)', 'error');
-      return;
-    }
-
-    const entries = Object.entries(parsed);
-    if (entries.length === 0) {
-      showToast('Setup code contained no valid settings', 'error');
-      return;
-    }
-
-    setImportingBundle(true);
-    try {
-      for (const [k, v] of entries) {
-        await setSetting(k, v);
-      }
-
-      if (parsed.firebase_sync_enabled === 'true') {
-        await connectCloudSync();
-      } else if (parsed.firebase_sync_enabled === 'false') {
-        await disconnectCloudSync();
-      }
-
-      setSetupPasteInput('');
-      showToast(
-        `Imported ${entries.length} settings${parsed.firebase_sync_enabled === 'true' ? ' & connected Cloud Sync' : ''}!`,
-        'success',
-      );
-    } finally {
-      setImportingBundle(false);
-    }
-  };
-
-  const persistSheetsInputs = async () => {
-    await setSetting('sheets_webhook_url', sheetsUrl.trim());
-    await setSetting('sheets_webhook_secret', sheetsSecret);
-    await setSetting('sheets_auto_sync', String(sheetsAutoSync));
   };
 
   const persistStagingSettings = async (enabledOverride?: boolean) => {
@@ -1300,9 +1085,7 @@ function Settings() {
       setStagingHasSecret(Boolean(res?.hasSecret));
       setStagingSecretInput('');
       showToast(
-        res?.hasSecret
-          ? 'Staging secret saved securely in local safeStorage'
-          : 'Staging secret cleared',
+        res?.hasSecret ? 'Staging secret saved' : 'Staging secret cleared',
         res?.hasSecret ? 'success' : 'info',
       );
     } finally {
@@ -1316,11 +1099,12 @@ function Settings() {
     try {
       await persistStagingSettings();
       const res = await window.electronAPI.stagingTestConnection();
-      if (res?.ok && res.pong) {
-        showToast('GATE CSE Auto-Log webhook connected (pong ok)!', 'success');
-      } else {
-        showToast(res?.error || 'Staging webhook test failed', 'error');
-      }
+      showToast(
+        res?.ok && res.pong
+          ? 'GATE CSE Auto-Log webhook connected'
+          : res?.error || 'Webhook test failed',
+        res?.ok && res.pong ? 'success' : 'error',
+      );
     } finally {
       setStagingBusyAction(null);
     }
@@ -1338,9 +1122,7 @@ function Settings() {
       if (res?.ok) {
         const count = res.sessionsPushed ?? 0;
         showToast(
-          `Pushed ${count} saved session${count === 1 ? '' : 's'} for ${res.date || target}${
-            res.activeSessionRunning ? ' (active timer left running)' : ''
-          }`,
+          `Pushed ${count} saved session${count === 1 ? '' : 's'} for ${res.date || target}`,
           'success',
         );
       } else {
@@ -1351,72 +1133,11 @@ function Settings() {
     }
   };
 
-  const handleSaveSheetsConfig = async (e: React.FormEvent) => {
-    e.preventDefault();
-    await persistSheetsInputs();
-    showToast('Google Sheets configuration saved', 'success');
-  };
-
-  const handleTestSheets = async () => {
-    setSheetsBusyAction('test');
-    try {
-      await persistSheetsInputs();
-      const res = await testSheetsConnection();
-      if (res.ok) {
-        showToast('Google Sheets webhook connected!', 'success');
-      } else {
-        showToast(res.error || 'Webhook test failed', 'error');
-      }
-    } finally {
-      setSheetsBusyAction(null);
-    }
-  };
-
-  const handleSyncToday = async () => {
-    setSheetsBusyAction('today');
-    try {
-      await persistSheetsInputs();
-      const res = await syncDateToSheetsNow(getLocalDateKey());
-      if (res.ok) {
-        showToast("Synced today's sessions to Google Sheets", 'success');
-      } else {
-        showToast(res.error || 'Sync today failed', 'error');
-      }
-    } finally {
-      setSheetsBusyAction(null);
-    }
-  };
-
-  const handleSyncWeek = async () => {
-    setSheetsBusyAction('week');
-    try {
-      await persistSheetsInputs();
-      const res = await syncRecentDaysToSheets(7);
-      if (res.ok) {
-        showToast('Synced last 7 days to Google Sheets', 'success');
-      } else {
-        showToast(res.error || '7-day sync failed', 'error');
-      }
-    } finally {
-      setSheetsBusyAction(null);
-    }
-  };
-
   const persistFirebaseInputs = async (enabledOverride?: boolean) => {
     const enabled = enabledOverride ?? firebaseEnabled;
     await setSetting('firebase_sync_enabled', String(enabled));
     await setSetting('firebase_room_id', firebaseRoomId.trim());
     await setSetting('firebase_config_json', firebaseConfig.trim());
-  };
-
-  const handleToggleFirebaseEnabled = async (checked: boolean) => {
-    setFirebaseEnabled(checked);
-    await persistFirebaseInputs(checked);
-    if (checked) {
-      await connectCloudSync();
-    } else {
-      await disconnectCloudSync();
-    }
   };
 
   const handleSaveFirebaseConfig = async (e: React.FormEvent) => {
@@ -1443,90 +1164,75 @@ function Settings() {
     }
   };
 
-  const handleGenerateRoomKey = () => {
-    const generated = generateSyncRoomId();
-    setFirebaseRoomId(generated);
-    setShowRoomKey(true);
-    showToast('Generated new high-entropy Sync Room Key', 'info');
+  const persistLegacySheetsInputs = async () => {
+    await setSetting('sheets_webhook_url', sheetsUrl.trim());
+    await setSetting('sheets_webhook_secret', sheetsSecret);
+    await setSetting('sheets_auto_sync', String(sheetsAutoSync));
   };
 
-  const handleCopyRoomKey = async () => {
-    const key = firebaseRoomId.trim();
-    if (!key) return;
+  const handleCopySetupBundle = async () => {
+    const code = exportSetupBundle({
+      ...settings,
+      sheets_webhook_url: sheetsUrl.trim(),
+      sheets_webhook_secret: sheetsSecret,
+      sheets_auto_sync: String(sheetsAutoSync),
+      firebase_config_json: firebaseConfig.trim(),
+      firebase_room_id: firebaseRoomId.trim(),
+      firebase_sync_enabled: String(firebaseEnabled),
+      weekday_goal_hours: String(weekdayGoal),
+      weekend_goal_hours: String(weekendGoal),
+      voice_wake_word: wakeWord.trim() || 'timer',
+      voice_tts_enabled: String(ttsEnabled),
+    });
     try {
-      await navigator.clipboard.writeText(key);
-      showToast('Sync Room Key copied to clipboard', 'success');
+      await navigator.clipboard.writeText(code);
+      showToast('Setup code copied to clipboard', 'success');
     } catch {
-      showToast('Copy failed — reveal key and copy manually', 'error');
+      setSetupPasteInput(code);
+      showToast('Copy code from the field below', 'info');
     }
   };
 
-  const handleTestCloudSync = async () => {
-    setCloudBusyAction('test');
-    try {
-      await persistFirebaseInputs();
-      const res = await testCloudSyncConnection();
-      if (res.ok) {
-        showToast('Firestore connection verified!', 'success');
-      } else {
-        showToast(res.error || 'Firestore test failed', 'error');
-      }
-    } finally {
-      setCloudBusyAction(null);
+  const handleImportSetupBundle = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsed = parseSetupBundle(setupPasteInput);
+    if (!parsed) {
+      showToast('Invalid setup code', 'error');
+      return;
     }
-  };
+    const entries = Object.entries(parsed);
+    if (entries.length === 0) return;
 
-  const handleSyncCloudNow = async () => {
-    setCloudBusyAction('sync');
+    setImportingBundle(true);
     try {
-      await persistFirebaseInputs();
-      const res = await syncNowWithCloud();
-      if (res.ok) {
-        showToast('Cloud sync completed', 'success');
-      } else {
-        showToast(res.error || 'Cloud sync failed', 'error');
+      for (const [k, v] of entries) {
+        await setSetting(k, v);
       }
-    } finally {
-      setCloudBusyAction(null);
-    }
-  };
-
-  const handlePullFullHistory = async () => {
-    setCloudBusyAction('pull');
-    try {
-      await persistFirebaseInputs();
-      const res = await pullFullCloudHistory();
-      if (res.ok) {
-        showToast(
-          `Pulled cloud history (${res.count ?? 0} update${res.count === 1 ? '' : 's'} merged)`,
-          'success',
-        );
-      } else {
-        showToast(res.error || 'Full history pull failed', 'error');
+      if (parsed.firebase_sync_enabled === 'true') {
+        await connectCloudSync();
+      } else if (parsed.firebase_sync_enabled === 'false') {
+        await disconnectCloudSync();
       }
+      setSetupPasteInput('');
+      showToast(`Imported ${entries.length} settings`, 'success');
     } finally {
-      setCloudBusyAction(null);
+      setImportingBundle(false);
     }
   };
 
   const handleExportJson = () => {
     const dateKey = getLocalDateKey();
     const active = sessions.filter((s) => !s.deletedAt);
-    const payload = {
-      version: 2,
-      exportedAt: new Date().toISOString(),
-      sessions: active,
-      chapters,
-    };
     downloadBlobFile(
       `lapwork-sessions-${dateKey}.json`,
-      JSON.stringify(payload, null, 2),
+      JSON.stringify(
+        { version: 2, exportedAt: new Date().toISOString(), sessions: active, chapters },
+        null,
+        2,
+      ),
       'application/json;charset=utf-8',
     );
-    showToast(
-      `Exported ${active.length} sessions & ${chapters.length} chapters to JSON`,
-      'success',
-    );
+    showToast(`Exported ${active.length} sessions`, 'success');
   };
 
   const handleExportCsv = () => {
@@ -1540,8 +1246,6 @@ function Settings() {
     showToast(`Exported ${active.length} sessions to CSV`, 'success');
   };
 
-  const jsonImportRef = React.useRef<HTMLInputElement>(null);
-
   const handleImportJsonFile = async (
     e: React.ChangeEvent<HTMLInputElement>,
   ) => {
@@ -1549,8 +1253,7 @@ function Settings() {
     e.target.value = '';
     if (!file) return;
     try {
-      const text = await file.text();
-      const parsed = JSON.parse(text);
+      const parsed = JSON.parse(await file.text());
       const list = Array.isArray(parsed)
         ? parsed
         : Array.isArray(parsed?.sessions)
@@ -1561,13 +1264,13 @@ function Settings() {
         return;
       }
       const imported = await importSessions(list);
-      const importedChapCount = Array.isArray(parsed?.chapters)
+      const chapCount = Array.isArray(parsed?.chapters)
         ? await importChapters(parsed.chapters)
         : 0;
       showToast(
-        importedChapCount > 0
-          ? `Imported ${imported} session${imported === 1 ? '' : 's'} & ${importedChapCount} chapters`
-          : `Imported ${imported} session${imported === 1 ? '' : 's'}`,
+        chapCount > 0
+          ? `Imported ${imported} sessions & ${chapCount} chapters`
+          : `Imported ${imported} sessions`,
         'success',
       );
     } catch {
@@ -1575,174 +1278,183 @@ function Settings() {
     }
   };
 
-  const isSheetsBusy =
-    sheetsBusyAction !== null || sheetsSyncStatus === 'syncing';
-  const isCloudBusy = cloudBusyAction !== null;
-
-  const cloudStatusLabel =
-    cloudSyncStatus === 'connected'
-      ? 'Connected'
-      : cloudSyncStatus === 'connecting'
-        ? 'Connecting…'
-        : cloudSyncStatus === 'offline'
-          ? 'Offline'
-          : cloudSyncStatus === 'error'
-            ? 'Error'
-            : 'Not Configured';
+  const totalStudyMs = sessions.reduce(
+    (sum, s) => sum + (s.deletedAt ? 0 : Math.max(0, s.totalMs)),
+    0,
+  );
+  const activeSessionCount = sessions.filter((s) => !s.deletedAt).length;
 
   return (
-    <div className="page-container settings-page">
-      <header className="page-header">
-        <div>
-          <h1 className="page-title">Settings</h1>
-          <p className="page-subtitle">
-            Quiet Precision Studio preferences, voice controls, focus automation, and sync
-          </p>
-        </div>
-      </header>
+    <div className="page-wrap settings">
+      <div className="page-header-row">
+        <h1 className="page-heading">Settings</h1>
+      </div>
 
       <div className="settings-shell">
+        {/* Left Navigation Column */}
         <nav className="settings-nav" aria-label="Settings categories">
-          {SETTINGS_TABS.map((tab) => {
-            const showDot =
-              (tab.id === 'voice' && voiceStatus === 'listening') ||
-              (tab.id === 'guard' &&
-                (presenceStatus === 'watching' || nudgeEnabled)) ||
-              (tab.id === 'updates' && updateState.status === 'ready');
-
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                className={`settings-nav-item ${activeTab === tab.id ? 'active' : ''}`}
-                onClick={() => selectTab(tab.id)}
-              >
-                <span>{tab.label}</span>
-                {showDot && <span className="settings-nav-badge" aria-hidden="true" />}
-              </button>
-            );
-          })}
+          {SETTINGS_TABS.map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              className={`settings-nav-item ${activeTab === tab.id ? 'active' : ''}`}
+              onClick={() => selectTab(tab.id)}
+            >
+              <span>{tab.label}</span>
+            </button>
+          ))}
         </nav>
 
-        <div className="settings-pane">
-          {/* ── 1. GENERAL ────────────────────────────────────────────────── */}
+        {/* Right Rule-Divided Form Area */}
+        <div className="settings-content">
+          {/* ── 1. GENERAL ─────────────────────────────────────────────── */}
           {activeTab === 'general' && (
             <>
-              <form className="surface-card settings-card" onSubmit={saveTargets}>
-                <div className="settings-card-header">
-                  <div>
-                    <h2 className="card-heading">
-                      <IconTarget
-                        size={16}
-                        style={{ color: 'var(--accent-running)' }}
-                      />{' '}
-                      Daily Focus Goals
-                    </h2>
-                    <p className="card-subheading">
-                      Powers the chronograph goal ring and Analytics adherence
-                    </p>
-                  </div>
+              <h2 className="settings-group-heading">Appearance &amp; Goals</h2>
+
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <span className="settings-row-label">Theme</span>
+                  <span className="settings-row-help">
+                    Warm paper by day or dark olive ink at night.
+                  </span>
                 </div>
-
-                <div className="settings-form-row two-col">
-                  <label className="settings-field">
-                    <span>Weekday Goal (hours)</span>
-                    <input
-                      type="number"
-                      min={0.5}
-                      max={24}
-                      step={0.5}
-                      className="input-field mono"
-                      value={weekdayGoal}
-                      onChange={(e) => setWeekdayGoal(e.target.value)}
-                    />
-                  </label>
-
-                  <label className="settings-field">
-                    <span>Weekend Goal (hours)</span>
-                    <input
-                      type="number"
-                      min={0.5}
-                      max={24}
-                      step={0.5}
-                      className="input-field mono"
-                      value={weekendGoal}
-                      onChange={(e) => setWeekendGoal(e.target.value)}
-                    />
-                  </label>
-                </div>
-
-                <div className="settings-actions">
-                  <button type="submit" className="btn btn-sm btn-running">
-                    Save Goals
+                <div className="settings-row-control settings-text-tab-row">
+                  <button
+                    type="button"
+                    className="chart-range-btn"
+                    onClick={() => {
+                      const prefersLight =
+                        window.matchMedia?.('(prefers-color-scheme: light)')
+                          .matches ?? true;
+                      setTheme(prefersLight ? 'light' : 'dark');
+                    }}
+                  >
+                    System
                   </button>
+                  <button
+                    type="button"
+                    className={`chart-range-btn ${theme === 'light' ? 'active' : ''}`}
+                    onClick={() => setTheme('light')}
+                  >
+                    Paper
+                  </button>
+                  <button
+                    type="button"
+                    className={`chart-range-btn ${theme === 'dark' ? 'active' : ''}`}
+                    onClick={() => setTheme('dark')}
+                  >
+                    Ink
+                  </button>
+                </div>
+              </div>
+
+              <form onSubmit={saveTargets}>
+                <div className="settings-row">
+                  <div className="settings-row-info">
+                    <span className="settings-row-label">Daily focus goals</span>
+                    <span className="settings-row-help">
+                      Target hours used on Day Rule, charts, and goal streaks.
+                    </span>
+                  </div>
+                  <div className="settings-row-control">
+                    <label style={{ fontSize: 'var(--t-meta)', color: 'var(--ink-2)' }}>
+                      Weekday
+                      <input
+                        type="number"
+                        min={0.5}
+                        max={24}
+                        step={0.5}
+                        className="field-input num"
+                        style={{ width: 72, marginLeft: 6 }}
+                        value={weekdayGoal}
+                        onChange={(e) => setWeekdayGoal(e.target.value)}
+                      />
+                    </label>
+                    <label style={{ fontSize: 'var(--t-meta)', color: 'var(--ink-2)' }}>
+                      Weekend
+                      <input
+                        type="number"
+                        min={0.5}
+                        max={24}
+                        step={0.5}
+                        className="field-input num"
+                        style={{ width: 72, marginLeft: 6 }}
+                        value={weekendGoal}
+                        onChange={(e) => setWeekendGoal(e.target.value)}
+                      />
+                    </label>
+                    <button type="submit" className="btn-outline-sm">
+                      Save
+                    </button>
+                  </div>
                 </div>
               </form>
 
-              <section className="surface-card settings-card">
-                <div className="settings-card-header">
-                  <div>
-                    <h2 className="card-heading">Appearance</h2>
-                    <p className="card-subheading">
-                      Switch between Obsidian-Slate dark studio and Crisp Daylight
-                    </p>
-                  </div>
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <span className="settings-row-label">Single-key shortcuts</span>
+                  <span className="settings-row-help">
+                    Space (Start/Pause), Z (Zen), T (Today drawer), + / - (Shift 5 min).
+                  </span>
                 </div>
+                <label className="ink-switch">
+                  <input
+                    type="checkbox"
+                    checked={singleKeyEnabled}
+                    onChange={(e) =>
+                      void setSetting(
+                        'single_key_shortcuts',
+                        String(e.target.checked),
+                      )
+                    }
+                  />
+                  <span className="ink-switch-track">
+                    <span className="ink-switch-thumb" />
+                  </span>
+                </label>
+              </div>
 
-                <div className="theme-choice-grid">
-                  <button
-                    type="button"
-                    className={`theme-choice-btn ${theme === 'dark' ? 'active' : ''}`}
-                    onClick={() => setTheme('dark')}
-                  >
-                    <IconMoon size={16} />
-                    <div>
-                      <strong>Obsidian-Slate</strong>
-                      <span>Calm dark focus studio</span>
-                    </div>
-                    {theme === 'dark' && (
-                      <IconCheck size={15} className="choice-check" />
-                    )}
-                  </button>
-
-                  <button
-                    type="button"
-                    className={`theme-choice-btn ${theme === 'light' ? 'active' : ''}`}
-                    onClick={() => setTheme('light')}
-                  >
-                    <IconSun size={16} />
-                    <div>
-                      <strong>Crisp Daylight</strong>
-                      <span>High-clarity paper light mode</span>
-                    </div>
-                    {theme === 'light' && (
-                      <IconCheck size={15} className="choice-check" />
-                    )}
-                  </button>
-                </div>
-              </section>
-
-              {hasDesktopVosk && (
-                <section className="surface-card settings-card">
-                  <div className="settings-card-header">
-                    <div>
-                      <h2 className="card-heading">
-                        <IconSettings size={15} /> Windows Behavior
-                      </h2>
-                      <p className="card-subheading">
-                        Background tray standby and silent login launch
-                      </p>
-                    </div>
+              <div>
+                <button
+                  type="button"
+                  className="disclosure-btn"
+                  aria-expanded={shortcutsOpen}
+                  onClick={() => setShortcutsOpen((p) => !p)}
+                >
+                  <IconChevronDown size={14} />
+                  <span>All shortcuts</span>
+                </button>
+                {shortcutsOpen && (
+                  <div style={{ paddingBottom: 'var(--s-4)', fontSize: 'var(--t-meta)', color: 'var(--ink-2)', display: 'grid', gridTemplateColumns: '1fr auto', gap: 'var(--s-2) var(--s-6)' }}>
+                    <span>Start / Pause / Resume</span><kbd className="mono-code">Space</kbd>
+                    <span>Zen focus view</span><kbd className="mono-code">Z</kbd>
+                    <span>Today drawer (narrow screens)</span><kbd className="mono-code">T</kbd>
+                    <span>Add / Subtract 5 min</span><kbd className="mono-code">+ / -</kbd>
+                    <span>Save active session</span><kbd className="mono-code">Ctrl+S</kbd>
+                    <span>Restore latest undo item</span><kbd className="mono-code">Ctrl+Z</kbd>
+                    <span>Mini floating window</span><kbd className="mono-code">Ctrl+M</kbd>
+                    <span>Switch sections</span><kbd className="mono-code">Ctrl+1..4</kbd>
+                    <span>Toggle hands-free mic</span><kbd className="mono-code">Ctrl+Shift+V</kbd>
+                    <span>Send window behind other apps</span><kbd className="mono-code">Alt+B</kbd>
                   </div>
+                )}
+              </div>
 
-                  <div className="settings-form-row">
-                    <label className="settings-toggle-row">
-                      <div>
-                        <strong>Keep running in System Tray on Close</strong>
-                        <span>
-                          Closing hides Lapwork silently to the tray so voice commands keep working; right-click tray icon to Quit
-                        </span>
-                      </div>
+              {isElectron && (
+                <>
+                  <h2 className="settings-group-heading">Desktop window</h2>
+
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <span className="settings-row-label">
+                        Close button keeps running in tray
+                      </span>
+                      <span className="settings-row-help">
+                        Keep active timers and voice wake listening alive when closed.
+                      </span>
+                    </div>
+                    <label className="ink-switch">
                       <input
                         type="checkbox"
                         checked={closeToTray}
@@ -1750,15 +1462,22 @@ function Settings() {
                           void handleToggleCloseToTray(e.target.checked)
                         }
                       />
+                      <span className="ink-switch-track">
+                        <span className="ink-switch-thumb" />
+                      </span>
                     </label>
+                  </div>
 
-                    <label className="settings-toggle-row">
-                      <div>
-                        <strong>Launch silently at Windows Startup</strong>
-                        <span>
-                          Starts in System Tray ready for &ldquo;Timer&rdquo; voice wake and smart nudges
-                        </span>
-                      </div>
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <span className="settings-row-label">
+                        Launch quietly on Windows startup
+                      </span>
+                      <span className="settings-row-help">
+                        Starts hidden in System Tray for instant hands-free voice use.
+                      </span>
+                    </div>
+                    <label className="ink-switch">
                       <input
                         type="checkbox"
                         checked={wakeStartup}
@@ -1766,58 +1485,206 @@ function Settings() {
                           void handleToggleWakeStartup(e.target.checked)
                         }
                       />
+                      <span className="ink-switch-track">
+                        <span className="ink-switch-thumb" />
+                      </span>
                     </label>
                   </div>
-                </section>
+                </>
               )}
+
+              <h2 className="settings-group-heading">Subjects &amp; tags</h2>
+
+              <div className="settings-row stacked">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 'var(--s-4)' }}>
+                  <div>
+                    <span className="settings-row-label">
+                      Active tags ({activeTags.length})
+                    </span>
+                    <span className="settings-row-help">
+                      Organize sessions across presets or create custom subjects.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-outline-sm"
+                    onClick={() => setTagsOpen((p) => !p)}
+                  >
+                    {tagsOpen ? 'Hide tags' : 'Manage tags'}
+                  </button>
+                </div>
+
+                {tagsOpen && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--s-3)' }}>
+                    <div className="settings-inline-actions">
+                      <span style={{ fontSize: 'var(--t-meta)', color: 'var(--ink-3)' }}>
+                        Load preset:
+                      </span>
+                      {(
+                        [
+                          ['all', 'All'],
+                          ['universal', 'Focus'],
+                          ['gate', 'GATE CSE'],
+                        ] as Array<[TagPresetPack, string]>
+                      ).map(([pack, label]) => (
+                        <button
+                          key={pack}
+                          type="button"
+                          className="btn-outline-sm"
+                          onClick={() =>
+                            void applyTagPreset(pack).then(() =>
+                              showToast(`Applied ${label} tags`, 'success'),
+                            )
+                          }
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div style={{ display: 'flex', flexDirection: 'column' }}>
+                      {activeTags.map((tag) => {
+                        const isEditing = editingTagCode === tag.code;
+                        return (
+                          <div
+                            key={tag.code}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 'var(--s-3)',
+                              padding: 'var(--s-2) 0',
+                              borderTop: '1px solid var(--line)',
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--s-3)', minWidth: 0, flex: 1 }}>
+                              <span className="mono-code" style={{ fontSize: 'var(--t-meta)', color: 'var(--ink-3)', minWidth: 56 }}>
+                                {tag.code}
+                              </span>
+                              {isEditing ? (
+                                <input
+                                  type="text"
+                                  className="field-input"
+                                  style={{ maxWidth: 260 }}
+                                  autoFocus
+                                  value={editingTagLabel}
+                                  onChange={(e) => setEditingTagLabel(e.target.value)}
+                                  onBlur={() => {
+                                    const next = editingTagLabel.trim();
+                                    setEditingTagCode(null);
+                                    if (next && next !== tag.label) {
+                                      void renameTag(tag.code, next);
+                                    }
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.currentTarget.blur();
+                                    } else if (e.key === 'Escape') {
+                                      setEditingTagCode(null);
+                                    }
+                                  }}
+                                />
+                              ) : (
+                                <span>{tag.label}</span>
+                              )}
+                            </div>
+                            <div style={{ display: 'flex', gap: 'var(--s-2)' }}>
+                              <button
+                                type="button"
+                                className="btn-quiet btn-quiet-sm"
+                                onClick={() => {
+                                  setEditingTagCode(tag.code);
+                                  setEditingTagLabel(tag.label);
+                                }}
+                              >
+                                Rename
+                              </button>
+                              {tag.code.toLowerCase() !== 'general' && (
+                                <button
+                                  type="button"
+                                  className="btn-quiet btn-quiet-sm btn-danger-text"
+                                  onClick={() => void removeCustomTag(tag.code)}
+                                >
+                                  Remove
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    <form
+                      onSubmit={handleAddTagSubmit}
+                      className="settings-inline-actions"
+                    >
+                      <input
+                        type="text"
+                        className="field-input"
+                        style={{ width: 96 }}
+                        placeholder="Code"
+                        value={newTagCode}
+                        onChange={(e) => setNewTagCode(e.target.value)}
+                      />
+                      <input
+                        type="text"
+                        className="field-input"
+                        style={{ flex: 1, minWidth: 160 }}
+                        placeholder="Subject label..."
+                        value={newTagLabel}
+                        onChange={(e) => setNewTagLabel(e.target.value)}
+                      />
+                      <button
+                        type="submit"
+                        className="btn-outline-sm"
+                        disabled={!newTagLabel.trim()}
+                      >
+                        <IconPlus size={14} /> Add tag
+                      </button>
+                    </form>
+                  </div>
+                )}
+              </div>
             </>
           )}
 
-          {/* ── 2. VOICE (Calm 2-Layer Layout) ──────────────────────────────── */}
+          {/* ── 2. VOICE ───────────────────────────────────────────────── */}
           {activeTab === 'voice' && (
-            <form className="surface-card settings-card" onSubmit={saveVoiceConfig}>
-              <div className="settings-card-header">
-                <div>
-                  <h2 className="card-heading">
-                    <IconMic size={16} style={{ color: 'var(--accent-primary)' }} />{' '}
-                    Hands-Free Voice Control
-                  </h2>
-                  <p className="card-subheading">
-                    {hasDesktopHybrid
-                      ? 'Local Silero VAD + Gemini Audio AI with automatic Offline Backup · Ctrl+Shift+V'
-                      : 'Voice control & spoken readouts'}
-                  </p>
-                </div>
-                <span
-                  className={`status-tag ${
-                    voiceStatus === 'listening'
-                      ? 'configured'
+            <>
+              <h2 className="settings-group-heading">Hands-Free Listening</h2>
+
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <span className="settings-row-label">Voice control</span>
+                  <span className="settings-row-help">
+                    {voiceStatus === 'listening'
+                      ? 'Listening live in Standby / Awake.'
                       : voiceStatus === 'error'
-                        ? 'error'
-                        : ''
-                  }`}
+                        ? voiceError || 'Microphone stopped.'
+                        : 'Say your wake word followed by a command.'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn-primary-sm"
+                  onClick={() => void toggleVoiceListening()}
                 >
                   {voiceStatus === 'listening'
-                    ? hybridVoiceState.activeBackend === 'online-gemini'
-                      ? `AI · ${voiceWakeStage === 'awake' ? 'Awake' : 'Standby'} · Offline RAM 0 MB`
-                      : 'Offline Backup Active'
-                    : voiceStatus === 'starting'
-                      ? 'Starting…'
-                      : voiceStatus === 'error'
-                        ? 'Error'
-                        : 'Off'}
-                </span>
+                    ? 'Stop listening'
+                    : 'Start listening'}
+                </button>
               </div>
 
-              <div className="voice-card-stack">
-                {/* Block 1: Single Always Listen toggle */}
-                <label className="settings-toggle-row">
-                  <div>
-                    <strong>Always Listen on App Open</strong>
-                    <span>
-                      Keep hands-free standby listening ready automatically on launch and wake
-                    </span>
-                  </div>
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <span className="settings-row-label">
+                    Always listen while Lapwork runs
+                  </span>
+                  <span className="settings-row-help">
+                    Automatically resumes after sleep, unlock, or startup.
+                  </span>
+                </div>
+                <label className="ink-switch">
                   <input
                     type="checkbox"
                     checked={alwaysListen}
@@ -1825,89 +1692,146 @@ function Settings() {
                       void handleToggleAlwaysListen(e.target.checked)
                     }
                   />
+                  <span className="ink-switch-track">
+                    <span className="ink-switch-thumb" />
+                  </span>
                 </label>
+              </div>
 
-                {hasDesktopHybrid && (
-                  <label className="settings-toggle-row">
-                    <div>
-                      <strong>Local Wake Gate (Zero API usage in Standby)</strong>
-                      <span>
-                        Detect &ldquo;Timer&rdquo; locally via offline Vosk before calling Gemini
-                        {hybridVoiceState.localWakeGateNote
-                          ? ` · ${hybridVoiceState.localWakeGateNote}`
-                          : ''}
+              <form onSubmit={saveVoiceConfig}>
+                <div className="settings-row">
+                  <div className="settings-row-info">
+                    <span className="settings-row-label">
+                      Wake word &amp; awake window
+                    </span>
+                    <span className="settings-row-help">
+                      Follow-up commands stay awake before returning to Standby.
+                    </span>
+                  </div>
+                  <div className="settings-row-control">
+                    <input
+                      type="text"
+                      className="field-input"
+                      style={{ width: 112 }}
+                      aria-label="Wake word"
+                      value={wakeWord}
+                      onChange={(e) => setWakeWord(e.target.value)}
+                    />
+                    <select
+                      className="field-input"
+                      style={{ width: 140 }}
+                      aria-label="Awake timeout"
+                      value={awakeSeconds}
+                      onChange={(e) => {
+                        setAwakeSeconds(e.target.value);
+                        void setSetting('voice_awake_seconds', e.target.value);
+                      }}
+                    >
+                      <option value="0">Never timeout</option>
+                      <option value="30">30 seconds</option>
+                      <option value="60">1 minute</option>
+                      <option value="180">3 minutes</option>
+                    </select>
+                    <button type="submit" className="btn-outline-sm">
+                      Save
+                    </button>
+                  </div>
+                </div>
+              </form>
+
+              {hasDesktopHybrid && (
+                <>
+                  <h2 className="settings-group-heading">
+                    Gemini AI &amp; Local Wake Gate
+                  </h2>
+
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <span className="settings-row-label">Local Wake Gate</span>
+                      <span className="settings-row-help">
+                        Checks wake word locally first so Standby uses zero Gemini quota.
                       </span>
                     </div>
-                    <input
-                      type="checkbox"
-                      checked={localWakeGate}
-                      onChange={(e) =>
-                        void handleToggleLocalWakeGate(e.target.checked)
-                      }
-                    />
-                  </label>
-                )}
+                    <label className="ink-switch">
+                      <input
+                        type="checkbox"
+                        checked={localWakeGate}
+                        onChange={(e) =>
+                          void handleToggleLocalWakeGate(e.target.checked)
+                        }
+                      />
+                      <span className="ink-switch-track">
+                        <span className="ink-switch-thumb" />
+                      </span>
+                    </label>
+                  </div>
 
-                {/* Block 2: Gemini AI Key Pool & Model Setup */}
-                {hasDesktopHybrid && (
-                  <div className="voice-section-box">
-                    <div className="voice-gemini-card-top">
+                  <div className="settings-row stacked">
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: 'var(--s-3)',
+                      }}
+                    >
                       <div>
-                        <strong style={{ fontSize: 13 }}>
-                          Gemini API Key Pool ({geminiKeyPool.length}/5) · {geminiConfig.model}
-                        </strong>
-                        <div
-                          style={{
-                            fontSize: 11.5,
-                            color: 'var(--text-muted)',
-                            marginTop: 2,
-                          }}
-                        >
-                          Encrypted via Windows DPAPI · Auto-rotates on 429 quota limits
-                        </div>
+                        <span className="settings-row-label num">
+                          Gemini API key pool ({geminiKeyPool.length}/5)
+                        </span>
+                        <span className="settings-row-help">
+                          Rotates automatically if a free-tier key hits rate limits.
+                        </span>
                       </div>
-                      <div className="settings-actions" style={{ marginTop: 0, gap: 6 }}>
+                      <div className="settings-inline-actions">
+                        <button
+                          type="button"
+                          className="btn-outline-sm"
+                          disabled={geminiBusy}
+                          onClick={() => void handleTestGeminiConnection()}
+                        >
+                          Test
+                        </button>
                         {geminiKeyPool.some((k) => k.status === 'cooldown') && (
                           <button
                             type="button"
-                            className="btn btn-sm btn-ghost"
+                            className="btn-quiet btn-quiet-sm"
                             disabled={geminiBusy}
-                            onClick={() => void handleResetKeyCooldowns()}
+                            onClick={() =>
+                              void window.electronAPI
+                                ?.voiceResetKeyCooldowns?.()
+                                .then((p) => {
+                                  if (Array.isArray(p)) setGeminiKeyPool(p);
+                                  showToast('Cooldowns cleared', 'info');
+                                })
+                            }
                           >
-                            Reset Cooldowns
+                            Reset cooldowns
                           </button>
                         )}
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-surface"
-                          disabled={
-                            geminiBusy ||
-                            (geminiKeyPool.length === 0 &&
-                              !geminiConfig.configured &&
-                              !newPoolKeyInput.trim())
-                          }
-                          onClick={() => void handleTestGeminiConnection()}
-                        >
-                          {geminiBusy ? 'Testing…' : 'Test Active'}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-surface"
-                          onClick={() => setGeminiEditing((v) => !v)}
-                        >
-                          {geminiEditing ? 'Done' : 'Model'}
-                        </button>
+                        {geminiConfig.configured && (
+                          <button
+                            type="button"
+                            className="btn-quiet btn-quiet-sm btn-danger-text"
+                            disabled={geminiBusy}
+                            onClick={() =>
+                              void window.electronAPI
+                                ?.voiceClearGeminiKey?.()
+                                .then((cfg) => {
+                                  setGeminiConfig(cfg);
+                                  setGeminiKeyPool([]);
+                                  void refreshHybridVoiceState();
+                                })
+                            }
+                          >
+                            Clear all
+                          </button>
+                        )}
                       </div>
                     </div>
 
                     {geminiKeyPool.length > 0 && (
-                      <div
-                        style={{
-                          display: 'flex',
-                          flexDirection: 'column',
-                          gap: 6,
-                        }}
-                      >
+                      <div style={{ display: 'flex', flexDirection: 'column' }}>
                         {geminiKeyPool.map((entry) => (
                           <div
                             key={entry.id}
@@ -1915,52 +1839,28 @@ function Settings() {
                               display: 'flex',
                               alignItems: 'center',
                               justifyContent: 'space-between',
-                              gap: 10,
-                              padding: '7px 10px',
-                              borderRadius: 8,
-                              border: '1px solid var(--border-subtle)',
-                              background: 'var(--bg-canvas)',
+                              gap: 'var(--s-3)',
+                              padding: 'var(--s-2) 0',
+                              borderTop: '1px solid var(--line)',
+                              fontSize: 'var(--t-meta)',
                             }}
                           >
-                            <div
-                              style={{
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: 8,
-                                flexWrap: 'wrap',
-                                minWidth: 0,
-                              }}
-                            >
-                              <strong style={{ fontSize: 12.5 }}>{entry.label}</strong>
-                              <span
-                                className="mono"
-                                style={{ fontSize: 11.5, color: 'var(--text-muted)' }}
-                              >
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--s-3)', minWidth: 0 }}>
+                              <strong>{entry.label}</strong>
+                              <span className="mono-code" style={{ color: 'var(--ink-3)' }}>
                                 {entry.maskedKey}
                               </span>
-                              <span
-                                className={`status-tag ${
-                                  entry.status === 'active'
-                                    ? 'configured'
-                                    : entry.status === 'cooldown'
-                                      ? 'pending'
-                                      : ''
-                                }`}
-                              >
+                              <span style={{ color: entry.status === 'cooldown' ? 'var(--overtime)' : 'var(--focus)' }}>
                                 {entry.status === 'active'
                                   ? 'Active'
                                   : entry.status === 'ready'
                                     ? 'Ready'
-                                    : `Quota cooldown${
-                                        entry.cooldownUntilMs
-                                          ? ` · ${formatCooldownRemaining(entry.cooldownUntilMs)}`
-                                          : ''
-                                      }`}
+                                    : `Cooldown ${formatCooldownRemaining(entry.cooldownUntilMs)}`}
                               </span>
                             </div>
                             <button
                               type="button"
-                              className="btn btn-sm btn-ghost danger-text"
+                              className="btn-quiet btn-quiet-sm btn-danger-text"
                               disabled={geminiBusy}
                               onClick={() => void handleRemovePoolKey(entry.id)}
                             >
@@ -1971,846 +1871,761 @@ function Settings() {
                       </div>
                     )}
 
-                    <div className="settings-form-row two-col">
-                      <label className="settings-field">
-                        <span>+ Add API Key</span>
-                        <input
-                          type="password"
-                          className="input-field mono"
-                          value={newPoolKeyInput}
-                          onChange={(e) => setNewPoolKeyInput(e.target.value)}
-                          placeholder="Paste Gemini / AI Studio key (AIza... or AQ....)"
-                        />
-                      </label>
-                      <label className="settings-field">
-                        <span>Label (Optional)</span>
-                        <div style={{ display: 'flex', gap: 6 }}>
-                          <input
-                            type="text"
-                            className="input-field"
-                            value={newPoolKeyLabel}
-                            onChange={(e) => setNewPoolKeyLabel(e.target.value)}
-                            placeholder={`Key ${geminiKeyPool.length + 1}`}
-                          />
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-surface"
-                            disabled={
-                              geminiBusy ||
-                              !newPoolKeyInput.trim() ||
-                              geminiKeyPool.length >= 5
-                            }
-                            onClick={() => void handleAddPoolKey()}
-                          >
-                            Add Key
-                          </button>
-                        </div>
-                      </label>
+                    <div className="settings-inline-actions">
+                      <input
+                        type="password"
+                        className="field-input mono-code"
+                        style={{ flex: 1, minWidth: 200 }}
+                        placeholder="Add Gemini key (AIza... or AQ....)"
+                        value={newPoolKeyInput}
+                        onChange={(e) => setNewPoolKeyInput(e.target.value)}
+                      />
+                      <input
+                        type="text"
+                        className="field-input"
+                        style={{ width: 120 }}
+                        placeholder="Label"
+                        value={newPoolKeyLabel}
+                        onChange={(e) => setNewPoolKeyLabel(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="btn-outline-sm"
+                        disabled={
+                          geminiBusy ||
+                          !newPoolKeyInput.trim() ||
+                          geminiKeyPool.length >= 5
+                        }
+                        onClick={() => void handleAddPoolKey()}
+                      >
+                        Add key
+                      </button>
                     </div>
 
                     {geminiTestStatus && (
-                      <span
-                        className={`mono ${
-                          geminiTestStatus.ok
-                            ? 'tag-configured-text'
-                            : 'sheets-error-inline'
-                        }`}
-                        style={{ fontSize: 11.5 }}
+                      <div
+                        style={{
+                          fontSize: 'var(--t-meta)',
+                          color: geminiTestStatus.ok
+                            ? 'var(--success)'
+                            : 'var(--danger)',
+                        }}
                       >
                         {geminiTestStatus.text}
-                      </span>
-                    )}
-
-                    {geminiEditing && (
-                      <div className="settings-form-row two-col" style={{ paddingTop: 4 }}>
-                        <label className="settings-field">
-                          <span>Gemini Model</span>
-                          <select
-                            className="input-field"
-                            value={
-                              isCustomGeminiModel ||
-                              !isGeminiPresetModel(geminiModel)
-                                ? GEMINI_CUSTOM_MODEL_OPTION
-                                : geminiModel
-                            }
-                            onChange={(e) => {
-                              const nextM = e.target.value;
-                              if (nextM === GEMINI_CUSTOM_MODEL_OPTION) {
-                                setIsCustomGeminiModel(true);
-                                return;
-                              }
-                              setIsCustomGeminiModel(false);
-                              setGeminiModel(nextM);
-                              void window.electronAPI
-                                ?.voiceSetGeminiConfig?.({ model: nextM })
-                                .then((cfg) => {
-                                  if (cfg) setGeminiConfig(cfg);
-                                  return setSetting('voice_gemini_model', nextM);
-                                })
-                                .then(() => refreshHybridVoiceState());
-                            }}
-                          >
-                            {GEMINI_MODEL_PRESETS.map((preset) => (
-                              <option key={preset.id} value={preset.id}>
-                                {preset.label}
-                              </option>
-                            ))}
-                            <option value={GEMINI_CUSTOM_MODEL_OPTION}>
-                              Custom model ID...
-                            </option>
-                          </select>
-                          {(isCustomGeminiModel ||
-                            !isGeminiPresetModel(geminiModel)) && (
-                            <input
-                              type="text"
-                              className="input-field mono"
-                              style={{ marginTop: 6 }}
-                              value={geminiModel}
-                              onChange={(e) => setGeminiModel(e.target.value)}
-                              placeholder="e.g. gemini-3.5-flash-lite"
-                            />
-                          )}
-                        </label>
-                        <div className="settings-field" style={{ justifyContent: 'flex-end' }}>
-                          <div className="settings-actions" style={{ marginTop: 0, gap: 8 }}>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-surface"
-                              disabled={geminiBusy}
-                              onClick={() => void handleSaveGeminiConfig()}
-                            >
-                              {geminiBusy ? 'Saving…' : 'Save Model'}
-                            </button>
-                            {geminiConfig.configured && (
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-ghost danger-text"
-                                disabled={geminiBusy}
-                                onClick={() => void handleClearGeminiKey()}
-                              >
-                                Clear Pool
-                              </button>
-                            )}
-                          </div>
-                        </div>
                       </div>
                     )}
                   </div>
-                )}
 
-                {/* Block 3: Microphone + Responsive dB Live Mic Meter */}
-                <div className="voice-section-box">
-                  <label className="settings-field">
-                    <span>Microphone</span>
-                    <select
-                      className="input-field"
-                      value={selectedMicId}
-                      onChange={(e) => void handleMicChange(e.target.value)}
-                    >
-                      <option value="">System Default Microphone</option>
-                      {audioInputs.map((mic) => (
-                        <option key={mic.deviceId} value={mic.deviceId}>
-                          {mic.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-
-                  {voiceStatus === 'listening' ? (
-                    <div className="voice-tester-output mono">
-                      <div className="voice-inline-meter-row">
-                        <span>Mic</span>
-                        <VoiceMicMeter wide showPercent />
-                      </div>
-                    </div>
-                  ) : (
-                    <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                      Click Start Listening below to verify your live dB microphone level.
-                    </span>
-                  )}
-                </div>
-
-                {/* Single Collapsed Advanced & Offline Backup Drawer */}
-                <div className={`settings-drawer ${voiceDrawerOpen ? 'open' : ''}`}>
-                  <button
-                    type="button"
-                    className="settings-drawer-trigger"
-                    onClick={() => setVoiceDrawerOpen((v) => !v)}
-                  >
-                    <span>Advanced &amp; Offline Backup</span>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                      <span
-                        className={`status-tag ${
-                          hybridVoiceState.inFailover
-                            ? 'pending'
-                            : hybridVoiceState.sileroReady &&
-                                (hybridVoiceState.whisperReady || voiceModelStatus?.ready)
-                              ? 'configured'
-                              : ''
-                        }`}
-                      >
-                        {voiceModelProgress && voiceModelProgress.stage !== 'ready'
-                          ? `${voiceModelProgress.percent}%`
-                          : hybridVoiceState.inFailover
-                            ? 'Failover Active'
-                            : voiceEngineMode === 'offline'
-                              ? 'Offline Only'
-                              : hybridVoiceState.whisperReady
-                                ? 'Whisper Backup Ready'
-                                : voiceModelStatus?.ready
-                                  ? 'Vosk Ready'
-                                  : 'Setup'}
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <span className="settings-row-label">Gemini model</span>
+                      <span className="settings-row-help">
+                        Flash-Lite gives the lowest voice command latency.
                       </span>
-                      <IconChevronDown size={14} className="settings-drawer-chevron" />
-                    </span>
-                  </button>
-
-                  {voiceDrawerOpen && (
-                    <div className="settings-drawer-body voice-model-stack">
-                      {hasDesktopHybrid && (
-                        <div className="settings-field">
-                          <span>Voice Engine Mode</span>
-                          <div className="voice-compact-segmented">
-                            <button
-                              type="button"
-                              className={`voice-compact-seg-btn ${
-                                voiceEngineMode === 'auto' ? 'active' : ''
-                              }`}
-                              onClick={() => void handleEngineModeChange('auto')}
-                            >
-                              Auto
-                            </button>
-                            <button
-                              type="button"
-                              className={`voice-compact-seg-btn ${
-                                voiceEngineMode === 'offline' ? 'active' : ''
-                              }`}
-                              onClick={() => void handleEngineModeChange('offline')}
-                            >
-                              Offline Only
-                            </button>
-                            <button
-                              type="button"
-                              className={`voice-compact-seg-btn ${
-                                voiceEngineMode === 'online' ? 'active' : ''
-                              }`}
-                              onClick={() => void handleEngineModeChange('online')}
-                            >
-                              Online Only
-                            </button>
-                          </div>
-                        </div>
-                      )}
-
-                      <div className="settings-form-row two-col">
-                        <label className="settings-field">
-                          <span>Wake Word</span>
-                          <input
-                            type="text"
-                            className="input-field"
-                            value={wakeWord}
-                            onChange={(e) => setWakeWord(e.target.value)}
-                            placeholder="timer"
-                          />
-                        </label>
-
-                        <label className="settings-field">
-                          <span>Rolling Awake Window</span>
-                          <select
-                            className="input-field"
-                            value={awakeSeconds}
-                            onChange={(e) =>
-                              void handleAwakeSecondsChange(e.target.value)
-                            }
-                          >
-                            <option value="30">30 seconds (rolling)</option>
-                            <option value="60">60 seconds (rolling · Default)</option>
-                            <option value="180">3 minutes (rolling)</option>
-                            <option value="0">Stay awake until &ldquo;Sleep&rdquo;</option>
-                          </select>
-                        </label>
-                      </div>
-
-                      {(hasDesktopHybrid || hasDesktopVosk) && (
-                        <label className="settings-field">
-                          <span>Mic Boost</span>
-                          <select
-                            className="input-field"
-                            value={micSensitivity}
-                            onChange={(e) =>
-                              void handleMicSensitivityChange(
-                                e.target.value === 'high' ||
-                                  e.target.value === 'max'
-                                  ? e.target.value
-                                  : 'normal',
-                              )
-                            }
-                          >
-                            <option value="normal">Normal (1.0× — Recommended with Auto-Gain)</option>
-                            <option value="high">High (1.25×)</option>
-                            <option value="max">Max / Very Quiet Mic (1.5×)</option>
-                          </select>
-                        </label>
-                      )}
-
-                      <label className="settings-toggle-row">
-                        <div>
-                          <strong>Spoken TTS Confirmations</strong>
-                          <span>Read back executed voice actions and totals aloud</span>
-                        </div>
-                        <input
-                          type="checkbox"
-                          checked={ttsEnabled}
-                          onChange={(e) => {
-                            const checked = e.target.checked;
-                            setTtsEnabled(checked);
-                            void setSetting('voice_tts_enabled', String(checked));
-                          }}
-                        />
-                      </label>
-
-                      {ttsEnabled && !isAndroidNative() && (
-                        <div className="tts-config-group">
-                          <div className="settings-form-row two-col">
-                            <label className="settings-field">
-                              <span>Speech Engine</span>
-                              <select
-                                className="input-field"
-                                value={ttsEngine}
-                                onChange={(e) => {
-                                  const val: TtsEngineMode =
-                                    e.target.value === 'system'
-                                      ? 'system'
-                                      : 'neural';
-                                  setTtsEngine(val);
-                                  void setSetting('tts_engine', val);
-                                }}
-                              >
-                                <option value="neural">
-                                  Indian Neural AI (Warm · Auto Fallback)
-                                </option>
-                                <option value="system">
-                                  System Web Speech (100% Offline)
-                                </option>
-                              </select>
-                            </label>
-
-                            <label className="settings-field">
-                              <span>Reply Language</span>
-                              <select
-                                className="input-field"
-                                value={ttsReplyLang}
-                                onChange={(e) => {
-                                  const v = e.target.value;
-                                  const next: TtsReplyLanguage =
-                                    v === 'hindi' || v === 'english'
-                                      ? v
-                                      : 'auto';
-                                  setTtsReplyLang(next);
-                                  void setSetting('tts_reply_language', next);
-                                }}
-                              >
-                                <option value="auto">Auto (Match Speech)</option>
-                                <option value="hindi">Hindi / Hinglish</option>
-                                <option value="english">English</option>
-                              </select>
-                            </label>
-                          </div>
-
-                          <div className="settings-form-row two-col">
-                            <label className="settings-field">
-                              <span>Indian Neural Voice</span>
-                              <select
-                                className="input-field"
-                                value={ttsVoice}
-                                onChange={(e) => {
-                                  const val = e.target.value as NeuralTtsVoiceId;
-                                  setTtsVoice(val);
-                                  void setSetting('tts_voice', val);
-                                }}
-                              >
-                                {NEURAL_TTS_VOICE_OPTIONS.map((v) => (
-                                  <option key={v.id} value={v.id}>
-                                    {v.label}
-                                  </option>
-                                ))}
-                              </select>
-                            </label>
-
-                            <label className="settings-field">
-                              <span>Speech Speed ({ttsRate.toFixed(2)}×)</span>
-                              <div className="tts-rate-row">
-                                <input
-                                  type="range"
-                                  min={0.85}
-                                  max={1.35}
-                                  step={0.05}
-                                  value={ttsRate}
-                                  onChange={(e) => {
-                                    const next = Number(e.target.value);
-                                    setTtsRate(next);
-                                    void setSetting('tts_rate', String(next));
-                                  }}
-                                />
-                                <button
-                                  type="button"
-                                  className="btn btn-sm btn-surface"
-                                  onClick={() => {
-                                    const sampleText =
-                                      ttsReplyLang === 'english' ||
-                                      ttsVoice.startsWith('en-')
-                                        ? 'Session started. Stay focused.'
-                                        : 'सेशन शुरू हो गया है, पूरा फोकस रखें।';
-                                    speakFeedback(
-                                      sampleText,
-                                      true,
-                                      Date.now(),
-                                      undefined,
-                                      undefined,
-                                      {
-                                        engine: ttsEngine,
-                                        voice: ttsVoice,
-                                        rate: ttsRate,
-                                      },
-                                    );
-                                  }}
-                                >
-                                  Test Voice
-                                </button>
-                              </div>
-                            </label>
-                          </div>
-                        </div>
-                      )}
-
-                      {(hasDesktopHybrid || hasDesktopVosk) && (
+                    </div>
+                    <div className="settings-row-control">
+                      <select
+                        className="field-input"
+                        style={{ width: 220 }}
+                        value={
+                          isCustomGeminiModel ||
+                          !isGeminiPresetModel(geminiModel)
+                            ? GEMINI_CUSTOM_MODEL_OPTION
+                            : geminiModel
+                        }
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (val === GEMINI_CUSTOM_MODEL_OPTION) {
+                            setIsCustomGeminiModel(true);
+                            return;
+                          }
+                          setIsCustomGeminiModel(false);
+                          setGeminiModel(val);
+                          void window.electronAPI
+                            ?.voiceSetGeminiConfig?.({ model: val })
+                            .then((cfg) => {
+                              if (cfg) setGeminiConfig(cfg);
+                              return setSetting('voice_gemini_model', val);
+                            });
+                        }}
+                      >
+                        {GEMINI_MODEL_PRESETS.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.label}
+                          </option>
+                        ))}
+                        <option value={GEMINI_CUSTOM_MODEL_OPTION}>
+                          Custom model ID...
+                        </option>
+                      </select>
+                      {(isCustomGeminiModel ||
+                        !isGeminiPresetModel(geminiModel)) && (
                         <>
-                          {hasDesktopHybrid && (
-                            <>
-                              <div className="voice-model-row">
-                                <div className="voice-model-header">
-                                  <div className="voice-model-meta">
-                                    <strong>Silero Neural VAD v5 (~2.3 MB)</strong>
-                                    <span className="mono">
-                                      {voiceModelProgress?.target === 'silero' &&
-                                      voiceModelProgress.stage !== 'ready'
-                                        ? `Downloading… ${voiceModelProgress.percent}%`
-                                        : hybridVoiceState.sileroReady
-                                          ? 'Cached · Local mic speech gate'
-                                          : 'Not downloaded (auto-downloads on start)'}
-                                    </span>
-                                  </div>
-                                  <div className="settings-actions" style={{ marginTop: 0, gap: 6 }}>
-                                    <button
-                                      type="button"
-                                      className="btn btn-sm btn-surface"
-                                      disabled={sileroBusy}
-                                      onClick={() =>
-                                        void handlePrepareSilero(
-                                          Boolean(hybridVoiceState.sileroReady),
-                                        )
-                                      }
-                                    >
-                                      {sileroBusy
-                                        ? 'Working…'
-                                        : hybridVoiceState.sileroReady
-                                          ? 'Re-download'
-                                          : 'Download'}
-                                    </button>
-                                    {hybridVoiceState.sileroReady && (
-                                      <button
-                                        type="button"
-                                        className="btn btn-sm btn-ghost danger-text"
-                                        disabled={sileroBusy}
-                                        onClick={() => void handleDeleteSilero()}
-                                      >
-                                        Delete
-                                      </button>
-                                    )}
-                                  </div>
-                                </div>
-                                {voiceModelProgress?.target === 'silero' &&
-                                  voiceModelProgress.stage !== 'ready' && (
-                                    <div className="voice-model-progress">
-                                      <div
-                                        className="voice-model-progress-fill"
-                                        style={{ width: `${voiceModelProgress.percent}%` }}
-                                      />
-                                    </div>
-                                  )}
-                              </div>
-
-                              <div className="voice-model-row">
-                                <div className="voice-model-header">
-                                  <div className="voice-model-meta">
-                                    <strong>Offline Whisper Backup (~80 MB)</strong>
-                                    <span className="mono">
-                                      {voiceModelProgress?.target === 'whisper' &&
-                                      voiceModelProgress.stage !== 'ready'
-                                        ? `Downloading… ${voiceModelProgress.percent}% (${voiceModelProgress.downloadedMb}/${voiceModelProgress.totalMb} MB)`
-                                        : hybridVoiceState.whisperReady
-                                          ? `Cached · RAM: ${
-                                              hybridVoiceState.offlineRamState === 'loaded'
-                                                ? 'Loaded'
-                                                : '0 MB Unloaded'
-                                            }`
-                                          : 'Not downloaded · Lazy loads only during failover'}
-                                    </span>
-                                  </div>
-                                  <div className="settings-actions" style={{ marginTop: 0, gap: 6 }}>
-                                    <button
-                                      type="button"
-                                      className="btn btn-sm btn-surface"
-                                      disabled={whisperBusy}
-                                      onClick={() =>
-                                        void handlePrepareWhisper(
-                                          Boolean(hybridVoiceState.whisperReady),
-                                        )
-                                      }
-                                    >
-                                      {whisperBusy
-                                        ? 'Working…'
-                                        : hybridVoiceState.whisperReady
-                                          ? 'Re-download'
-                                          : 'Download'}
-                                    </button>
-                                    {hybridVoiceState.whisperReady && (
-                                      <button
-                                        type="button"
-                                        className="btn btn-sm btn-ghost danger-text"
-                                        disabled={whisperBusy}
-                                        onClick={() => void handleDeleteWhisper()}
-                                      >
-                                        Delete
-                                      </button>
-                                    )}
-                                  </div>
-                                </div>
-                                {voiceModelProgress?.target === 'whisper' &&
-                                  voiceModelProgress.stage !== 'ready' && (
-                                    <div className="voice-model-progress">
-                                      <div
-                                        className="voice-model-progress-fill"
-                                        style={{ width: `${voiceModelProgress.percent}%` }}
-                                      />
-                                    </div>
-                                  )}
-                              </div>
-                            </>
-                          )}
-
-                          <div className="voice-model-row">
-                            <div className="voice-model-header">
-                              <div className="voice-model-meta">
-                                <strong>Vosk en-IN Backup (~37 MB)</strong>
-                                <span className="mono">
-                                  {(!voiceModelProgress?.target ||
-                                    voiceModelProgress.target === 'vosk') &&
-                                  voiceModelProgress &&
-                                  voiceModelProgress.stage !== 'ready'
-                                    ? voiceModelProgress.stage === 'preparing'
-                                      ? `Extracting archive… ${voiceModelProgress.percent}%`
-                                      : `Downloading… ${voiceModelProgress.percent}% (${voiceModelProgress.downloadedMb}/${voiceModelProgress.totalMb} MB)`
-                                    : voiceModelStatus?.ready
-                                      ? `Cached · ${voiceModelStatus.sizeMb} MB`
-                                      : 'Not downloaded (~37 MB)'}
-                                </span>
-                              </div>
-                              <div className="settings-actions" style={{ marginTop: 0, gap: 6 }}>
-                                <button
-                                  type="button"
-                                  className="btn btn-sm btn-surface"
-                                  disabled={modelBusy || voiceStatus === 'starting'}
-                                  onClick={() =>
-                                    void handleModelAction(Boolean(voiceModelStatus?.ready))
-                                  }
-                                >
-                                  {modelBusy
-                                    ? 'Working…'
-                                    : voiceModelStatus?.ready
-                                      ? 'Re-download'
-                                      : 'Download'}
-                                </button>
-                                {voiceModelStatus?.ready && (
-                                  <button
-                                    type="button"
-                                    className="btn btn-sm btn-ghost danger-text"
-                                    disabled={modelBusy || voiceStatus === 'starting'}
-                                    onClick={() => void handleDeleteVoiceModel()}
-                                  >
-                                    Delete
-                                  </button>
-                                )}
-                              </div>
-                            </div>
-                            {(!voiceModelProgress?.target ||
-                              voiceModelProgress.target === 'vosk') &&
-                              voiceModelProgress &&
-                              voiceModelProgress.stage !== 'ready' && (
-                                <div className="voice-model-progress">
-                                  <div
-                                    className="voice-model-progress-fill"
-                                    style={{ width: `${voiceModelProgress.percent}%` }}
-                                  />
-                                </div>
-                              )}
-                          </div>
-                        </>
-                      )}
-
-                      <div className="voice-tester-output mono">
-                        <div>
-                          Last Failover:{' '}
-                          {hybridVoiceState.lastFailoverDetail
-                            ? `${hybridVoiceState.lastFailoverDetail.reason} (${new Date(
-                                hybridVoiceState.lastFailoverDetail.timestamp,
-                              ).toLocaleTimeString()})`
-                            : 'None — Online AI stable'}
-                        </div>
-                        {voiceError && (
-                          <div className="sheets-error-inline">{voiceError}</div>
-                        )}
-                        {voicePartialTranscript && (
-                          <div>Hearing: &ldquo;{voicePartialTranscript}&rdquo;</div>
-                        )}
-                        {lastVoiceTranscript && (
-                          <div>
-                            Heard: &ldquo;{lastVoiceTranscript}&rdquo;
-                            {lastVoiceConfidence !== null
-                              ? ` (${Math.round(lastVoiceConfidence * 100)}%)`
-                              : ''}
-                            {lastVoiceAction ? ` · ${lastVoiceAction}` : ''}
-                          </div>
-                        )}
-                        {voiceTestOutput && <div>{voiceTestOutput}</div>}
-                      </div>
-
-                      <div className="settings-field">
-                        <span>Voice Command Tester</span>
-                        <div className="secret-input-wrap">
                           <input
                             type="text"
-                            className="input-field mono"
-                            value={voiceTestPhrase}
-                            onChange={(e) => setVoiceTestPhrase(e.target.value)}
-                            placeholder="Timer minus 60 minutes"
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') {
-                                e.preventDefault();
-                                void handleRunVoiceTestPhrase();
-                              }
-                            }}
+                            className="field-input mono-code"
+                            style={{ width: 170 }}
+                            value={geminiModel}
+                            onChange={(e) => setGeminiModel(e.target.value)}
                           />
                           <button
                             type="button"
-                            className="btn btn-sm btn-surface"
-                            onClick={() => void handleRunVoiceTestPhrase()}
+                            className="btn-outline-sm"
+                            onClick={() => void handleSaveGeminiModel()}
                           >
-                            Test Phrase
+                            Save
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </>
+              )}
+
+              <h2 className="settings-group-heading">
+                Microphone &amp; Spoken Feedback
+              </h2>
+
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <span className="settings-row-label">Microphone input</span>
+                  <span className="settings-row-help">
+                    {voiceStatus === 'listening' ? (
+                      <VoiceMicMeter wide showPercent />
+                    ) : micTesting ? (
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                        <span className="mic-meter-track">
+                          <span
+                            className="mic-meter-fill"
+                            style={{
+                              transform: `scaleX(${Math.max(0.04, micTestLevel / 100)})`,
+                            }}
+                          />
+                        </span>
+                        <span className="num">{micTestLevel}%</span>
+                      </span>
+                    ) : (
+                      'Verify level with Test microphone anytime.'
+                    )}
+                  </span>
+                </div>
+                <div className="settings-row-control">
+                  <select
+                    className="field-input"
+                    style={{ width: 200 }}
+                    value={selectedMicId}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setSelectedMicId(next);
+                      void setSetting('voice_mic_device_id', next);
+                    }}
+                  >
+                    <option value="">System Default</option>
+                    {audioInputs.map((m) => (
+                      <option key={m.deviceId} value={m.deviceId}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="btn-outline-sm"
+                    onClick={() => void handleToggleMicTest()}
+                  >
+                    {micTesting ? 'Stop test' : 'Test microphone'}
+                  </button>
+                </div>
+              </div>
+
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <span className="settings-row-label">Mic sensitivity</span>
+                  <span className="settings-row-help">
+                    Raises gain only if you speak softly across the desk.
+                  </span>
+                </div>
+                <div className="settings-row-control settings-text-tab-row">
+                  {(['normal', 'high', 'max'] as const).map((level) => (
+                    <button
+                      key={level}
+                      type="button"
+                      className={`chart-range-btn ${micSensitivity === level ? 'active' : ''}`}
+                      onClick={() => {
+                        setMicSensitivity(level);
+                        void setSetting('voice_mic_sensitivity', level);
+                      }}
+                    >
+                      {level === 'normal'
+                        ? 'Normal'
+                        : level === 'high'
+                          ? 'High'
+                          : 'Max'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <span className="settings-row-label">Speak confirmations</span>
+                  <span className="settings-row-help">
+                    Short confirmation after executing hands-free commands.
+                  </span>
+                </div>
+                <label className="ink-switch">
+                  <input
+                    type="checkbox"
+                    checked={ttsEnabled}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setTtsEnabled(next);
+                      void setSetting('voice_tts_enabled', String(next));
+                    }}
+                  />
+                  <span className="ink-switch-track">
+                    <span className="ink-switch-thumb" />
+                  </span>
+                </label>
+              </div>
+
+              {ttsEnabled && (
+                <>
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <span className="settings-row-label">Voice engine &amp; reply language</span>
+                      <span className="settings-row-help">
+                        Indian Neural streams crisp voices when online.
+                      </span>
+                    </div>
+                    <div className="settings-row-control">
+                      <select
+                        className="field-input"
+                        style={{ width: 150 }}
+                        value={ttsEngine}
+                        onChange={(e) => {
+                          const v = e.target.value as TtsEngineMode;
+                          setTtsEngine(v);
+                          void setSetting('tts_engine', v);
+                        }}
+                      >
+                        <option value="neural">Indian Neural</option>
+                        <option value="system">System Offline</option>
+                      </select>
+                      <select
+                        className="field-input"
+                        style={{ width: 130 }}
+                        value={ttsReplyLang}
+                        onChange={(e) => {
+                          const v = e.target.value as TtsReplyLanguage;
+                          setTtsReplyLang(v);
+                          void setSetting('tts_reply_language', v);
+                        }}
+                      >
+                        <option value="auto">Auto (Hi/En)</option>
+                        <option value="hindi">Hindi / Hinglish</option>
+                        <option value="english">English</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* 4 Clean Voice Radio Rows + Play Sample */}
+                  <div className="settings-row stacked">
+                    <span className="settings-row-label">Indian neural voice</span>
+                    <div style={{ display: 'flex', flexDirection: 'column' }}>
+                      {NEURAL_TTS_VOICE_OPTIONS.map((v) => (
+                        <div
+                          key={v.id}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            padding: 'var(--s-2) 0',
+                            borderTop: '1px solid var(--line)',
+                          }}
+                        >
+                          <label
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 'var(--s-3)',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <input
+                              type="radio"
+                              name="neural-tts-voice"
+                              checked={ttsVoice === v.id}
+                              onChange={() => {
+                                setTtsVoice(v.id);
+                                void setSetting('tts_voice', v.id);
+                              }}
+                            />
+                            <span>{v.label}</span>
+                          </label>
+                          <button
+                            type="button"
+                            className="btn-quiet btn-quiet-sm"
+                            onClick={() => {
+                              const sample = v.id.startsWith('en-')
+                                ? 'Session started. Stay focused.'
+                                : 'सेशन शुरू हो गया है, पूरा फोकस रखें।';
+                              speakFeedback(
+                                sample,
+                                true,
+                                Date.now(),
+                                undefined,
+                                undefined,
+                                {
+                                  engine: ttsEngine,
+                                  voice: v.id,
+                                  rate: ttsRate,
+                                },
+                              );
+                            }}
+                          >
+                            <IconPlay size={12} /> Play
                           </button>
                         </div>
-                      </div>
+                      ))}
+                    </div>
+                  </div>
 
-                      <div className="settings-actions" style={{ marginTop: 2 }}>
-                        <button type="submit" className="btn btn-sm btn-surface">
-                          Save Wake Word &amp; Preferences
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <span className="settings-row-label num">
+                        Speech speed ({ttsRate.toFixed(2)}×)
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.85}
+                      max={1.35}
+                      step={0.05}
+                      value={ttsRate}
+                      onChange={(e) => {
+                        const next = Number(e.target.value);
+                        setTtsRate(next);
+                        void setSetting('tts_rate', String(next));
+                      }}
+                    />
+                  </div>
+                </>
+              )}
+
+              {/* Collapsed Disclosures */}
+              <div>
+                <button
+                  type="button"
+                  className="disclosure-btn"
+                  aria-expanded={voiceDiagOpen}
+                  onClick={() => setVoiceDiagOpen((p) => !p)}
+                >
+                  <IconChevronDown size={14} />
+                  <span>Diagnostics &amp; offline models</span>
+                </button>
+                {voiceDiagOpen && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--s-3)', paddingBottom: 'var(--s-4)' }}>
+                    {hasDesktopHybrid && (
+                      <div className="settings-row">
+                        <span className="settings-row-label">Engine mode</span>
+                        <div className="settings-text-tab-row">
+                          {(['auto', 'offline', 'online'] as const).map((m) => (
+                            <button
+                              key={m}
+                              type="button"
+                              className={`chart-range-btn ${voiceEngineMode === m ? 'active' : ''}`}
+                              onClick={() => {
+                                setVoiceEngineMode(m);
+                                void setSetting('voice_engine_mode', m);
+                                void refreshHybridVoiceState();
+                              }}
+                            >
+                              {m === 'auto'
+                                ? 'Auto'
+                                : m === 'offline'
+                                  ? 'Offline only'
+                                  : 'Online only'}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {(hasDesktopHybrid || hasDesktopVosk) && (
+                      <>
+                        {hasDesktopHybrid && (
+                          <>
+                            <div className="settings-row">
+                              <div className="settings-row-info">
+                                <span className="settings-row-label">Silero Neural VAD v5 (~2.3 MB)</span>
+                                <span className="settings-row-help">
+                                  {hybridVoiceState.sileroReady ? 'Cached' : 'Not downloaded'}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                className="btn-outline-sm"
+                                disabled={sileroBusy}
+                                onClick={() =>
+                                  void handlePrepareSilero(Boolean(hybridVoiceState.sileroReady))
+                                }
+                              >
+                                {hybridVoiceState.sileroReady ? 'Redownload' : 'Download'}
+                              </button>
+                            </div>
+                            <div className="settings-row">
+                              <div className="settings-row-info">
+                                <span className="settings-row-label">Offline Whisper backup (~80 MB)</span>
+                                <span className="settings-row-help">
+                                  {voiceModelProgress?.target === 'whisper' &&
+                                  voiceModelProgress.stage !== 'ready'
+                                    ? `Downloading ${voiceModelProgress.percent}%`
+                                    : hybridVoiceState.whisperReady
+                                      ? 'Cached'
+                                      : 'Not downloaded'}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                className="btn-outline-sm"
+                                disabled={whisperBusy}
+                                onClick={() =>
+                                  void handlePrepareWhisper(Boolean(hybridVoiceState.whisperReady))
+                                }
+                              >
+                                {hybridVoiceState.whisperReady ? 'Redownload' : 'Download'}
+                              </button>
+                            </div>
+                          </>
+                        )}
+                        <div className="settings-row">
+                          <div className="settings-row-info">
+                            <span className="settings-row-label">Offline en-IN Vosk (~36 MB)</span>
+                            <span className="settings-row-help">
+                              {voiceModelStatus?.ready ? 'Cached' : 'Not downloaded'}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="btn-outline-sm"
+                            disabled={modelBusy}
+                            onClick={() =>
+                              void handleModelAction(Boolean(voiceModelStatus?.ready))
+                            }
+                          >
+                            {voiceModelStatus?.ready ? 'Redownload' : 'Download'}
+                          </button>
+                        </div>
+                      </>
+                    )}
+
+                    <div className="settings-row stacked">
+                      <span className="settings-row-label">Test phrase parser</span>
+                      <div className="settings-inline-actions">
+                        <input
+                          type="text"
+                          className="field-input"
+                          style={{ flex: 1 }}
+                          value={voiceTestPhrase}
+                          onChange={(e) => setVoiceTestPhrase(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          className="btn-outline-sm"
+                          onClick={() =>
+                            void processVoiceTranscript(voiceTestPhrase, {
+                              ignoreEchoSuppression: true,
+                            }).then(({ command, result }) => {
+                              setVoiceTestOutput(
+                                command.type === 'ignored'
+                                  ? `Ignored (${command.reason})`
+                                  : `${command.type} → ${result.toastMessage || result.feedbackText || 'OK'}`,
+                              );
+                            })
+                          }
+                        >
+                          Run test
                         </button>
+                      </div>
+                      {(voiceTestOutput || lastVoiceTranscript || lastVoiceAction) && (
+                        <div style={{ fontSize: 'var(--t-meta)', color: 'var(--ink-3)' }}>
+                          {voiceTestOutput && <div>Test: {voiceTestOutput}</div>}
+                          {lastVoiceTranscript && (
+                            <div>
+                              Last heard: “{lastVoiceTranscript}”
+                              {lastVoiceConfidence !== null
+                                ? ` (${Math.round(lastVoiceConfidence * 100)}%)`
+                                : ''}
+                            </div>
+                          )}
+                          {lastVoiceAction && <div>Action: {lastVoiceAction}</div>}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  className="disclosure-btn"
+                  aria-expanded={voiceCommandsOpen}
+                  onClick={() => setVoiceCommandsOpen((p) => !p)}
+                >
+                  <IconChevronDown size={14} />
+                  <span>What you can say</span>
+                </button>
+                {voiceCommandsOpen && (
+                  <div style={{ fontSize: 'var(--t-meta)', color: 'var(--ink-2)', display: 'grid', gridTemplateColumns: '1fr auto', gap: 'var(--s-2) var(--s-6)', paddingBottom: 'var(--s-4)' }}>
+                    <span>Start or name a session</span><code className="mono-code">Timer start Lecture 7B</code>
+                    <span>Rename while running</span><code className="mono-code">Rename to Trees DP</code>
+                    <span>Switch subject / chapter</span><code className="mono-code">Set subject OS / chapter Scheduling</code>
+                    <span>Adjust elapsed time</span><code className="mono-code">Minus 15 / Plus 10 minutes</code>
+                    <span>Save, break, or discard</span><code className="mono-code">Save / Take a break / Discard</code>
+                    <span>Return mic to standby</span><code className="mono-code">Sleep / Standby</code>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+
+          {/* ── 3. FOCUS GUARD ─────────────────────────────────────────── */}
+          {activeTab === 'guard' && (
+            <>
+              <h2 className="settings-group-heading">Camera Auto-Pause</h2>
+
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <span className="settings-row-label">
+                    Pause when you leave your desk
+                  </span>
+                  <span className="settings-row-help">
+                    100% local pose detection only while focusing. Zero frames recorded or sent.
+                  </span>
+                </div>
+                <label className="ink-switch">
+                  <input
+                    type="checkbox"
+                    checked={presenceEnabled}
+                    disabled={presenceModelBusy}
+                    onChange={(e) =>
+                      void handleTogglePresenceEnabled(e.target.checked)
+                    }
+                  />
+                  <span className="ink-switch-track">
+                    <span className="ink-switch-thumb" />
+                  </span>
+                </label>
+              </div>
+
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <span className="settings-row-label">Away grace period &amp; camera</span>
+                  <span className="settings-row-help">
+                    {presenceError
+                      ? presenceError
+                      : presenceStatus === 'watching'
+                        ? 'Currently watching desk'
+                        : 'Grace time is automatically subtracted on auto-pause.'}
+                  </span>
+                </div>
+                <div className="settings-row-control">
+                  <select
+                    className="field-input"
+                    style={{ width: 110 }}
+                    value={presenceGrace}
+                    onChange={(e) => {
+                      setPresenceGrace(e.target.value);
+                      void setSetting('presence_grace_seconds', e.target.value);
+                    }}
+                  >
+                    <option value="30">30s</option>
+                    <option value="45">45s</option>
+                    <option value="60">60s</option>
+                    <option value="90">90s</option>
+                  </select>
+                  <select
+                    className="field-input"
+                    style={{ width: 180 }}
+                    value={selectedCameraId}
+                    onChange={(e) => {
+                      setSelectedCameraId(e.target.value);
+                      void setSetting('presence_camera_device_id', e.target.value);
+                    }}
+                  >
+                    <option value="">System Default</option>
+                    {videoInputs.map((c) => (
+                      <option key={c.deviceId} value={c.deviceId}>
+                        {c.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {hasDesktopAutomation && (
+                <div>
+                  <button
+                    type="button"
+                    className="disclosure-btn"
+                    aria-expanded={poseDrawerOpen}
+                    onClick={() => setPoseDrawerOpen((p) => !p)}
+                  >
+                    <IconChevronDown size={14} />
+                    <span>
+                      Pose detection model (~5.5 MB ·{' '}
+                      {presenceModelProgress && presenceModelProgress.stage !== 'ready'
+                        ? `${presenceModelProgress.percent}%`
+                        : presenceModelStatus?.ready
+                          ? 'Cached'
+                          : 'Not downloaded'}
+                      )
+                    </span>
+                  </button>
+                  {poseDrawerOpen && (
+                    <div className="settings-row">
+                      <span className="settings-row-help">
+                        Required locally for offline Camera Guard.
+                      </span>
+                      <div className="settings-inline-actions">
+                        <button
+                          type="button"
+                          className="btn-outline-sm"
+                          disabled={presenceModelBusy}
+                          onClick={async () => {
+                            setPresenceModelBusy(true);
+                            try {
+                              if (presenceModelStatus?.ready) {
+                                await deletePresenceModel();
+                              }
+                              const res = await preparePresenceModel();
+                              showToast(
+                                res.ok
+                                  ? 'Pose model ready'
+                                  : res.error || 'Download failed',
+                                res.ok ? 'success' : 'error',
+                              );
+                            } finally {
+                              setPresenceModelBusy(false);
+                            }
+                          }}
+                        >
+                          {presenceModelStatus?.ready ? 'Redownload' : 'Download'}
+                        </button>
+                        {presenceModelStatus?.ready && (
+                          <button
+                            type="button"
+                            className="btn-quiet btn-quiet-sm btn-danger-text"
+                            disabled={presenceModelBusy}
+                            onClick={() => void deletePresenceModel()}
+                          >
+                            Remove
+                          </button>
+                        )}
                       </div>
                     </div>
                   )}
                 </div>
-              </div>
+              )}
 
-              <div className="settings-actions sheets-btn-row">
-                <button
-                  type="button"
-                  className={`btn btn-sm ${
-                    voiceStatus === 'listening' ? 'btn-danger' : 'btn-running'
-                  }`}
-                  onClick={() => void toggleVoiceListening()}
-                >
-                  {voiceStatus === 'listening' || voiceStatus === 'starting'
-                    ? 'Stop Listening'
-                    : 'Start Listening'}
-                </button>
-              </div>
-            </form>
-          )}
+              <h2 className="settings-group-heading">Smart Idle Blink Nudge</h2>
 
-          {/* ── 3. FOCUS GUARD ────────────────────────────────────────────── */}
-          {activeTab === 'guard' && (
-            <>
-              <section className="surface-card settings-card">
-                <div className="settings-card-header">
-                  <div>
-                    <h2 className="card-heading">
-                      Focus Pacing &amp; Guided Micro-Breaks
-                    </h2>
-                    <p className="card-subheading">
-                      Adaptive Pomodoro / Ultradian blocks, Flow-State Overtime, and non-intrusive eye/posture resets
-                    </p>
-                  </div>
-                  <span
-                    className={`status-tag ${
-                      timerMode === 'pomodoro' || microBreakConfig.enabled
-                        ? 'configured'
-                        : ''
-                    }`}
-                  >
-                    {timerMode === 'pomodoro'
-                      ? pomodoroConfig.preset === 'custom'
-                        ? `Custom ${pomodoroConfig.focusMinutes}/${pomodoroConfig.shortBreakMinutes}`
-                        : POMODORO_PRESETS[pomodoroConfig.preset].label
-                      : 'Stopwatch'}
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <span className="settings-row-label">
+                    Blink reminder while PC is active &amp; timer idle
+                  </span>
+                  <span className="settings-row-help">
+                    {nudgeSnoozedUntilMs > Date.now()
+                      ? `Snoozed · ${formatCooldownRemaining(nudgeSnoozedUntilMs)}`
+                      : nudgeLiveStatus?.nudgeActive
+                        ? 'Nudge currently active in mini-window'
+                        : 'Fires gently in the bottom-right mini strip.'}
                   </span>
                 </div>
-
-                <div className="settings-form-row two-col">
-                  <label className="settings-field">
-                    <span>Timer Mode</span>
-                    <select
-                      className="input-field"
-                      value={timerMode}
-                      onChange={(e) =>
-                        void setTimerModeConfig({
-                          timerMode: e.target.value as TimerMode,
-                        })
-                      }
-                    >
-                      <option value="stopwatch">Stopwatch (Flowtime Default)</option>
-                      <option value="pomodoro">Pomodoro / Ultradian Blocks</option>
-                    </select>
-                  </label>
-
-                  <label className="settings-field">
-                    <span>Pomodoro Preset</span>
-                    <select
-                      className="input-field"
-                      value={pomodoroConfig.preset}
-                      onChange={(e) =>
-                        void setTimerModeConfig({
-                          timerMode: 'pomodoro',
-                          preset: e.target.value as PomodoroPresetId,
-                        })
-                      }
-                    >
-                      {POMODORO_PRESET_ORDER.map((id) => (
-                        <option key={id} value={id}>
-                          {id === 'custom'
-                            ? 'Custom Durations'
-                            : `${POMODORO_PRESETS[id].label} — ${POMODORO_PRESETS[id].shortDesc}`}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                </div>
-
-                <div className="settings-form-row two-col">
-                  <label className="settings-field">
-                    <span>Focus Block (5–180m)</span>
-                    <input
-                      type="number"
-                      min={POMODORO_LIMITS.focusMin}
-                      max={POMODORO_LIMITS.focusMax}
-                      className="input-field mono"
-                      value={pomodoroConfig.focusMinutes}
-                      onChange={(e) =>
-                        void setTimerModeConfig({
-                          focusMinutes: Number(e.target.value),
-                        })
-                      }
-                    />
-                  </label>
-                  <label className="settings-field">
-                    <span>Short Break (1–45m)</span>
-                    <input
-                      type="number"
-                      min={POMODORO_LIMITS.shortBreakMin}
-                      max={POMODORO_LIMITS.shortBreakMax}
-                      className="input-field mono"
-                      value={pomodoroConfig.shortBreakMinutes}
-                      onChange={(e) =>
-                        void setTimerModeConfig({
-                          shortBreakMinutes: Number(e.target.value),
-                        })
-                      }
-                    />
-                  </label>
-                  <label className="settings-field">
-                    <span>Long Break (5–60m)</span>
-                    <input
-                      type="number"
-                      min={POMODORO_LIMITS.longBreakMin}
-                      max={POMODORO_LIMITS.longBreakMax}
-                      className="input-field mono"
-                      value={pomodoroConfig.longBreakMinutes}
-                      onChange={(e) =>
-                        void setTimerModeConfig({
-                          longBreakMinutes: Number(e.target.value),
-                        })
-                      }
-                    />
-                  </label>
-                  <label className="settings-field">
-                    <span>Rounds Before Long Break (1–8)</span>
-                    <input
-                      type="number"
-                      min={POMODORO_LIMITS.roundsMin}
-                      max={POMODORO_LIMITS.roundsMax}
-                      className="input-field mono"
-                      value={pomodoroConfig.roundsBeforeLong}
-                      onChange={(e) =>
-                        void setTimerModeConfig({
-                          roundsBeforeLong: Number(e.target.value),
-                        })
-                      }
-                    />
-                  </label>
-                </div>
-
-                <label className="settings-toggle-row">
-                  <div>
-                    <strong>Flow-State Overtime</strong>
-                    <span>
-                      At 00:00 keep counting upward softly (+00:01) instead of interrupting deep focus
-                    </span>
-                  </div>
+                <label className="ink-switch">
                   <input
                     type="checkbox"
-                    checked={pomodoroConfig.flowOvertimeEnabled}
+                    checked={nudgeEnabled}
                     onChange={(e) =>
-                      void setTimerModeConfig({
-                        flowOvertimeEnabled: e.target.checked,
-                      })
+                      void handleToggleIdleNudge(e.target.checked)
                     }
                   />
+                  <span className="ink-switch-track">
+                    <span className="ink-switch-thumb" />
+                  </span>
                 </label>
+              </div>
 
-                <label className="settings-toggle-row">
-                  <div>
-                    <strong>Auto-Start Break</strong>
-                    <span>
-                      When Flow Overtime is off, save the completed block and start Break automatically
-                    </span>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={pomodoroConfig.autoStartBreak}
-                    onChange={(e) =>
-                      void setTimerModeConfig({
-                        autoStartBreak: e.target.checked,
-                      })
-                    }
-                  />
-                </label>
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <span className="settings-row-label">Reminder cadence</span>
+                </div>
+                <div className="settings-row-control">
+                  <select
+                    className="field-input"
+                    style={{ width: 130 }}
+                    value={nudgeRepeatMins}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      setNudgeRepeatMins(v);
+                      void setSetting('idle_nudge_repeat_minutes', v);
+                      const num = Number(v);
+                      if (Number.isFinite(num)) {
+                        void window.electronAPI?.appSetIdleNudgeConfig?.({
+                          repeatMinutes: num,
+                        });
+                      }
+                    }}
+                  >
+                    <option value="5">Every 5 min</option>
+                    <option value="10">Every 10 min</option>
+                    <option value="15">Every 15 min</option>
+                    <option value="20">Every 20 min</option>
+                    <option value="30">Every 30 min</option>
+                  </select>
+                  {isElectron && (
+                    <button
+                      type="button"
+                      className="btn-outline-sm"
+                      onClick={() =>
+                        void window.electronAPI
+                          ?.testIdleNudgeNow?.()
+                          .then(() =>
+                            showToast('Previewing nudge in mini-window', 'info'),
+                          )
+                      }
+                    >
+                      Preview
+                    </button>
+                  )}
+                  {nudgeSnoozedUntilMs > Date.now() && (
+                    <button
+                      type="button"
+                      className="btn-quiet btn-quiet-sm"
+                      onClick={() =>
+                        void window.electronAPI
+                          ?.clearIdleNudgeSnooze?.()
+                          .then(() => setNudgeSnoozedUntilMs(0))
+                      }
+                    >
+                      Clear snooze
+                    </button>
+                  )}
+                </div>
+              </div>
 
-                <label className="settings-toggle-row">
-                  <div>
-                    <strong>Guided Micro-Breaks</strong>
-                    <span>
-                      Floating non-blocking eye/posture reset prompt counted strictly during active focus
-                    </span>
-                  </div>
+              <h2 className="settings-group-heading">Guided Eye Micro-Breaks</h2>
+
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <span className="settings-row-label">
+                    20-20-20 eye rest cues during long sessions
+                  </span>
+                  <span className="settings-row-help">
+                    Pauses active timer gently only if you click Start 20s; collapses after 60s.
+                  </span>
+                </div>
+                <label className="ink-switch">
                   <input
                     type="checkbox"
                     checked={microBreakConfig.enabled}
@@ -2818,1028 +2633,573 @@ function Settings() {
                       void setMicroBreakConfig({ enabled: e.target.checked })
                     }
                   />
+                  <span className="ink-switch-track">
+                    <span className="ink-switch-thumb" />
+                  </span>
                 </label>
+              </div>
 
-                <div className="settings-form-row two-col">
-                  <label className="settings-field">
-                    <span>Micro-Break Interval</span>
-                    <select
-                      className="input-field"
-                      value={String(microBreakConfig.intervalMinutes)}
-                      onChange={(e) =>
-                        void setMicroBreakConfig({
-                          intervalMinutes: Number(e.target.value),
-                        })
-                      }
-                    >
-                      {MICRO_BREAK_INTERVAL_OPTIONS.map((m) => (
-                        <option key={m} value={m}>
-                          Every {m} minutes{m === 20 ? ' (20-20-20 Rule)' : ''}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-
-                  <label className="settings-field">
-                    <span>Micro-Break Duration</span>
-                    <select
-                      className="input-field"
-                      value={String(microBreakConfig.durationSeconds)}
-                      onChange={(e) =>
-                        void setMicroBreakConfig({
-                          durationSeconds: Number(e.target.value),
-                        })
-                      }
-                    >
-                      {MICRO_BREAK_DURATION_OPTIONS.map((sec) => (
-                        <option key={sec} value={sec}>
-                          {sec} seconds
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+              <div className="settings-row">
+                <span className="settings-row-label">Interval &amp; rest duration</span>
+                <div className="settings-row-control">
+                  <select
+                    className="field-input"
+                    style={{ width: 120 }}
+                    value={microBreakConfig.intervalMinutes}
+                    onChange={(e) =>
+                      void setMicroBreakConfig({
+                        intervalMinutes: Number(e.target.value),
+                      })
+                    }
+                  >
+                    {MICRO_BREAK_INTERVAL_OPTIONS.map((m) => (
+                      <option key={m} value={m}>
+                        Every {m}m
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    className="field-input"
+                    style={{ width: 100 }}
+                    value={microBreakConfig.durationSeconds}
+                    onChange={(e) =>
+                      void setMicroBreakConfig({
+                        durationSeconds: Number(e.target.value),
+                      })
+                    }
+                  >
+                    {MICRO_BREAK_DURATION_OPTIONS.map((s) => (
+                      <option key={s} value={s}>
+                        {s}s rest
+                      </option>
+                    ))}
+                  </select>
                 </div>
-              </section>
-
-              {!hasDesktopAutomation ? (
-                <section className="surface-card settings-card">
-                  <div className="settings-card-header">
-                    <div>
-                      <h2 className="card-heading">Focus Guard</h2>
-                      <p className="card-subheading">
-                        Offline webcam desk-presence auto-pause and Smart Idle Blink Nudge run on Windows Desktop
-                      </p>
-                    </div>
-                  </div>
-                </section>
-              ) : (
-                <>
-                  <section className="surface-card settings-card">
-                    <div className="settings-card-header">
-                      <div>
-                        <h2 className="card-heading">
-                          <IconTarget
-                            size={16}
-                            style={{ color: 'var(--accent-primary)' }}
-                          />{' '}
-                          Camera Auto-Pause
-                        </h2>
-                        <p className="card-subheading">
-                          Webcam runs strictly while timer is active; detects upper-body presence via ImageCapture even in tray
-                        </p>
-                      </div>
-                      <span
-                        className={`status-tag ${
-                          presenceStatus === 'watching'
-                            ? 'configured'
-                            : presenceStatus === 'camera_busy' ||
-                                presenceStatus === 'error'
-                              ? 'error'
-                              : ''
-                        }`}
-                      >
-                        {presenceStatus === 'watching'
-                          ? 'Watching'
-                          : presenceStatus === 'starting'
-                            ? 'Starting…'
-                            : presenceStatus === 'camera_busy'
-                              ? 'Camera Busy'
-                              : presenceEnabled
-                                ? 'Armed'
-                                : 'Off'}
-                      </span>
-                    </div>
-
-                    <label className="settings-toggle-row">
-                      <div>
-                        <strong>Auto-Pause on Step-Away</strong>
-                        <span>
-                          Subtracted away time automatically; opens window without auto-resuming
-                        </span>
-                      </div>
-                      <input
-                        type="checkbox"
-                        checked={presenceEnabled}
-                        onChange={(e) =>
-                          void handleTogglePresenceEnabled(e.target.checked)
-                        }
-                      />
-                    </label>
-
-                    <div className="settings-form-row two-col">
-                      <label className="settings-field">
-                        <span>Step-Away Grace Period</span>
-                        <select
-                          className="input-field"
-                          value={presenceGrace}
-                          onChange={(e) =>
-                            void handlePresenceGraceChange(e.target.value)
-                          }
-                        >
-                          <option value="30">30 seconds</option>
-                          <option value="45">45 seconds (Default)</option>
-                          <option value="60">60 seconds</option>
-                        </select>
-                      </label>
-
-                      <label className="settings-field">
-                        <span>Camera Device</span>
-                        <select
-                          className="input-field"
-                          value={selectedCameraId}
-                          onChange={(e) =>
-                            void handleCameraChange(e.target.value)
-                          }
-                        >
-                          <option value="">System Default Camera</option>
-                          {videoInputs.map((cam) => (
-                            <option key={cam.deviceId} value={cam.deviceId}>
-                              {cam.label}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                    </div>
-
-                    {presenceError && (
-                      <div className="sheets-error-inline">{presenceError}</div>
-                    )}
-
-                    <div className={`settings-drawer ${poseDrawerOpen ? 'open' : ''}`}>
-                      <button
-                        type="button"
-                        className="settings-drawer-trigger"
-                        onClick={() => setPoseDrawerOpen((v) => !v)}
-                      >
-                        <span>Offline Pose Model</span>
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                          <span
-                            className={`status-tag ${presenceModelStatus?.ready ? 'configured' : ''}`}
-                          >
-                            {presenceModelProgress &&
-                            presenceModelProgress.stage !== 'ready'
-                              ? `${presenceModelProgress.percent}%`
-                              : presenceModelStatus?.ready
-                                ? `Pose Model Ready · ${presenceModelStatus.sizeMb} MB`
-                                : 'Not downloaded (~5.5 MB)'}
-                          </span>
-                          <IconChevronDown size={14} className="settings-drawer-chevron" />
-                        </span>
-                      </button>
-
-                      {poseDrawerOpen && (
-                        <div className="settings-drawer-body">
-                          <div className="voice-model-header">
-                            <div className="voice-model-meta">
-                              <strong>pose_landmarker_lite.task</strong>
-                              <span className="mono">
-                                {presenceModelStatus?.ready
-                                  ? `Cached · ${presenceModelStatus.sizeMb} MB`
-                                  : 'Not downloaded (~5.5 MB)'}
-                              </span>
-                            </div>
-                            <div className="settings-actions" style={{ marginTop: 0, gap: 6 }}>
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-surface"
-                                disabled={presenceModelBusy}
-                                onClick={() =>
-                                  void handlePresenceModelAction(
-                                    Boolean(presenceModelStatus?.ready),
-                                  )
-                                }
-                              >
-                                {presenceModelBusy
-                                  ? 'Working…'
-                                  : presenceModelStatus?.ready
-                                    ? 'Re-download'
-                                    : 'Download Now'}
-                              </button>
-                              {presenceModelStatus?.ready && (
-                                <button
-                                  type="button"
-                                  className="btn btn-sm btn-ghost danger-text"
-                                  disabled={presenceModelBusy}
-                                  onClick={() => void handleDeletePresenceModel()}
-                                >
-                                  Delete
-                                </button>
-                              )}
-                            </div>
-                          </div>
-
-                          {presenceModelProgress &&
-                            presenceModelProgress.stage !== 'ready' && (
-                              <div className="voice-model-progress">
-                                <div
-                                  className="voice-model-progress-fill"
-                                  style={{ width: `${presenceModelProgress.percent}%` }}
-                                />
-                              </div>
-                            )}
-                        </div>
-                      )}
-                    </div>
-                  </section>
-
-                  <section className="surface-card settings-card">
-                    <div className="settings-card-header">
-                      <div>
-                        <h2 className="card-heading">Smart Idle Blink Nudge</h2>
-                        <p className="card-subheading">
-                          Zero-camera floating reminder when PC is active in background while timer is idle or paused
-                        </p>
-                      </div>
-                      <span
-                        className={`status-tag ${nudgeEnabled ? 'configured' : ''}`}
-                      >
-                        {nudgeEnabled ? 'Enabled' : 'Off'}
-                      </span>
-                    </div>
-
-                    <label className="settings-toggle-row">
-                      <div>
-                        <strong>Enable Smart Idle Blink Nudge</strong>
-                        <span>
-                          First nudge after 5 min; repeats every 3 min if dismissed by background activity
-                        </span>
-                      </div>
-                      <input
-                        type="checkbox"
-                        checked={nudgeEnabled}
-                        onChange={(e) =>
-                          void handleToggleIdleNudge(e.target.checked)
-                        }
-                      />
-                    </label>
-
-                    <div className="settings-form-row two-col">
-                      <label className="settings-field">
-                        <span>Repeat Interval</span>
-                        <select
-                          className="input-field"
-                          value={nudgeRepeatMins}
-                          onChange={(e) =>
-                            void handleIdleNudgeRepeatChange(e.target.value)
-                          }
-                        >
-                          <option value="5">Every 5 minutes</option>
-                          <option value="10">Every 10 minutes (Default)</option>
-                          <option value="15">Every 15 minutes</option>
-                        </select>
-                      </label>
-
-                      <div className="settings-field">
-                        <span>Preview &amp; Snooze</span>
-                        <div className="settings-actions" style={{ marginTop: 0, justifyContent: 'flex-start', gap: 6, flexWrap: 'wrap' }}>
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-surface"
-                            onClick={() => void handleTestBlinkNow()}
-                          >
-                            Test Blink Now
-                          </button>
-                          {nudgeSnoozedUntilMs > Date.now() && (
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-surface"
-                              onClick={() => void handleClearNudgeSnooze()}
-                            >
-                              Clear Snooze (
-                              {new Date(nudgeSnoozedUntilMs).toLocaleTimeString([], {
-                                hour: '2-digit',
-                                minute: '2-digit',
-                              })}
-                              )
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-
-                    {nudgeLiveStatus && (
-                      <div className="sheets-status-meta mono">
-                        <span>
-                          {!nudgeLiveStatus.enabled
-                            ? 'Disabled'
-                            : nudgeLiveStatus.timerStatus === 'running'
-                              ? 'Paused · Timer is running'
-                              : nudgeLiveStatus.snoozedUntilMs > Date.now()
-                                ? `Snoozed until ${new Date(
-                                    nudgeLiveStatus.snoozedUntilMs,
-                                  ).toLocaleTimeString([], {
-                                    hour: '2-digit',
-                                    minute: '2-digit',
-                                  })}`
-                                : nudgeLiveStatus.isSuppressedByAway
-                                  ? 'Paused · Away from desk (≥60s OS idle)'
-                                  : (() => {
-                                      const secs =
-                                        nudgeLiveStatus.nextNudgeInSeconds ?? 0;
-                                      const m = Math.floor(secs / 60);
-                                      const s = secs % 60;
-                                      const eta = m > 0 ? `${m}m ${s}s` : `${s}s`;
-                                      return nudgeLiveStatus.isSuppressedByFocus
-                                        ? `Standby · Next blink in ${eta} (when Lapwork is in background)`
-                                        : `Active · Next blink in ${eta} (timer ${nudgeLiveStatus.timerStatus}, Lapwork in background)`;
-                                    })()}
-                        </span>
-                      </div>
-                    )}
-                  </section>
-                </>
-              )}
+              </div>
             </>
           )}
 
-          {/* ── 4. SYNC & DATA ────────────────────────────────────────────── */}
+          {/* ── 4. SYNC & DATA ─────────────────────────────────────────── */}
           {activeTab === 'sync' && (
             <>
-              <form
-                className="surface-card settings-card"
-                onSubmit={handleSaveStagingConfig}
-              >
-                <div className="settings-card-header">
-                  <div>
-                    <h2 className="card-heading">
-                      GATE CSE Auto-Log (Raw) — Nightly Staging Push
-                    </h2>
-                    <p className="card-subheading">
-                      Non-interrupting {stagingPushTime || '23:55'} IST push to
-                      Session_Logs &amp; Daily_Summary with sleep/offline catch-up
-                    </p>
-                  </div>
-                  <span
-                    className={`status-tag ${
-                      stagingStatus?.lastError
-                        ? 'error'
-                        : stagingUrl.trim()
-                          ? 'configured'
-                          : ''
-                    }`}
-                  >
-                    {stagingStatus?.lastError
-                      ? 'Retry Queued'
-                      : stagingEnabled && stagingUrl.trim()
-                        ? `Auto ${stagingPushTime || '23:55'} IST`
-                        : stagingUrl.trim()
-                          ? 'Paused'
-                          : 'Not Configured'}
+              <h2 className="settings-group-heading">
+                GATE CSE Auto-Log (Raw) · 23:55 IST Staging Push
+              </h2>
+
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <span className="settings-row-label">
+                    Enable nightly Staging Push
+                  </span>
+                  <span className="settings-row-help">
+                    {stagingStatus?.lastPushedDate
+                      ? `Last pushed ${stagingStatus.lastPushedDate} (${stagingStatus.lastSessionsPushed} sessions)`
+                      : 'Pushes Daily_Totals & Session_Logs automatically at scheduled IST time.'}
                   </span>
                 </div>
+                <label className="ink-switch">
+                  <input
+                    type="checkbox"
+                    checked={stagingEnabled}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setStagingEnabled(next);
+                      void persistStagingSettings(next);
+                    }}
+                  />
+                  <span className="ink-switch-track">
+                    <span className="ink-switch-thumb" />
+                  </span>
+                </label>
+              </div>
 
-                {typeof window === 'undefined' ||
-                typeof window.electronAPI?.stagingPushDate !== 'function' ? (
-                  <p className="field-hint">
-                    Nightly 23:55 IST background scheduler runs on Windows Electron desktop.
-                  </p>
-                ) : (
-                  <>
-                    <label className="settings-toggle-row">
-                      <div>
-                        <strong>Enable Nightly Staging Auto-Push</strong>
-                        <span>
-                          Pushes saved sessions automatically at {stagingPushTime || '23:55'} IST and catches up missed days after sleep/boot
-                        </span>
-                      </div>
-                      <input
-                        type="checkbox"
-                        checked={stagingEnabled}
-                        onChange={(e) => {
-                          const checked = e.target.checked;
-                          setStagingEnabled(checked);
-                          void setSetting('staging_sync_enabled', String(checked));
-                        }}
-                      />
-                    </label>
-
-                    <label className="settings-field">
-                      <span>Apps Script Web App URL (/exec)</span>
-                      <input
-                        type="url"
-                        className="input-field mono"
-                        value={stagingUrl}
-                        onChange={(e) => setStagingUrl(e.target.value)}
-                        placeholder="https://script.google.com/macros/s/.../exec"
-                      />
-                    </label>
-
-                    <div className="settings-field">
-                      <div
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: 8,
-                        }}
-                      >
-                        <span>Shared Secret (Local DPAPI encrypted, never cloud-synced)</span>
-                        {stagingHasSecret && (
-                          <span className="status-tag configured">Secret saved</span>
-                        )}
-                      </div>
-                      <div className="secret-input-wrap">
-                        <input
-                          type={showStagingSecret ? 'text' : 'password'}
-                          className="input-field mono"
-                          value={stagingSecretInput}
-                          onChange={(e) => setStagingSecretInput(e.target.value)}
-                          placeholder={
-                            stagingHasSecret
-                              ? '•••••••••••••••• (enter new secret to replace)'
-                              : 'Matches SHARED_SECRET in staging Apps Script'
-                          }
-                        />
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-ghost"
-                          onClick={() => setShowStagingSecret((v) => !v)}
-                        >
-                          {showStagingSecret ? 'Hide' : 'Show'}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-surface"
-                          disabled={stagingBusyAction !== null}
-                          onClick={() => void handleSaveStagingSecret()}
-                        >
-                          {stagingBusyAction === 'secret'
-                            ? 'Saving…'
-                            : 'Save Secret'}
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="settings-field">
-                      <span>Daily Push Time (IST · Asia/Kolkata)</span>
-                      <div className="settings-actions sheets-btn-row">
-                        <select
-                          className="input-field"
-                          style={{ maxWidth: 200 }}
-                          value={
-                            stagingPushTime === '23:50' ||
-                            stagingPushTime === '23:55'
-                              ? stagingPushTime
-                              : '__custom__'
-                          }
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            if (val !== '__custom__') {
-                              setStagingPushTime(val);
-                              void setSetting('staging_push_time_ist', val);
-                            } else if (
-                              stagingPushTime === '23:50' ||
-                              stagingPushTime === '23:55'
-                            ) {
-                              setStagingPushTime('23:45');
-                            }
-                          }}
-                        >
-                          <option value="23:55">23:55 IST (Default)</option>
-                          <option value="23:50">23:50 IST</option>
-                          <option value="__custom__">Custom time…</option>
-                        </select>
-                        {stagingPushTime !== '23:50' &&
-                          stagingPushTime !== '23:55' && (
-                            <input
-                              type="time"
-                              className="input-field mono"
-                              style={{ maxWidth: 140 }}
-                              value={stagingPushTime}
-                              onChange={(e) => setStagingPushTime(e.target.value)}
-                            />
-                          )}
-                        <button
-                          type="submit"
-                          className="btn btn-sm btn-running"
-                          disabled={stagingBusyAction !== null}
-                        >
-                          {stagingBusyAction === 'save'
-                            ? 'Saving…'
-                            : 'Save URL & Schedule'}
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="sheets-status-meta mono">
-                      <span>
-                        Last pushed:{' '}
-                        {stagingStatus?.lastPushedDate
-                          ? `${stagingStatus.lastPushedDate} (${stagingStatus.lastSessionsPushed} session${stagingStatus.lastSessionsPushed === 1 ? '' : 's'})`
-                          : 'Never'}
-                      </span>
-                      <span>
-                        Next scheduled:{' '}
-                        {stagingStatus?.nextScheduledPushIst || 'Paused'}
-                      </span>
-                    </div>
-
-                    {stagingStatus?.lastError && (
-                      <div className="sheets-error-inline">
-                        {stagingStatus.lastError}
-                      </div>
-                    )}
-
-                    <div className="settings-actions sheets-btn-row">
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-surface"
-                        disabled={stagingBusyAction !== null || !stagingUrl.trim()}
-                        onClick={() => void handleTestStaging()}
-                      >
-                        {stagingBusyAction === 'test'
-                          ? 'Testing…'
-                          : 'Test Connection'}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-surface"
-                        disabled={stagingBusyAction !== null || !stagingUrl.trim()}
-                        onClick={() => void handlePushStagingDate()}
-                      >
-                        {stagingBusyAction === 'today'
-                          ? 'Pushing…'
-                          : 'Push Today Now'}
-                      </button>
-                    </div>
-                    <p className="field-hint">
-                      Pushes saved sessions only; any running focus timer is left completely untouched.
-                    </p>
-
-                    <div
-                      className="settings-actions sheets-btn-row"
-                      style={{ alignItems: 'center' }}
+              <form onSubmit={handleSaveStagingConfig}>
+                <div className="settings-row stacked">
+                  <span className="settings-row-label">
+                    Apps Script Web App URL &amp; push time (IST)
+                  </span>
+                  <div className="settings-inline-actions">
+                    <input
+                      type="url"
+                      className="field-input mono-code"
+                      style={{ flex: 1, minWidth: 220 }}
+                      placeholder="https://script.google.com/macros/s/.../exec"
+                      value={stagingUrl}
+                      onChange={(e) => setStagingUrl(e.target.value)}
+                    />
+                    <input
+                      type="time"
+                      className="field-input num"
+                      style={{ width: 112 }}
+                      value={stagingPushTime}
+                      onChange={(e) => setStagingPushTime(e.target.value)}
+                    />
+                    <button
+                      type="submit"
+                      className="btn-outline-sm"
+                      disabled={stagingBusyAction !== null}
                     >
-                      <span
-                        className="field-hint"
-                        style={{ margin: 0, marginRight: 4 }}
-                      >
-                        Backfill date (IST):
-                      </span>
-                      <input
-                        type="date"
-                        className="input-field mono"
-                        style={{ maxWidth: 165 }}
-                        value={stagingSpecificDate}
-                        onChange={(e) => setStagingSpecificDate(e.target.value)}
-                      />
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-surface"
-                        disabled={
-                          stagingBusyAction !== null ||
-                          !stagingUrl.trim() ||
-                          !/^\d{4}-\d{2}-\d{2}$/.test(stagingSpecificDate)
-                        }
-                        onClick={() =>
-                          void handlePushStagingDate(stagingSpecificDate)
-                        }
-                      >
-                        {stagingBusyAction === 'date'
-                          ? 'Pushing…'
-                          : 'Push Specific Date'}
-                      </button>
-                    </div>
-                  </>
-                )}
+                      Save
+                    </button>
+                  </div>
+
+                  {stagingStatus?.lastError && (
+                    <span style={{ fontSize: 'var(--t-meta)', color: 'var(--danger)' }}>
+                      {stagingStatus.lastError}
+                    </span>
+                  )}
+
+                  <div className="settings-inline-actions">
+                    <button
+                      type="button"
+                      className="btn-outline-sm"
+                      disabled={stagingBusyAction !== null || !stagingUrl.trim()}
+                      onClick={() => void handleTestStaging()}
+                    >
+                      Test webhook
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-outline-sm"
+                      disabled={stagingBusyAction !== null || !stagingUrl.trim()}
+                      onClick={() => void handlePushStagingDate()}
+                    >
+                      Push today
+                    </button>
+                    <input
+                      type="date"
+                      className="field-input num"
+                      style={{ width: 148 }}
+                      value={stagingSpecificDate}
+                      onChange={(e) => setStagingSpecificDate(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="btn-outline-sm"
+                      disabled={
+                        stagingBusyAction !== null ||
+                        !stagingUrl.trim() ||
+                        !stagingSpecificDate
+                      }
+                      onClick={() =>
+                        void handlePushStagingDate(stagingSpecificDate)
+                      }
+                    >
+                      Push date
+                    </button>
+                  </div>
+                </div>
               </form>
 
-              <div className="surface-card settings-card">
-                <div
-                  className={`settings-drawer ${legacySheetsExpanded ? 'open' : ''}`}
-                  style={{ marginTop: 0, borderTop: 'none', paddingTop: 0 }}
-                >
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <span className="settings-row-label">
+                    Staging secret ({stagingHasSecret ? 'Saved' : 'Not set'})
+                  </span>
+                </div>
+                <div className="settings-row-control">
+                  <input
+                    type={showStagingSecret ? 'text' : 'password'}
+                    className="field-input mono-code"
+                    style={{ width: 190 }}
+                    placeholder="Shared secret..."
+                    value={stagingSecretInput}
+                    onChange={(e) => setStagingSecretInput(e.target.value)}
+                  />
                   <button
                     type="button"
-                    className="settings-drawer-trigger"
-                    onClick={() => setLegacySheetsExpanded((v) => !v)}
+                    className="btn-quiet btn-quiet-sm"
+                    onClick={() => setShowStagingSecret((p) => !p)}
                   >
-                    <span>
-                      Legacy Webhook Backup (Optional — superseded by GATE CSE Auto-Log)
-                    </span>
-                    <IconChevronDown size={14} className="settings-drawer-chevron" />
+                    {showStagingSecret ? 'Hide' : 'Show'}
                   </button>
-
-                  {legacySheetsExpanded && (
-                    <form
-                      onSubmit={handleSaveSheetsConfig}
-                      style={{
-                        marginTop: 14,
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: 14,
-                      }}
-                    >
-                      <div className="settings-card-header">
-                        <div>
-                          <h2 className="card-heading">Google Sheets Backup</h2>
-                          <p className="card-subheading">
-                            Daily summary & session log webhook · Local SQLite remains primary
-                          </p>
-                        </div>
-                        <span
-                          className={`status-tag ${
-                            sheetsSyncStatus === 'synced'
-                              ? 'configured'
-                              : sheetsSyncStatus === 'error'
-                                ? 'error'
-                                : sheetsUrl.trim()
-                                  ? 'configured'
-                                  : ''
-                          }`}
-                        >
-                          {sheetsSyncStatus === 'unconfigured'
-                            ? 'Not Configured'
-                            : sheetsSyncStatus === 'syncing'
-                              ? 'Syncing…'
-                              : sheetsSyncStatus === 'synced'
-                                ? 'Synced'
-                                : sheetsSyncStatus === 'error'
-                                  ? 'Retry Queued'
-                                  : 'Ready'}
-                        </span>
-                      </div>
-
-                      <label className="settings-toggle-row">
-                        <div>
-                          <strong>Auto-sync on session save or edit</strong>
-                          <span>Queues offline edits and pushes automatically</span>
-                        </div>
-                        <input
-                          type="checkbox"
-                          checked={sheetsAutoSync}
-                          onChange={(e) => {
-                            const checked = e.target.checked;
-                            setSheetsAutoSync(checked);
-                            void setSetting('sheets_auto_sync', String(checked));
-                          }}
-                        />
-                      </label>
-
-                      <div className="sheets-status-meta mono">
-                        <span>Pending queue: {pendingSheetDates.length} day(s)</span>
-                        <span>
-                          Last synced:{' '}
-                          {lastSheetsSyncAt
-                            ? new Date(lastSheetsSyncAt).toLocaleString('en-IN')
-                            : 'Never'}
-                        </span>
-                      </div>
-
-                      {lastSheetsSyncError && (
-                        <div className="sheets-error-inline">
-                          {lastSheetsSyncError}
-                        </div>
-                      )}
-
-                      <div className="settings-actions sheets-btn-row">
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-surface"
-                          disabled={isSheetsBusy || !sheetsUrl.trim()}
-                          onClick={() => void handleTestSheets()}
-                        >
-                          {sheetsBusyAction === 'test' ? 'Testing…' : 'Test Connection'}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-surface"
-                          disabled={isSheetsBusy || !sheetsUrl.trim()}
-                          onClick={() => void handleSyncToday()}
-                        >
-                          {sheetsBusyAction === 'today' ? 'Syncing…' : 'Sync Today'}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-surface"
-                          disabled={isSheetsBusy || !sheetsUrl.trim()}
-                          onClick={() => void handleSyncWeek()}
-                        >
-                          {sheetsBusyAction === 'week' ? 'Syncing…' : 'Sync 7 Days'}
-                        </button>
-                      </div>
-
-                      <div className={`settings-drawer ${sheetsDrawerOpen ? 'open' : ''}`}>
-                        <button
-                          type="button"
-                          className="settings-drawer-trigger"
-                          onClick={() => setSheetsDrawerOpen((v) => !v)}
-                        >
-                          <span>Configure Apps Script Webhook</span>
-                          <IconChevronDown size={14} className="settings-drawer-chevron" />
-                        </button>
-
-                        {sheetsDrawerOpen && (
-                          <div className="settings-drawer-body">
-                            <label className="settings-field">
-                              <span>Apps Script Webhook URL</span>
-                              <input
-                                type="url"
-                                className="input-field mono"
-                                value={sheetsUrl}
-                                onChange={(e) => setSheetsUrl(e.target.value)}
-                                placeholder="https://script.google.com/macros/s/.../exec"
-                              />
-                            </label>
-
-                            <label className="settings-field">
-                              <span>Shared Secret (Optional)</span>
-                              <div className="secret-input-wrap">
-                                <input
-                                  type={showSecret ? 'text' : 'password'}
-                                  className="input-field mono"
-                                  value={sheetsSecret}
-                                  onChange={(e) => setSheetsSecret(e.target.value)}
-                                  placeholder="Matches SHARED_SECRET in Apps Script"
-                                />
-                                <button
-                                  type="button"
-                                  className="btn btn-sm btn-ghost"
-                                  onClick={() => setShowSecret((v) => !v)}
-                                >
-                                  {showSecret ? 'Hide' : 'Show'}
-                                </button>
-                              </div>
-                            </label>
-
-                            <div className="settings-actions">
-                              <button type="submit" className="btn btn-sm btn-running">
-                                Save Webhook Settings
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    </form>
-                  )}
+                  <button
+                    type="button"
+                    className="btn-outline-sm"
+                    disabled={stagingBusyAction !== null}
+                    onClick={() => void handleSaveStagingSecret()}
+                  >
+                    Save secret
+                  </button>
                 </div>
               </div>
 
-              <form
-                className="surface-card settings-card"
-                onSubmit={handleSaveFirebaseConfig}
-              >
-                <div className="settings-card-header">
-                  <div>
-                    <h2 className="card-heading">Real-Time Cloud Sync</h2>
-                    <p className="card-subheading">
-                      Windows ↔ Android sync via private Firebase Firestore room
-                    </p>
-                  </div>
-                  <span
-                    className={`status-tag ${
-                      cloudSyncStatus === 'connected'
-                        ? 'configured'
-                        : cloudSyncStatus === 'error' ||
-                            cloudSyncStatus === 'offline'
-                          ? 'error'
-                          : ''
-                    }`}
-                  >
-                    {cloudStatusLabel}
+              <h2 className="settings-group-heading">
+                Real-Time Cloud Sync (Firebase)
+              </h2>
+
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <span className="settings-row-label">
+                    Firebase sync ·{' '}
+                    {cloudSyncStatus === 'connected'
+                      ? 'Connected'
+                      : cloudSyncStatus === 'connecting'
+                        ? 'Connecting…'
+                        : cloudSyncStatus === 'offline'
+                          ? 'Offline'
+                          : cloudSyncStatus === 'error'
+                            ? 'Error'
+                            : 'Not configured'}
+                  </span>
+                  <span className="settings-row-help">
+                    {cloudSyncError
+                      ? cloudSyncError
+                      : lastCloudSyncAt
+                        ? `Last synced ${new Date(lastCloudSyncAt).toLocaleTimeString()}`
+                        : `Device ID: ${deviceId.slice(0, 8)}`}
                   </span>
                 </div>
-
-                <label className="settings-toggle-row">
-                  <div>
-                    <strong>Enable Real-Time Sync</strong>
-                    <span>Syncs active timer & recent 30 days on Spark free plan</span>
-                  </div>
+                <label className="ink-switch">
                   <input
                     type="checkbox"
                     checked={firebaseEnabled}
-                    onChange={(e) =>
-                      void handleToggleFirebaseEnabled(e.target.checked)
-                    }
+                    onChange={async (e) => {
+                      const next = e.target.checked;
+                      setFirebaseEnabled(next);
+                      await persistFirebaseInputs(next);
+                      if (next) await connectCloudSync();
+                      else await disconnectCloudSync();
+                    }}
                   />
-                </label>
-
-                <div className="sheets-status-meta mono">
-                  <span>Status: {cloudStatusLabel}</span>
-                  <span>
-                    Last synced:{' '}
-                    {lastCloudSyncAt
-                      ? new Date(lastCloudSyncAt).toLocaleString('en-IN')
-                      : 'Never'}
+                  <span className="ink-switch-track">
+                    <span className="ink-switch-thumb" />
                   </span>
-                </div>
+                </label>
+              </div>
 
-                {cloudSyncError && (
-                  <div className="sheets-error-inline">{cloudSyncError}</div>
-                )}
-
-                <div className="settings-actions sheets-btn-row">
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-surface"
-                    disabled={
-                      isCloudBusy ||
-                      !firebaseConfig.trim() ||
-                      !firebaseRoomId.trim()
-                    }
-                    onClick={() => void handleTestCloudSync()}
-                  >
-                    {cloudBusyAction === 'test' ? 'Testing…' : 'Test Cloud'}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-surface"
-                    disabled={
-                      isCloudBusy ||
-                      !firebaseEnabled ||
-                      !firebaseConfig.trim() ||
-                      !firebaseRoomId.trim()
-                    }
-                    onClick={() => void handleSyncCloudNow()}
-                  >
-                    {cloudBusyAction === 'sync' ? 'Syncing…' : 'Sync Now'}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-surface"
-                    disabled={
-                      isCloudBusy ||
-                      !firebaseEnabled ||
-                      !firebaseConfig.trim() ||
-                      !firebaseRoomId.trim()
-                    }
-                    onClick={() => void handlePullFullHistory()}
-                  >
-                    {cloudBusyAction === 'pull' ? 'Pulling…' : 'Pull Full History'}
-                  </button>
-                </div>
-
-                <div className={`settings-drawer ${cloudDrawerOpen ? 'open' : ''}`}>
-                  <button
-                    type="button"
-                    className="settings-drawer-trigger"
-                    onClick={() => setCloudDrawerOpen((v) => !v)}
-                  >
-                    <span>Configure Firebase &amp; Room Key</span>
-                    <IconChevronDown size={14} className="settings-drawer-chevron" />
-                  </button>
-
-                  {cloudDrawerOpen && (
-                    <div className="settings-drawer-body">
-                      <label className="settings-field">
-                        <span>Firebase Config JSON</span>
-                        <textarea
-                          rows={4}
-                          className="input-field mono"
-                          value={firebaseConfig}
-                          onChange={(e) => setFirebaseConfig(e.target.value)}
-                          placeholder={'{\n  "apiKey": "...",\n  "projectId": "...",\n  "appId": "..."\n}'}
-                        />
-                      </label>
-
-                      <label className="settings-field">
-                        <span>Sync Room Key (min 16 chars)</span>
-                        <div className="secret-input-wrap">
-                          <input
-                            type={showRoomKey ? 'text' : 'password'}
-                            className="input-field mono"
-                            value={firebaseRoomId}
-                            onChange={(e) => setFirebaseRoomId(e.target.value)}
-                            placeholder="lw-..."
-                          />
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-ghost"
-                            onClick={() => setShowRoomKey((v) => !v)}
-                          >
-                            {showRoomKey ? 'Hide' : 'Show'}
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-surface"
-                            onClick={handleGenerateRoomKey}
-                          >
-                            Generate
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-surface"
-                            disabled={!firebaseRoomId.trim()}
-                            onClick={() => void handleCopyRoomKey()}
-                          >
-                            Copy Key
-                          </button>
-                        </div>
-                      </label>
-
-                      <div className="settings-actions">
-                        <button
-                          type="submit"
-                          className="btn btn-sm btn-running"
-                          disabled={isCloudBusy}
-                        >
-                          {cloudBusyAction === 'save'
-                            ? 'Saving…'
-                            : 'Save & Connect'}
-                        </button>
-                      </div>
+              <form onSubmit={handleSaveFirebaseConfig}>
+                <div className="settings-row stacked">
+                  <div className="settings-inline-actions" style={{ justifyContent: 'space-between' }}>
+                    <span className="settings-row-label">Sync room key</span>
+                    <div className="settings-inline-actions">
+                      <input
+                        type={showRoomKey ? 'text' : 'password'}
+                        className="field-input mono-code"
+                        style={{ width: 200 }}
+                        value={firebaseRoomId}
+                        onChange={(e) => setFirebaseRoomId(e.target.value)}
+                        placeholder="High-entropy room key"
+                      />
+                      <button
+                        type="button"
+                        className="btn-quiet btn-quiet-sm"
+                        onClick={() => setShowRoomKey((p) => !p)}
+                      >
+                        {showRoomKey ? 'Hide' : 'Show'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-outline-sm"
+                        onClick={() => {
+                          setFirebaseRoomId(generateSyncRoomId());
+                          setShowRoomKey(true);
+                        }}
+                      >
+                        Generate
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-outline-sm"
+                        disabled={!firebaseRoomId.trim()}
+                        onClick={() =>
+                          void navigator.clipboard
+                            ?.writeText(firebaseRoomId.trim())
+                            .then(() => showToast('Room key copied', 'success'))
+                        }
+                      >
+                        Copy
+                      </button>
                     </div>
-                  )}
-                </div>
+                  </div>
 
-                <div className={`settings-drawer ${transferDrawerOpen ? 'open' : ''}`}>
-                  <button
-                    type="button"
-                    className="settings-drawer-trigger"
-                    onClick={() => setTransferDrawerOpen((v) => !v)}
-                  >
-                    <span>Quick Device Transfer (Windows ↔ Android)</span>
-                    <IconChevronDown size={14} className="settings-drawer-chevron" />
-                  </button>
+                  <textarea
+                    className="field-textarea mono-code"
+                    rows={3}
+                    placeholder='{"apiKey":"...","projectId":"...","appId":"..."}'
+                    value={firebaseConfig}
+                    onChange={(e) => setFirebaseConfig(e.target.value)}
+                  />
 
-                  {transferDrawerOpen && (
-                    <div className="settings-drawer-body">
-                      <div className="settings-actions" style={{ justifyContent: 'flex-start', marginTop: 0 }}>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-surface"
-                          onClick={() => void handleCopySetupBundle()}
-                        >
-                          Copy Setup Code (LAPWORK_CFG_V1)
-                        </button>
-                      </div>
-
-                      <div className="secret-input-wrap">
-                        <input
-                          type="text"
-                          className="input-field mono"
-                          value={setupPasteInput}
-                          onChange={(e) => setSetupPasteInput(e.target.value)}
-                          placeholder="Paste LAPWORK_CFG_V1:... setup code here"
-                        />
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-running"
-                          disabled={importingBundle || !setupPasteInput.trim()}
-                          onClick={(e) => void handleImportSetupBundle(e)}
-                        >
-                          {importingBundle ? 'Importing…' : 'Import & Connect'}
-                        </button>
-                      </div>
-                    </div>
-                  )}
+                  <div className="settings-inline-actions">
+                    <button
+                      type="submit"
+                      className="btn-outline-sm"
+                      disabled={cloudBusyAction !== null}
+                    >
+                      Save &amp; Connect
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-outline-sm"
+                      disabled={cloudBusyAction !== null}
+                      onClick={async () => {
+                        setCloudBusyAction('test');
+                        try {
+                          await persistFirebaseInputs();
+                          const res = await testCloudSyncConnection();
+                          showToast(
+                            res.ok
+                              ? 'Firestore verified'
+                              : res.error || 'Test failed',
+                            res.ok ? 'success' : 'error',
+                          );
+                        } finally {
+                          setCloudBusyAction(null);
+                        }
+                      }}
+                    >
+                      Test
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-outline-sm"
+                      disabled={cloudBusyAction !== null}
+                      onClick={async () => {
+                        setCloudBusyAction('sync');
+                        try {
+                          await persistFirebaseInputs();
+                          const res = await syncNowWithCloud();
+                          showToast(
+                            res.ok
+                              ? 'Cloud sync completed'
+                              : res.error || 'Sync failed',
+                            res.ok ? 'success' : 'error',
+                          );
+                        } finally {
+                          setCloudBusyAction(null);
+                        }
+                      }}
+                    >
+                      Sync now
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-outline-sm"
+                      disabled={cloudBusyAction !== null}
+                      onClick={async () => {
+                        setCloudBusyAction('pull');
+                        try {
+                          await persistFirebaseInputs();
+                          const res = await pullFullCloudHistory();
+                          showToast(
+                            res.ok
+                              ? `Merged ${res.count ?? 0} updates`
+                              : res.error || 'Pull failed',
+                            res.ok ? 'success' : 'error',
+                          );
+                        } finally {
+                          setCloudBusyAction(null);
+                        }
+                      }}
+                    >
+                      Pull history
+                    </button>
+                  </div>
                 </div>
               </form>
 
-              <section className="surface-card settings-card">
-                <div className="settings-card-header">
-                  <div>
-                    <h2 className="card-heading">
-                      <IconDatabase size={16} /> Local Storage &amp; Exports
-                    </h2>
-                    <p className="card-subheading">
-                      All sessions remain stored locally with offline-first durability
-                    </p>
+              <div>
+                <button
+                  type="button"
+                  className="disclosure-btn"
+                  aria-expanded={legacySheetsExpanded}
+                  onClick={() => setLegacySheetsExpanded((p) => !p)}
+                >
+                  <IconChevronDown size={14} />
+                  <span>Legacy Google Sheets Backup (Optional)</span>
+                </button>
+                {legacySheetsExpanded && (
+                  <div className="settings-row stacked">
+                    <div className="settings-inline-actions">
+                      <input
+                        type="url"
+                        className="field-input mono-code"
+                        style={{ flex: 1, minWidth: 200 }}
+                        placeholder="Legacy Apps Script URL"
+                        value={sheetsUrl}
+                        onChange={(e) => setSheetsUrl(e.target.value)}
+                      />
+                      <input
+                        type={showSecret ? 'text' : 'password'}
+                        className="field-input mono-code"
+                        style={{ width: 150 }}
+                        placeholder="Secret"
+                        value={sheetsSecret}
+                        onChange={(e) => setSheetsSecret(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="btn-quiet btn-quiet-sm"
+                        onClick={() => setShowSecret((p) => !p)}
+                      >
+                        {showSecret ? 'Hide' : 'Show'}
+                      </button>
+                    </div>
+                    <div className="settings-inline-actions">
+                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 'var(--t-meta)' }}>
+                        <input
+                          type="checkbox"
+                          checked={sheetsAutoSync}
+                          onChange={(e) => setSheetsAutoSync(e.target.checked)}
+                        />
+                        Auto-sync on save
+                      </label>
+                      <button
+                        type="button"
+                        className="btn-outline-sm"
+                        disabled={sheetsBusyAction !== null || sheetsSyncStatus === 'syncing'}
+                        onClick={() =>
+                          void persistLegacySheetsInputs().then(() =>
+                            showToast('Legacy Sheets config saved', 'success'),
+                          )
+                        }
+                      >
+                        Save
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-outline-sm"
+                        disabled={sheetsBusyAction !== null}
+                        onClick={async () => {
+                          setSheetsBusyAction('test');
+                          try {
+                            await persistLegacySheetsInputs();
+                            const res = await testSheetsConnection();
+                            showToast(
+                              res.ok ? 'Webhook connected' : res.error || 'Failed',
+                              res.ok ? 'success' : 'error',
+                            );
+                          } finally {
+                            setSheetsBusyAction(null);
+                          }
+                        }}
+                      >
+                        Test
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-outline-sm"
+                        disabled={sheetsBusyAction !== null}
+                        onClick={async () => {
+                          setSheetsBusyAction('today');
+                          try {
+                            await persistLegacySheetsInputs();
+                            const res = await syncDateToSheetsNow(getLocalDateKey());
+                            showToast(
+                              res.ok ? 'Synced today' : res.error || 'Failed',
+                              res.ok ? 'success' : 'error',
+                            );
+                          } finally {
+                            setSheetsBusyAction(null);
+                          }
+                        }}
+                      >
+                        Sync today
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-outline-sm"
+                        disabled={sheetsBusyAction !== null}
+                        onClick={async () => {
+                          setSheetsBusyAction('week');
+                          try {
+                            await persistLegacySheetsInputs();
+                            const res = await syncRecentDaysToSheets(7);
+                            showToast(
+                              res.ok ? 'Synced 7 days' : res.error || 'Failed',
+                              res.ok ? 'success' : 'error',
+                            );
+                          } finally {
+                            setSheetsBusyAction(null);
+                          }
+                        }}
+                      >
+                        Sync 7 days
+                      </button>
+                    </div>
+                    {(lastSheetsSyncAt || lastSheetsSyncError || pendingSheetDates.length > 0) && (
+                      <div style={{ fontSize: 'var(--t-meta)', color: 'var(--ink-3)' }}>
+                        {lastSheetsSyncError
+                          ? lastSheetsSyncError
+                          : lastSheetsSyncAt
+                            ? `Last legacy sync: ${new Date(lastSheetsSyncAt).toLocaleString()}`
+                            : `${pendingSheetDates.length} pending date(s)`}
+                      </div>
+                    )}
                   </div>
-                  <span className="status-tag configured">
-                    {isElectron
-                      ? 'SQLite Active'
-                      : isAndroidNative() || typeof indexedDB !== 'undefined'
-                        ? 'IndexedDB Active'
-                        : 'Web Fallback'}
+                )}
+              </div>
+
+              <h2 className="settings-group-heading">
+                Device Transfer &amp; Backups
+              </h2>
+
+              <form onSubmit={handleImportSetupBundle}>
+                <div className="settings-row stacked">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 'var(--s-3)' }}>
+                    <div>
+                      <span className="settings-row-label">
+                        Windows ↔ Android Setup Bundle
+                      </span>
+                      <span className="settings-row-help">
+                        Copy or paste encrypted config bundle between devices.
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-outline-sm"
+                      onClick={() => void handleCopySetupBundle()}
+                    >
+                      Copy setup code
+                    </button>
+                  </div>
+                  <div className="settings-inline-actions">
+                    <input
+                      type="text"
+                      className="field-input mono-code"
+                      style={{ flex: 1 }}
+                      placeholder="Paste LAPWORK_CFG_V1:..."
+                      value={setupPasteInput}
+                      onChange={(e) => setSetupPasteInput(e.target.value)}
+                    />
+                    <button
+                      type="submit"
+                      className="btn-outline-sm"
+                      disabled={importingBundle || !setupPasteInput.trim()}
+                    >
+                      Import &amp; connect
+                    </button>
+                  </div>
+                </div>
+              </form>
+
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <span className="settings-row-label">Local archive</span>
+                  <span className="settings-row-help num">
+                    {activeSessionCount} saved session
+                    {activeSessionCount === 1 ? '' : 's'} · {formatMs(totalStudyMs, true)} focused · {chapters.length} chapters
                   </span>
                 </div>
-
-                <div className="data-summary-grid">
-                  <div className="data-summary-cell">
-                    <span>Saved Sessions</span>
-                    <strong className="mono">{sessions.length}</strong>
-                  </div>
-                  <div className="data-summary-cell">
-                    <span>Cumulative Study</span>
-                    <strong className="mono">{formatMs(totalStudyMs, true)}</strong>
-                  </div>
-                  <div className="data-summary-cell">
-                    <span>Device ID</span>
-                    <strong className="mono">
-                      {deviceId || 'initializing...'}
-                    </strong>
-                  </div>
-                </div>
-
-                <div className="settings-actions sheets-btn-row">
+                <div className="settings-row-control">
                   <button
                     type="button"
-                    className="btn btn-sm btn-surface"
+                    className="btn-outline-sm"
                     onClick={handleExportJson}
                   >
                     Export JSON
                   </button>
                   <button
                     type="button"
-                    className="btn btn-sm btn-surface"
+                    className="btn-outline-sm"
                     onClick={handleExportCsv}
                   >
                     Export CSV
                   </button>
                   <button
                     type="button"
-                    className="btn btn-sm btn-surface"
+                    className="btn-outline-sm"
                     onClick={() => jsonImportRef.current?.click()}
                   >
                     Import JSON
@@ -3852,95 +3212,34 @@ function Settings() {
                     onChange={(e) => void handleImportJsonFile(e)}
                   />
                 </div>
-              </section>
+              </div>
             </>
           )}
 
-          {/* ── 5. UPDATES ────────────────────────────────────────────────── */}
+          {/* ── 5. UPDATES ─────────────────────────────────────────────── */}
           {activeTab === 'updates' && (
             <>
-              <section className="surface-card settings-card">
-                <div className="settings-card-header">
-                  <div>
-                    <h2 className="card-heading">
-                      <IconDownload size={16} /> App Updates
-                    </h2>
-                    <p className="card-subheading">
-                      Silent background downloads from GitHub Releases
-                    </p>
-                  </div>
-                  <span
-                    className={`status-tag ${
-                      updateState.status === 'ready' ||
-                      updateState.status === 'up-to-date'
-                        ? 'configured'
-                        : updateState.status === 'error'
-                          ? 'error'
-                          : ''
-                    }`}
-                  >
-                    {updateState.status === 'checking'
-                      ? 'Checking…'
-                      : updateState.status === 'downloading'
-                        ? `Downloading ${updateState.percent ?? 0}%`
-                        : updateState.status === 'ready'
-                          ? `v${updateState.version} Ready`
-                          : updateState.status === 'up-to-date'
-                            ? 'Up to date'
-                            : updateState.status === 'error'
-                              ? 'Check Failed'
-                              : `v${installedVersion}`}
+              <h2 className="settings-group-heading">Application Updates</h2>
+
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <span className="settings-row-label num">
+                    Lapwork v{installedVersion}
+                  </span>
+                  <span className="settings-row-help">
+                    {updateState.platform === 'windows'
+                      ? 'Windows Desktop'
+                      : updateState.platform === 'android'
+                        ? 'Android'
+                        : 'Web'}{' '}
+                    · GitHub Releases
                   </span>
                 </div>
-
-                <div className="data-summary-grid">
-                  <div className="data-summary-cell">
-                    <span>Installed Version</span>
-                    <strong className="mono">v{installedVersion}</strong>
-                  </div>
-                  <div className="data-summary-cell">
-                    <span>Platform</span>
-                    <strong>
-                      {updateState.platform === 'windows'
-                        ? 'Windows Desktop'
-                        : updateState.platform === 'android'
-                          ? 'Android'
-                          : 'Web'}
-                    </strong>
-                  </div>
-                  <div className="data-summary-cell">
-                    <span>Update Channel</span>
-                    <strong>GitHub Releases</strong>
-                  </div>
-                </div>
-
-                <div className="sheets-status-meta">
-                  <span>
-                    {updateState.status === 'checking'
-                      ? 'Checking GitHub Releases for a newer version…'
-                      : updateState.status === 'downloading'
-                        ? `Downloading v${updateState.version ?? ''} in background… ${updateState.percent ?? 0}%`
-                        : updateState.status === 'ready'
-                          ? updateState.platform === 'windows'
-                            ? `Lapwork v${updateState.version} is downloaded and ready (installs automatically on quit).`
-                            : `Lapwork v${updateState.version} APK is downloaded and ready to install.`
-                          : updateState.status === 'up-to-date'
-                            ? `You are on the latest version (v${installedVersion}).`
-                            : updateState.status === 'error'
-                              ? updateState.error || 'Could not check for updates.'
-                              : 'Updates download silently in the background with zero interruption.'}
-                  </span>
-                </div>
-
-                {updateState.status === 'error' && updateState.error && (
-                  <div className="sheets-error-inline">{updateState.error}</div>
-                )}
-
-                <div className="settings-actions sheets-btn-row">
+                <div className="settings-row-control">
                   {updateState.status === 'ready' && (
                     <button
                       type="button"
-                      className="btn btn-sm btn-running"
+                      className="btn-primary-sm"
                       onClick={async () => {
                         const res = await installReadyUpdate();
                         if (!res.ok && res.message) {
@@ -3955,7 +3254,7 @@ function Settings() {
                   )}
                   <button
                     type="button"
-                    className="btn btn-sm btn-surface"
+                    className="btn-outline-sm"
                     disabled={
                       updateState.status === 'checking' ||
                       updateState.status === 'downloading'
@@ -3965,61 +3264,38 @@ function Settings() {
                     {updateState.status === 'checking'
                       ? 'Checking…'
                       : updateState.status === 'downloading'
-                        ? `Downloading ${updateState.percent ?? 0}%…`
-                        : 'Check for Updates'}
+                        ? `Downloading ${updateState.percent ?? 0}%`
+                        : 'Check for updates'}
                   </button>
                 </div>
-              </section>
+              </div>
 
-              <section className="surface-card settings-card">
-                <div className="settings-card-header">
-                  <div>
-                    <h2 className="card-heading">Keyboard &amp; Voice Reference</h2>
-                    <p className="card-subheading">
-                      Quick shortcuts and hands-free phrases while focusing
-                    </p>
-                  </div>
+              <div className="settings-row">
+                <div className="settings-row-info">
+                  <span className="settings-row-label">Status</span>
+                  <span className="settings-row-help">
+                    {updateState.status === 'checking'
+                      ? 'Checking GitHub Releases…'
+                      : updateState.status === 'downloading'
+                        ? `Downloading v${updateState.version ?? ''} in background… ${updateState.percent ?? 0}%`
+                        : updateState.status === 'ready'
+                          ? `Lapwork v${updateState.version} downloaded and ready (installs automatically on quit).`
+                          : updateState.status === 'up-to-date'
+                            ? `Up to date (v${installedVersion}).`
+                            : updateState.status === 'error'
+                              ? updateState.error || 'Could not check for updates.'
+                              : 'Updates download quietly in the background.'}
+                  </span>
+                  {updateState.status === 'downloading' && (
+                    <div className="update-thin-bar">
+                      <div
+                        className="update-thin-bar-fill"
+                        style={{ width: `${updateState.percent ?? 0}%` }}
+                      />
+                    </div>
+                  )}
                 </div>
-
-                <div className="cheatsheet-grid">
-                  <div className="cheatsheet-row">
-                    <span>Start / Pause timer</span>
-                    <kbd>Space</kbd>
-                  </div>
-                  <div className="cheatsheet-row">
-                    <span>Toggle Zen focus mode</span>
-                    <kbd>Z</kbd>
-                  </div>
-                  <div className="cheatsheet-row">
-                    <span>Save &amp; Reset / Next</span>
-                    <kbd>Ctrl+S / Ctrl+Enter</kbd>
-                  </div>
-                  <div className="cheatsheet-row">
-                    <span>Toggle hands-free mic</span>
-                    <kbd>Ctrl+Shift+V</kbd>
-                  </div>
-                  <div className="cheatsheet-row">
-                    <span>Send window to back</span>
-                    <kbd>Alt+B</kbd>
-                  </div>
-                  <div className="cheatsheet-row">
-                    <span>Wake &amp; start session</span>
-                    <code>Timer start 7B</code>
-                  </div>
-                  <div className="cheatsheet-row">
-                    <span>Adjust time hands-free</span>
-                    <code>Plus 10 / Minus 5</code>
-                  </div>
-                  <div className="cheatsheet-row">
-                    <span>Window control</span>
-                    <code>Open / Hide window</code>
-                  </div>
-                  <div className="cheatsheet-row">
-                    <span>Return voice to standby</span>
-                    <code>Sleep / Standby</code>
-                  </div>
-                </div>
-              </section>
+              </div>
             </>
           )}
         </div>

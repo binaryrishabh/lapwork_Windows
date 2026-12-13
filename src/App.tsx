@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Routes,
   Route,
@@ -7,11 +7,11 @@ import {
   useLocation,
   useNavigate,
 } from 'react-router-dom';
-import logo from './assets/logo.png';
 import { useTheme } from './hooks/useTheme';
 import {
   computeNetElapsedMs,
   computeRawElapsedMs,
+  isSingleKeyShortcutsEnabled,
   registerAppVoiceUiHandlers,
   UNDO_WINDOW_MS,
   useStudyStore,
@@ -33,26 +33,27 @@ import {
   type UpdatePlatform,
 } from './services/updateService';
 import { formatClock, formatMinutesRounded } from './utils/formatTime';
+import { MICRO_BREAK_CUES } from './utils/microBreaks';
 import {
+  computeBreakElapsedSeconds,
   computeBreakRemainingSeconds,
   computePomodoroDisplay,
 } from './utils/pomodoro';
+import { splitInkClock, splitInkClockSeconds } from './utils/inkClock';
 import Stopwatch from './Stopwatch';
 import History from './History';
 import Stats from './Stats';
 import Settings from './Settings';
-import ThemeToggle from './Components/ThemeToggle';
 import ToastContainer, { showToast } from './Components/Toast';
 import MicroBreakPrompt from './Components/MicroBreakPrompt';
 import {
-  IconClock,
-  IconHistory,
   IconBarChart,
+  IconClock,
+  IconEye,
+  IconHistory,
+  IconMaximize,
+  IconMinimize,
   IconSettings,
-  IconAlert,
-  IconDownload,
-  IconSave,
-  IconTrash,
   IconX,
 } from './Components/icons';
 import './App.css';
@@ -62,10 +63,123 @@ interface ReadyUpdateBanner {
   platform: UpdatePlatform;
 }
 
+type InkDocumentState =
+  | 'ready'
+  | 'focusing'
+  | 'paused'
+  | 'overtime'
+  | 'block-complete'
+  | 'break'
+  | 'break-paused'
+  | 'break-over';
+
+function computeDocumentState(nowMs: number): InkDocumentState {
+  const st = useStudyStore.getState();
+  const timer = st.activeTimer;
+  const brk = st.activeBreak;
+
+  if (brk.status !== 'idle') {
+    const elapsedSec = computeBreakElapsedSeconds(brk, nowMs);
+    if (elapsedSec > brk.targetSeconds && brk.targetSeconds > 0) {
+      return 'break-over';
+    }
+    if (brk.status === 'paused') return 'break-paused';
+    return 'break';
+  }
+
+  if (timer.status === 'idle') return 'ready';
+
+  if (st.timerMode === 'pomodoro') {
+    const elapsedMs = computeNetElapsedMs(timer, nowMs);
+    const disp = computePomodoroDisplay(
+      elapsedMs,
+      st.pomodoroConfig.focusMinutes,
+      st.pomodoroConfig.flowOvertimeEnabled,
+    );
+    if (disp.phase === 'overtime') return 'overtime';
+    if (!st.pomodoroConfig.flowOvertimeEnabled && elapsedMs >= disp.targetMs) {
+      return 'block-complete';
+    }
+  }
+
+  return timer.status === 'paused' ? 'paused' : 'focusing';
+}
+
+const MastheadLiveClock: React.FC = () => {
+  const activeTimer = useStudyStore((s) => s.activeTimer);
+  const activeBreak = useStudyStore((s) => s.activeBreak);
+  const timerMode = useStudyStore((s) => s.timerMode);
+  const focusMinutes = useStudyStore((s) => s.pomodoroConfig.focusMinutes);
+  const flowOvertimeEnabled = useStudyStore(
+    (s) => s.pomodoroConfig.flowOvertimeEnabled,
+  );
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const isRunning =
+    activeTimer.status === 'running' || activeBreak.status === 'running';
+
+  useEffect(() => {
+    setNowMs(Date.now());
+    if (!isRunning) return;
+    const id = window.setInterval(() => setNowMs(Date.now()), 500);
+    return () => window.clearInterval(id);
+  }, [isRunning, activeTimer.version, activeBreak.status]);
+
+  if (activeBreak.status !== 'idle') {
+    const rem = computeBreakRemainingSeconds(activeBreak, nowMs);
+    const parts = splitInkClockSeconds(rem);
+    return (
+      <span className="masthead-live-clock num">
+        {parts.prefix}
+        {parts.main}
+        {parts.secs}
+      </span>
+    );
+  }
+
+  if (activeTimer.status === 'idle') return null;
+
+  const elapsedMs = computeNetElapsedMs(activeTimer, nowMs);
+  if (timerMode === 'pomodoro') {
+    const disp = computePomodoroDisplay(
+      elapsedMs,
+      focusMinutes,
+      flowOvertimeEnabled,
+    );
+    if (disp.phase === 'overtime') {
+      const parts = splitInkClock(disp.overtimeMs, { plusPrefix: true });
+      return (
+        <span className="masthead-live-clock num">
+          {parts.prefix}
+          {parts.main}
+          {parts.secs}
+        </span>
+      );
+    }
+    const parts = splitInkClock(disp.remainingMs);
+    return (
+      <span className="masthead-live-clock num">
+        {parts.main}
+        {parts.secs}
+      </span>
+    );
+  }
+
+  const parts = splitInkClock(elapsedMs);
+  return (
+    <span className="masthead-live-clock num">
+      {parts.main}
+      {parts.secs}
+    </span>
+  );
+};
+
 function App() {
   const navigate = useNavigate();
   const location = useLocation();
-  const { theme, setTheme, toggleTheme } = useTheme();
+  const { theme, setTheme } = useTheme();
+  const closeDialogRef = useRef<HTMLDialogElement>(null);
+
   const activeTimer = useStudyStore((s) => s.activeTimer);
   const activeBreak = useStudyStore((s) => s.activeBreak);
   const timerMode = useStudyStore((s) => s.timerMode);
@@ -74,9 +188,21 @@ function App() {
     (s) => s.pomodoroRoundsCompleted,
   );
   const pomodoroToastNotice = useStudyStore((s) => s.pomodoroToastNotice);
+  const flowmodoroSuggestion = useStudyStore((s) => s.flowmodoroSuggestion);
   const microBreakConfig = useStudyStore((s) => s.microBreakConfig);
+  const microBreakRuntime = useStudyStore((s) => s.microBreakRuntime);
+
   const pauseBreak = useStudyStore((s) => s.pauseBreak);
   const resumeBreak = useStudyStore((s) => s.resumeBreak);
+  const skipBreak = useStudyStore((s) => s.skipBreak);
+  const saveAndTakeBreak = useStudyStore((s) => s.saveAndTakeBreak);
+  const startBreak = useStudyStore((s) => s.startBreak);
+  const dismissFlowmodoroSuggestion = useStudyStore(
+    (s) => s.dismissFlowmodoroSuggestion,
+  );
+  const startMicroBreakNow = useStudyStore((s) => s.startMicroBreakNow);
+  const postponeMicroBreak = useStudyStore((s) => s.postponeMicroBreak);
+  const skipMicroBreak = useStudyStore((s) => s.skipMicroBreak);
   const tickFocusEngine = useStudyStore((s) => s.tickFocusEngine);
   const hydrate = useStudyStore((s) => s.hydrate);
   const refreshTodayBucket = useStudyStore((s) => s.refreshTodayBucket);
@@ -84,30 +210,46 @@ function App() {
   const pause = useStudyStore((s) => s.pause);
   const resume = useStudyStore((s) => s.resume);
   const subtractActiveTime = useStudyStore((s) => s.subtractActiveTime);
+  const adjustActiveTimerByMs = useStudyStore((s) => s.adjustActiveTimerByMs);
   const saveAndReset = useStudyStore((s) => s.saveAndReset);
   const resetTimer = useStudyStore((s) => s.resetTimer);
+  const restoreFromUndoVault = useStudyStore((s) => s.restoreFromUndoVault);
   const flushPendingSheetSyncs = useStudyStore(
     (s) => s.flushPendingSheetSyncs,
   );
   const connectCloudSync = useStudyStore((s) => s.connectCloudSync);
   const disconnectCloudSync = useStudyStore((s) => s.disconnectCloudSync);
   const toggleVoiceListening = useStudyStore((s) => s.toggleVoiceListening);
+  const toggleVoiceWakeStage = useStudyStore((s) => s.toggleVoiceWakeStage);
   const stopVoiceListening = useStudyStore((s) => s.stopVoiceListening);
   const syncPresenceMonitoring = useStudyStore((s) => s.syncPresenceMonitoring);
   const setActiveNavTab = useStudyStore((s) => s.setActiveNavTab);
+  const zenMode = useStudyStore((s) => s.zenMode);
+  const setZenMode = useStudyStore((s) => s.setZenMode);
+
   const settings = useStudyStore((s) => s.settings);
+  const presenceStatus = useStudyStore((s) => s.presenceStatus);
   const presenceModelStatus = useStudyStore((s) => s.presenceModelStatus);
   const lastVoiceToast = useStudyStore((s) => s.lastVoiceToast);
   const voiceError = useStudyStore((s) => s.voiceError);
   const voiceWakeStage = useStudyStore((s) => s.voiceWakeStage);
   const voiceStatus = useStudyStore((s) => s.voiceStatus);
+  const hybridVoiceState = useStudyStore((s) => s.hybridVoiceState);
   const voicePartialTranscript = useStudyStore(
     (s) => s.voicePartialTranscript,
   );
+  const lastVoiceTranscript = useStudyStore((s) => s.lastVoiceTranscript);
+  const lastVoiceTranscriptAt = useStudyStore((s) => s.lastVoiceTranscriptAt);
   const lastVoiceAction = useStudyStore((s) => s.lastVoiceAction);
+  const undoVault = useStudyStore((s) => s.undoVault);
 
   const themeRef = useRef(theme);
   themeRef.current = theme;
+
+  const isFocusRoute =
+    location.pathname === '/' ||
+    location.pathname.startsWith('/focus') ||
+    location.pathname.startsWith('/stopwatch');
 
   useEffect(() => {
     const p = location.pathname;
@@ -119,7 +261,10 @@ function App() {
           ? 'settings'
           : 'focus';
     setActiveNavTab(mapped);
-  }, [location.pathname, setActiveNavTab]);
+    if (mapped !== 'focus' && useStudyStore.getState().zenMode) {
+      setZenMode(false);
+    }
+  }, [location.pathname, setActiveNavTab, setZenMode]);
 
   useEffect(() => {
     registerAppVoiceUiHandlers({
@@ -157,6 +302,10 @@ function App() {
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<
     string | null
   >(null);
+  const [heardPopoverText, setHeardPopoverText] = useState<string | null>(null);
+  const [zenControlsFaded, setZenControlsFaded] = useState(false);
+  const [awakeProgress, setAwakeProgress] = useState<number | null>(null);
+  const awakeStartedAtRef = useRef<number | null>(null);
 
   const activeTimerRef = useRef(activeTimer);
   activeTimerRef.current = activeTimer;
@@ -175,6 +324,84 @@ function App() {
   const voiceFeedbackRef = useRef<string | null>(null);
   voiceFeedbackRef.current =
     voicePartialTranscript || lastVoiceAction || null;
+
+  // Floating 5s "Heard:" notice on final/partial voice transcript
+  useEffect(() => {
+    const text = (voicePartialTranscript || lastVoiceTranscript || '').trim();
+    if (!text) {
+      setHeardPopoverText(null);
+      return;
+    }
+    setHeardPopoverText(text);
+    const id = window.setTimeout(() => {
+      setHeardPopoverText(null);
+    }, 5000);
+    return () => window.clearTimeout(id);
+  }, [voicePartialTranscript, lastVoiceTranscript, lastVoiceTranscriptAt]);
+
+  // Awake window countdown underline in masthead
+  useEffect(() => {
+    if (voiceStatus !== 'listening' || voiceWakeStage !== 'awake') {
+      awakeStartedAtRef.current = null;
+      setAwakeProgress(null);
+      return;
+    }
+    const rawSec = Number(settings.voice_awake_seconds || '60');
+    const totalMs =
+      rawSec === 0 ? 0 : [30, 60, 180].includes(rawSec) ? rawSec * 1000 : 60_000;
+    if (totalMs <= 0) {
+      setAwakeProgress(1);
+      return;
+    }
+    awakeStartedAtRef.current = Date.now();
+    setAwakeProgress(1);
+    const id = window.setInterval(() => {
+      if (!awakeStartedAtRef.current) return;
+      const elapsed = Date.now() - awakeStartedAtRef.current;
+      const frac = Math.max(0, Math.min(1, 1 - elapsed / totalMs));
+      setAwakeProgress(frac);
+    }, 250);
+    return () => window.clearInterval(id);
+  }, [
+    voiceStatus,
+    voiceWakeStage,
+    settings.voice_awake_seconds,
+    lastVoiceTranscriptAt,
+    lastVoiceAction,
+  ]);
+
+  // Zen mode 3s inactivity fade
+  useEffect(() => {
+    if (!zenMode) {
+      setZenControlsFaded(false);
+      return;
+    }
+    let fadeTimer: number | null = null;
+    const armFade = () => {
+      setZenControlsFaded(false);
+      if (fadeTimer !== null) window.clearTimeout(fadeTimer);
+      fadeTimer = window.setTimeout(() => setZenControlsFaded(true), 3000);
+    };
+    armFade();
+    window.addEventListener('mousemove', armFade, { passive: true });
+    window.addEventListener('keydown', armFade);
+    return () => {
+      if (fadeTimer !== null) window.clearTimeout(fadeTimer);
+      window.removeEventListener('mousemove', armFade);
+      window.removeEventListener('keydown', armFade);
+    };
+  }, [zenMode]);
+
+  // Sync native <dialog> visibility for Close Confirmation
+  useEffect(() => {
+    const dlg = closeDialogRef.current;
+    if (!dlg) return;
+    if (showCloseDialog) {
+      if (!dlg.open) dlg.showModal();
+    } else if (dlg.open) {
+      dlg.close();
+    }
+  }, [showCloseDialog]);
 
   // Hydrate SQLite / fallback state on mount and start configured sync clients
   useEffect(() => {
@@ -256,7 +483,7 @@ function App() {
     };
   }, [hydrate, connectCloudSync, disconnectCloudSync, stopVoiceListening]);
 
-  // Camera Presence Auto-Pause Guard: active strictly when Windows Electron + enabled + model ready + focus running (never on break)
+  // Camera Presence Auto-Pause Guard
   useEffect(() => {
     void syncPresenceMonitoring();
   }, [
@@ -269,7 +496,7 @@ function App() {
     presenceModelStatus?.ready,
   ]);
 
-  // Background Pomodoro, Break & Guided Micro-Break engine tick (runs regardless of active tab)
+  // Background Pomodoro, Break & Guided Micro-Break engine tick
   useEffect(() => {
     const needsTick =
       activeTimer.status === 'running' ||
@@ -302,7 +529,7 @@ function App() {
     );
   }, [pomodoroToastNotice]);
 
-  // Midnight local-date rollover check (30s interval + focus/visibility changes)
+  // Midnight local-date rollover check
   useEffect(() => {
     const checkRollover = () => {
       refreshTodayBucket();
@@ -336,10 +563,19 @@ function App() {
     };
   }, [toggleVoiceListening]);
 
-  // Desktop window send-to-back manual shortcut (Alt+B outside inputs)
+  // Global & single-key keyboard shortcuts
   useEffect(() => {
     const onGlobalKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toUpperCase() || '';
+      const isTextEditable =
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        Boolean(target?.isContentEditable);
+
+      // Alt+B -> Send window behind on desktop
       if (
         e.altKey &&
         !e.ctrlKey &&
@@ -347,25 +583,162 @@ function App() {
         !e.shiftKey &&
         (e.code === 'KeyB' || e.key.toLowerCase() === 'b')
       ) {
-        const target = e.target as HTMLElement | null;
-        const tag = target?.tagName?.toUpperCase();
-        if (
-          tag === 'INPUT' ||
-          tag === 'TEXTAREA' ||
-          tag === 'SELECT' ||
-          target?.isContentEditable
-        ) {
-          return;
-        }
+        if (isTextEditable) return;
         e.preventDefault();
         void window.electronAPI?.appSendWindowToBack?.();
+        return;
+      }
+
+      // Escape exits Zen Mode when no modal/popover intercepted it
+      if (e.key === 'Escape') {
+        if (showCloseDialog) {
+          setShowCloseDialog(false);
+          return;
+        }
+        if (useStudyStore.getState().zenMode) {
+          setZenMode(false);
+        }
+        return;
+      }
+
+      // Modifier shortcuts (Ctrl or Cmd)
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
+        if (e.key === '1') {
+          e.preventDefault();
+          navigate('/focus');
+          return;
+        }
+        if (e.key === '2') {
+          e.preventDefault();
+          navigate('/history');
+          return;
+        }
+        if (e.key === '3') {
+          e.preventDefault();
+          navigate('/analytics');
+          return;
+        }
+        if (e.key === '4') {
+          e.preventDefault();
+          navigate('/settings');
+          return;
+        }
+        if (e.key.toLowerCase() === 'm') {
+          if (window.electronAPI?.appSetMiniWindowMode) {
+            e.preventDefault();
+            void window.electronAPI.appSetMiniWindowMode(true);
+          }
+          return;
+        }
+        if (e.key.toLowerCase() === 's') {
+          if (activeTimerRef.current.status !== 'idle') {
+            e.preventDefault();
+            void saveAndReset().then((saved) => {
+              if (saved) {
+                showToast(`Saved "${saved.name}"`, 'success', {
+                  durationMs: UNDO_WINDOW_MS,
+                  action: {
+                    label: 'Undo',
+                    onClick: () => {
+                      void useStudyStore.getState().restoreFromUndoVault();
+                    },
+                  },
+                });
+              }
+            });
+          }
+          return;
+        }
+        if (e.key.toLowerCase() === 'z' && !isTextEditable) {
+          const st = useStudyStore.getState();
+          if (st.lastDiscardUndo || st.undoVault.length > 0) {
+            e.preventDefault();
+            void st.restoreFromUndoVault().then((res) => {
+              if (res.ok) {
+                showToast('Restored from Undo Vault', 'success');
+              }
+            });
+          }
+          return;
+        }
+      }
+
+      // Single-key shortcuts (only when enabled, outside inputs & dialogs)
+      if (e.ctrlKey || e.metaKey || e.altKey || isTextEditable) return;
+      if (target?.closest('dialog,[role="dialog"],[role="menu"]')) return;
+      if (!isSingleKeyShortcutsEnabled(useStudyStore.getState().settings)) return;
+
+      const isFocus =
+        location.pathname === '/' ||
+        location.pathname.startsWith('/focus') ||
+        location.pathname.startsWith('/stopwatch');
+      if (!isFocus) return;
+
+      if (e.code === 'Space') {
+        if (tag === 'BUTTON' || tag === 'A' || tag === 'SUMMARY') return;
+        e.preventDefault();
+        const st = useStudyStore.getState();
+        if (st.activeBreak.status === 'running') {
+          void st.pauseBreak();
+        } else if (st.activeBreak.status === 'paused') {
+          void st.resumeBreak();
+        } else if (st.activeTimer.status === 'running') {
+          void st.pause();
+        } else if (st.activeTimer.status === 'paused') {
+          void st.resume();
+        } else {
+          void st.start();
+        }
+        return;
+      }
+
+      if (e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        setZenMode('toggle');
+        return;
+      }
+
+      if (e.key.toLowerCase() === 't' && !e.shiftKey) {
+        e.preventDefault();
+        window.dispatchEvent(new CustomEvent('lapwork:toggle-today-drawer'));
+        return;
+      }
+
+      if (
+        (e.key === '+' || e.key === '=') &&
+        activeTimerRef.current.status !== 'idle'
+      ) {
+        e.preventDefault();
+        void adjustActiveTimerByMs(5 * 60_000).then(() => {
+          showToast('Added 5 min', 'info');
+        });
+        return;
+      }
+
+      if (
+        (e.key === '-' || e.key === '_') &&
+        activeTimerRef.current.status !== 'idle'
+      ) {
+        e.preventDefault();
+        void adjustActiveTimerByMs(-5 * 60_000).then((res) => {
+          if (res.deltaMs < 0) {
+            showToast('Subtracted 5 min', 'info');
+          }
+        });
       }
     };
     window.addEventListener('keydown', onGlobalKeyDown);
     return () => window.removeEventListener('keydown', onGlobalKeyDown);
-  }, []);
+  }, [
+    navigate,
+    saveAndReset,
+    setZenMode,
+    adjustActiveTimerByMs,
+    showCloseDialog,
+    location.pathname,
+  ]);
 
-  // Subtle non-interrupting toast when nightly 23:55 IST / catch-up staging push completes
+  // Nightly 23:55 IST / catch-up staging push toast
   useEffect(() => {
     const unsub = window.electronAPI?.onStagingStatusUpdated?.((ev) => {
       if (ev?.notify?.isAuto) {
@@ -445,7 +818,7 @@ function App() {
     showToast(voiceError, 'error');
   }, [voiceError]);
 
-  // Retry pending Google Sheets syncs on network reconnect & every 5 minutes when pending
+  // Retry pending Google Sheets syncs on network reconnect & every 5 minutes
   useEffect(() => {
     const maybeFlush = () => {
       const st = useStudyStore.getState();
@@ -465,10 +838,26 @@ function App() {
     };
   }, [flushPendingSheetSyncs]);
 
-  // Reflect active timer status on documentElement and Android status bar / foreground notification
+  // Reflect Ink & Rule state token on documentElement & Android native chrome
   useEffect(() => {
-    document.documentElement.dataset.state = activeTimer.status;
-  }, [activeTimer.status]);
+    const syncStateAttr = () => {
+      document.documentElement.dataset.state = computeDocumentState(Date.now());
+    };
+    syncStateAttr();
+    if (activeTimer.status !== 'running' && activeBreak.status !== 'running') {
+      return;
+    }
+    const id = window.setInterval(syncStateAttr, 500);
+    return () => window.clearInterval(id);
+  }, [
+    activeTimer.status,
+    activeTimer.version,
+    activeBreak.status,
+    activeBreak.targetSeconds,
+    timerMode,
+    pomodoroConfig.focusMinutes,
+    pomodoroConfig.flowOvertimeEnabled,
+  ]);
 
   useEffect(() => {
     void syncAndroidStatusBar(theme);
@@ -581,13 +970,19 @@ function App() {
       const brk = activeBreakRef.current;
       const mode = timerModeRef.current;
       const cfg = pomodoroConfigRef.current;
+      const st = useStudyStore.getState();
       const onBreak = brk.status !== 'idle';
       const elapsedMs = Math.round(computeNetElapsedMs(timer, now));
       const breakRemainingSec = onBreak
         ? computeBreakRemainingSeconds(brk, now)
         : 0;
       const targetMs = mode === 'pomodoro' ? cfg.focusMinutes * 60_000 : 0;
-      let phase: 'stopwatch' | 'pomodoro' | 'overtime' | 'break' = 'stopwatch';
+      let phase:
+        | 'stopwatch'
+        | 'pomodoro'
+        | 'overtime'
+        | 'block-complete'
+        | 'break' = 'stopwatch';
       if (onBreak) {
         phase = 'break';
       } else if (mode === 'pomodoro') {
@@ -596,18 +991,62 @@ function App() {
           cfg.focusMinutes,
           cfg.flowOvertimeEnabled,
         );
-        phase = comp.phase === 'overtime' ? 'overtime' : 'pomodoro';
+        phase =
+          comp.phase === 'overtime'
+            ? 'overtime'
+            : !cfg.flowOvertimeEnabled &&
+                timer.status !== 'idle' &&
+                elapsedMs >= comp.targetMs
+              ? 'block-complete'
+              : 'pomodoro';
       }
+
+      const mbCfg = st.microBreakConfig;
+      const mbRun = st.microBreakRuntime;
+      const microBreak =
+        mbCfg.enabled && mbRun.promptPhase !== 'none'
+          ? {
+              phase: mbRun.promptPhase,
+              cue: MICRO_BREAK_CUES[
+                Math.abs(mbRun.cueIndex) % MICRO_BREAK_CUES.length
+              ],
+              durationSeconds: mbCfg.durationSeconds,
+              remainingSeconds:
+                mbRun.promptPhase === 'resting' && mbRun.restStartedAtEpochMs
+                  ? Math.max(
+                      0,
+                      Math.ceil(
+                        (mbCfg.durationSeconds * 1000 -
+                          (now - mbRun.restStartedAtEpochMs)) /
+                          1000,
+                      ),
+                    )
+                  : mbCfg.durationSeconds,
+            }
+          : null;
+
+      const latestUndo = st.undoVault[0];
+      const undoHint =
+        latestUndo && now - latestUndo.createdAt < UNDO_WINDOW_MS
+          ? {
+              kind: latestUndo.kind,
+              expiresAtMs: latestUndo.createdAt + UNDO_WINDOW_MS,
+            }
+          : null;
 
       return {
         status: onBreak ? brk.status : timer.status,
         elapsedMs,
         lectureName: timer.lectureName,
         subject: timer.subject,
+        chapter: timer.chapter ?? null,
         subtractedMs: timer.subtractedMs,
         voiceWakeStage: voiceWakeStageRef.current,
         voiceStatus: voiceStatusRef.current,
         voiceFeedback: voiceFeedbackRef.current,
+        presenceMonitoring:
+          st.presenceStatus === 'watching' ||
+          st.presenceStatus === 'paused_away',
         mode,
         phase,
         targetMs,
@@ -615,12 +1054,14 @@ function App() {
         roundsBeforeLong: cfg.roundsBeforeLong,
         breakRemainingSec,
         onBreak,
+        microBreak,
+        flowOfferMinutes: st.flowmodoroSuggestion?.breakMinutes ?? null,
+        undoHint,
       };
     };
 
-let lastIdleMiniPayloadSig = '';
+    let lastIdleMiniPayloadSig = '';
 
-    // Push live elapsed/paused snapshot to Electron Mini-Window overlay + dedup identical non-running pushes
     const pushSnapshot = () => {
       const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
       if (!api?.updateRunningState) return;
@@ -649,6 +1090,7 @@ let lastIdleMiniPayloadSig = '';
     activeTimer.version,
     activeTimer.lectureName,
     activeTimer.subject,
+    activeTimer.chapter,
     activeTimer.subtractedMs,
     activeTimer.accumulatedMs,
     activeTimer.startedAtEpochMs,
@@ -661,6 +1103,13 @@ let lastIdleMiniPayloadSig = '';
     pomodoroConfig.roundsBeforeLong,
     pomodoroConfig.flowOvertimeEnabled,
     pomodoroRoundsCompleted,
+    microBreakConfig.enabled,
+    microBreakConfig.durationSeconds,
+    microBreakRuntime.promptPhase,
+    microBreakRuntime.cueIndex,
+    microBreakRuntime.restStartedAtEpochMs,
+    flowmodoroSuggestion,
+    undoVault,
     voiceWakeStage,
     voiceStatus,
     voicePartialTranscript,
@@ -678,22 +1127,35 @@ let lastIdleMiniPayloadSig = '';
       const brk = activeBreakRef.current;
       const mode = timerModeRef.current;
       const cfg = pomodoroConfigRef.current;
+      const st = useStudyStore.getState();
       const onBreak = brk.status !== 'idle';
       const elapsedMs = Math.round(computeNetElapsedMs(timer, now));
       const targetMs = mode === 'pomodoro' ? cfg.focusMinutes * 60_000 : 0;
       const breakRemainingSec = onBreak
         ? computeBreakRemainingSeconds(brk, now)
         : 0;
-      const phase: 'stopwatch' | 'pomodoro' | 'overtime' | 'break' = onBreak
+      const phase:
+        | 'stopwatch'
+        | 'pomodoro'
+        | 'overtime'
+        | 'block-complete'
+        | 'break' = onBreak
         ? 'break'
         : mode === 'pomodoro'
-          ? computePomodoroDisplay(
-              elapsedMs,
-              cfg.focusMinutes,
-              cfg.flowOvertimeEnabled,
-            ).phase === 'overtime'
-            ? 'overtime'
-            : 'pomodoro'
+          ? (() => {
+              const comp = computePomodoroDisplay(
+                elapsedMs,
+                cfg.focusMinutes,
+                cfg.flowOvertimeEnabled,
+              );
+              return comp.phase === 'overtime'
+                ? 'overtime'
+                : !cfg.flowOvertimeEnabled &&
+                    timer.status !== 'idle' &&
+                    elapsedMs >= comp.targetMs
+                  ? 'block-complete'
+                  : 'pomodoro';
+            })()
           : 'stopwatch';
 
       api.updateRunningState({
@@ -701,10 +1163,14 @@ let lastIdleMiniPayloadSig = '';
         elapsedMs,
         lectureName: timer.lectureName,
         subject: timer.subject,
+        chapter: timer.chapter ?? null,
         subtractedMs: timer.subtractedMs,
         voiceWakeStage: voiceWakeStageRef.current,
         voiceStatus: voiceStatusRef.current,
         voiceFeedback: voiceFeedbackRef.current,
+        presenceMonitoring:
+          st.presenceStatus === 'watching' ||
+          st.presenceStatus === 'paused_away',
         mode,
         phase,
         targetMs,
@@ -712,6 +1178,7 @@ let lastIdleMiniPayloadSig = '';
         roundsBeforeLong: cfg.roundsBeforeLong,
         breakRemainingSec,
         onBreak,
+        flowOfferMinutes: st.flowmodoroSuggestion?.breakMinutes ?? null,
       });
     };
 
@@ -721,7 +1188,7 @@ let lastIdleMiniPayloadSig = '';
     };
   }, []);
 
-  // Silent background auto-updater events (Windows + Android): show UI ONLY when ready
+  // Silent background auto-updater events (Windows + Android): show notice ONLY when ready
   useEffect(() => {
     const unsubscribe = subscribeUpdateEvents((snapshot) => {
       if (snapshot.status === 'ready' && snapshot.version) {
@@ -803,6 +1270,43 @@ let lastIdleMiniPayloadSig = '';
         case 'pause':
           await pause();
           break;
+        case 'skip-break':
+          await skipBreak();
+          break;
+        case 'take-break': {
+          const res = await saveAndTakeBreak();
+          if (res.session) {
+            showToast(`Saved "${res.session.name}"`, 'success');
+          }
+          break;
+        }
+        case 'micro-start':
+          startMicroBreakNow();
+          break;
+        case 'micro-postpone':
+          postponeMicroBreak(5);
+          break;
+        case 'micro-skip':
+          skipMicroBreak();
+          break;
+        case 'flow-break': {
+          const suggestion = useStudyStore.getState().flowmodoroSuggestion;
+          if (suggestion) {
+            dismissFlowmodoroSuggestion();
+            await startBreak(suggestion.breakMinutes, 'short');
+          }
+          break;
+        }
+        case 'flow-dismiss':
+          dismissFlowmodoroSuggestion();
+          break;
+        case 'mini-undo': {
+          const res = await restoreFromUndoVault();
+          if (res.ok) {
+            showToast('Restored from Undo Vault', 'success');
+          }
+          break;
+        }
         case 'subtract-15': {
           if (timer.status === 'idle') return;
           const res = await subtractActiveTime(15);
@@ -838,203 +1342,371 @@ let lastIdleMiniPayloadSig = '';
     return () => {
       api.removeGlobalShortcutListener();
     };
-  }, [start, pause, resume, subtractActiveTime, saveAndReset]);
+  }, [
+    start,
+    pause,
+    resume,
+    pauseBreak,
+    resumeBreak,
+    skipBreak,
+    saveAndTakeBreak,
+    startBreak,
+    dismissFlowmodoroSuggestion,
+    startMicroBreakNow,
+    postponeMicroBreak,
+    skipMicroBreak,
+    restoreFromUndoVault,
+    subtractActiveTime,
+    saveAndReset,
+  ]);
 
   const rawCloseMs = computeRawElapsedMs(activeTimer, Date.now());
   const canSaveOnClose = rawCloseMs >= 1000;
 
+  const voiceLabel = useMemo(() => {
+    const isOfflineEngine =
+      hybridVoiceState.activeBackend === 'offline-whisper' ||
+      hybridVoiceState.activeBackend === 'offline-vosk';
+    const prefix = isOfflineEngine ? 'Local' : 'AI';
+    if (voiceStatus === 'listening') {
+      return voiceWakeStage === 'awake' ? `${prefix} · Awake` : `${prefix} · Standby`;
+    }
+    if (voiceStatus === 'starting') return 'Voice starting';
+    if (voiceStatus === 'error') return 'Voice error';
+    return 'Voice off';
+  }, [voiceStatus, voiceWakeStage, hybridVoiceState.activeBackend]);
+
+  const voiceDotClass =
+    voiceStatus === 'listening'
+      ? voiceWakeStage === 'awake'
+        ? 'awake'
+        : hybridVoiceState.activeBackend === 'offline-whisper' ||
+            hybridVoiceState.activeBackend === 'offline-vosk'
+          ? 'offline'
+          : 'standby'
+      : voiceStatus === 'error'
+        ? 'error'
+        : voiceStatus === 'starting'
+          ? 'starting'
+          : 'standby';
+
+  const cameraMonitoringActive =
+    presenceStatus === 'watching' || presenceStatus === 'paused_away';
+
+  const mobilePageTitle = location.pathname.startsWith('/history')
+    ? 'History'
+    : location.pathname.startsWith('/analytics') || location.pathname.startsWith('/stats')
+      ? 'Progress'
+      : location.pathname.startsWith('/settings')
+        ? 'Settings'
+        : 'Lapwork';
+
   return (
-    <div className="app-shell">
-      {/* Desktop Left Rail / Mobile Bottom Bar */}
-      <aside className="app-rail" aria-label="Primary navigation">
-        <div className="rail-brand" title="lapwork — Studio Focus Clock">
-          <img src={logo} alt="lapwork" className="rail-logo" />
+    <div className={`app-shell ${zenMode ? 'is-zen' : ''}`}>
+      {/* Desktop 48px Integrated Masthead */}
+      <div className="masthead-drag-strip" aria-hidden="true" />
+      <header className="masthead-inner">
+        <div className="masthead-left">
+          <NavLink to="/focus" className="masthead-wordmark">
+            Lapwork
+          </NavLink>
+
+          <nav className="masthead-nav" aria-label="Primary navigation">
+            <NavLink
+              to="/focus"
+              className={({ isActive }) =>
+                `masthead-link ${isActive ? 'active' : ''}`
+              }
+            >
+              <span>Focus</span>
+              {!isFocusRoute && <MastheadLiveClock />}
+            </NavLink>
+            <NavLink
+              to="/history"
+              className={({ isActive }) =>
+                `masthead-link ${isActive ? 'active' : ''}`
+              }
+            >
+              History
+            </NavLink>
+            <NavLink
+              to="/analytics"
+              className={({ isActive }) =>
+                `masthead-link ${isActive ? 'active' : ''}`
+              }
+            >
+              Progress
+            </NavLink>
+            <NavLink
+              to="/settings"
+              className={({ isActive }) =>
+                `masthead-link ${isActive ? 'active' : ''}`
+              }
+            >
+              Settings
+            </NavLink>
+          </nav>
         </div>
 
-        <nav className="rail-nav">
-          <NavLink
-            to="/focus"
-            className={({ isActive }) =>
-              `rail-btn ${isActive ? 'active' : ''}`
+        <div className="masthead-right">
+          {cameraMonitoringActive && (
+            <button
+              type="button"
+              className="masthead-indicator"
+              onClick={() => navigate('/settings?tab=focus-guard')}
+              title="Presence guard active"
+            >
+              <IconEye size={14} />
+              <span>{presenceStatus === 'paused_away' ? 'Away' : 'Watching'}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            className={`masthead-indicator ${voiceStatus === 'error' ? 'is-error' : ''}`}
+            onClick={() => {
+              if (voiceStatus === 'listening') {
+                void toggleVoiceWakeStage();
+              } else {
+                void toggleVoiceListening();
+              }
+            }}
+            title={
+              voiceStatus === 'listening'
+                ? 'Click to toggle Standby / Awake (Ctrl+Shift+V toggles mic)'
+                : 'Click to start voice control (Ctrl+Shift+V)'
             }
           >
-            <IconClock size={19} />
-            <span className="rail-label">Focus</span>
-            <span className="rail-tooltip">Focus Clock</span>
-          </NavLink>
-
-          <NavLink
-            to="/history"
-            className={({ isActive }) =>
-              `rail-btn ${isActive ? 'active' : ''}`
-            }
-          >
-            <IconHistory size={19} />
-            <span className="rail-label">History</span>
-            <span className="rail-tooltip">History & Streaks</span>
-          </NavLink>
-
-          <NavLink
-            to="/analytics"
-            className={({ isActive }) =>
-              `rail-btn ${isActive ? 'active' : ''}`
-            }
-          >
-            <IconBarChart size={19} />
-            <span className="rail-label">Analytics</span>
-            <span className="rail-tooltip">Analytics</span>
-          </NavLink>
-
-          <NavLink
-            to="/settings"
-            className={({ isActive }) =>
-              `rail-btn ${isActive ? 'active' : ''}`
-            }
-          >
-            <IconSettings size={19} />
-            <span className="rail-label">Settings</span>
-            <span className="rail-tooltip">Settings</span>
-          </NavLink>
-        </nav>
-
-        <div className="rail-footer">
-          <ThemeToggle theme={theme} onToggle={toggleTheme} />
-        </div>
-      </aside>
-
-      {/* Main Content Area */}
-      <div className="app-viewport">
-        {readyUpdate && dismissedUpdateVersion !== readyUpdate.version && (
-          <aside className="update-ready-pill" role="status" aria-live="polite">
-            <div className="update-ready-icon" aria-hidden="true">
-              <IconDownload size={14} />
-            </div>
-            <div className="update-ready-copy">
-              <strong className="update-ready-title">
-                Lapwork v{readyUpdate.version} is ready
-              </strong>
-              {readyUpdate.platform === 'windows' && (
-                <span className="update-ready-sub">
-                  Installs automatically on quit
-                </span>
+            <span className={`voice-dot ${voiceDotClass}`} aria-hidden="true" />
+            <span>{voiceLabel}</span>
+            {voiceStatus === 'listening' &&
+              voiceWakeStage === 'awake' &&
+              awakeProgress !== null && (
+                <span
+                  className="voice-awake-underline"
+                  style={{ transform: `scaleX(${awakeProgress})` }}
+                  aria-hidden="true"
+                />
               )}
-            </div>
-            <button
-              type="button"
-              className="btn btn-sm btn-running update-ready-cta"
-              onClick={async () => {
-                const res = await installReadyUpdate();
-                if (!res.ok && res.message) {
-                  showToast(res.message, 'info');
-                }
-              }}
-            >
-              {readyUpdate.platform === 'android'
-                ? 'Install Update'
-                : 'Restart to Update'}
-            </button>
-            <button
-              type="button"
-              className="update-ready-dismiss"
-              aria-label="Dismiss update notification"
-              onClick={() => setDismissedUpdateVersion(readyUpdate.version)}
-            >
-              <IconX size={13} />
-            </button>
-          </aside>
-        )}
+          </button>
 
-        <main className="app-main">
-          <Routes>
-            <Route path="/" element={<Navigate to="/focus" replace />} />
-            <Route path="/stopwatch" element={<Navigate to="/focus" replace />} />
-            <Route path="/stats" element={<Navigate to="/analytics" replace />} />
-            <Route path="/focus" element={<Stopwatch />} />
-            <Route path="/history" element={<History />} />
-            <Route path="/analytics" element={<Stats />} />
-            <Route path="/settings" element={<Settings />} />
-          </Routes>
-        </main>
-      </div>
+          {heardPopoverText && (
+            <div className="voice-heard-popover" role="status" aria-live="polite">
+              Heard: {heardPopoverText}
+            </div>
+          )}
+
+          {(isFocusRoute || zenMode) && (
+            <button
+              type="button"
+              className={`zen-btn ${zenMode && zenControlsFaded ? 'is-faded' : ''}`}
+              onClick={() => setZenMode('toggle')}
+              aria-label={zenMode ? 'Exit Zen' : 'Enter Zen'}
+            >
+              {zenMode ? <IconMinimize size={14} /> : <IconMaximize size={14} />}
+              <span>{zenMode ? 'Exit Zen' : 'Zen'}</span>
+            </button>
+          )}
+        </div>
+      </header>
+
+      {/* Mobile Topbar (< 600px) */}
+      <header className="mobile-topbar">
+        <span className="mobile-topbar-title">{mobilePageTitle}</span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--s-3)' }}>
+          {cameraMonitoringActive && (
+            <button
+              type="button"
+              className="masthead-indicator"
+              onClick={() => navigate('/settings?tab=focus-guard')}
+              aria-label="Presence guard status"
+            >
+              <IconEye size={15} />
+            </button>
+          )}
+          <button
+            type="button"
+            className={`masthead-indicator ${voiceStatus === 'error' ? 'is-error' : ''}`}
+            onClick={() => {
+              if (voiceStatus === 'listening') {
+                void toggleVoiceWakeStage();
+              } else {
+                void toggleVoiceListening();
+              }
+            }}
+          >
+            <span className={`voice-dot ${voiceDotClass}`} aria-hidden="true" />
+            <span>{voiceLabel}</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Quiet Ready-Update Floating Notice */}
+      {readyUpdate && dismissedUpdateVersion !== readyUpdate.version && (
+        <aside className="update-banner-float" role="status" aria-live="polite">
+          <div>
+            <strong>Lapwork v{readyUpdate.version} ready</strong>
+            {readyUpdate.platform === 'windows' && (
+              <span style={{ color: 'var(--ink-3)', marginLeft: 'var(--s-2)' }}>
+                Installs on quit
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            className="btn-primary-sm"
+            onClick={async () => {
+              const res = await installReadyUpdate();
+              if (!res.ok && res.message) {
+                showToast(res.message, 'info');
+              }
+            }}
+          >
+            Restart
+          </button>
+          <button
+            type="button"
+            className="btn-quiet btn-quiet-sm"
+            aria-label="Dismiss update notification"
+            onClick={() => setDismissedUpdateVersion(readyUpdate.version)}
+          >
+            <IconX size={14} />
+          </button>
+        </aside>
+      )}
+
+      <main>
+        <Routes>
+          <Route path="/" element={<Navigate to="/focus" replace />} />
+          <Route path="/stopwatch" element={<Navigate to="/focus" replace />} />
+          <Route path="/stats" element={<Navigate to="/analytics" replace />} />
+          <Route path="/focus" element={<Stopwatch />} />
+          <Route path="/history" element={<History />} />
+          <Route path="/analytics" element={<Stats />} />
+          <Route path="/settings" element={<Settings />} />
+        </Routes>
+      </main>
+
+      {/* Mobile Bottom Nav Bar (< 600px) */}
+      <nav className="mobile-bottom-nav" aria-label="Mobile navigation">
+        <NavLink
+          to="/focus"
+          className={({ isActive }) =>
+            `mobile-nav-item ${isActive ? 'active' : ''}`
+          }
+        >
+          <IconClock size={19} />
+          <span>Focus</span>
+        </NavLink>
+        <NavLink
+          to="/history"
+          className={({ isActive }) =>
+            `mobile-nav-item ${isActive ? 'active' : ''}`
+          }
+        >
+          <IconHistory size={19} />
+          <span>History</span>
+        </NavLink>
+        <NavLink
+          to="/analytics"
+          className={({ isActive }) =>
+            `mobile-nav-item ${isActive ? 'active' : ''}`
+          }
+        >
+          <IconBarChart size={19} />
+          <span>Progress</span>
+        </NavLink>
+        <NavLink
+          to="/settings"
+          className={({ isActive }) =>
+            `mobile-nav-item ${isActive ? 'active' : ''}`
+          }
+        >
+          <IconSettings size={19} />
+          <span>Settings</span>
+        </NavLink>
+      </nav>
 
       <MicroBreakPrompt />
       <ToastContainer />
 
-      {/* Close Confirmation Modal */}
-      {showCloseDialog && (
-        <div
-          className="modal-overlay"
-          onClick={() => setShowCloseDialog(false)}
-          role="dialog"
-          aria-modal="true"
-        >
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <div className="modal-title-group">
-                <span className="modal-badge-warn">
-                  <IconAlert size={16} />
-                </span>
-                <div>
-                  <h2 className="modal-title">Active Focus Session</h2>
-                  <p className="modal-subtitle">
-                    {activeTimer.lectureName || 'Untitled Session'} ·{' '}
-                    <span className="mono">{formatClock(computeNetElapsedMs(activeTimer))}</span>
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={() => setShowCloseDialog(false)}
-                aria-label="Cancel"
-              >
-                <IconX size={16} />
-              </button>
-            </div>
+      {/* Native Close Confirmation Dialog */}
+      <dialog
+        ref={closeDialogRef}
+        className="ink-dialog"
+        aria-labelledby="close-dialog-title"
+        onCancel={(e) => {
+          e.preventDefault();
+          setShowCloseDialog(false);
+        }}
+        onClick={(e) => {
+          if (e.target === closeDialogRef.current) setShowCloseDialog(false);
+        }}
+      >
+        <div className="dialog-header">
+          <h2 id="close-dialog-title" className="dialog-title">
+            Active session in progress
+          </h2>
+          <button
+            type="button"
+            className="btn-quiet btn-quiet-sm"
+            onClick={() => setShowCloseDialog(false)}
+            aria-label="Cancel quit"
+          >
+            <IconX size={16} />
+          </button>
+        </div>
 
-            {!canSaveOnClose && (
-              <div className="modal-notice">
-                Session is under 1 second — Save & Quit is disabled.
-              </div>
-            )}
+        <div className="dialog-body">
+          <p style={{ color: 'var(--ink-2)' }}>
+            {activeTimer.lectureName || 'Untitled session'} ·{' '}
+            <span className="num">
+              {formatClock(computeNetElapsedMs(activeTimer))}
+            </span>
+          </p>
+          {!canSaveOnClose && (
+            <p style={{ fontSize: 'var(--t-meta)', color: 'var(--ink-3)' }}>
+              Track at least 1 second to save this session.
+            </p>
+          )}
+        </div>
 
-            <div className="modal-actions">
-              <button
-                type="button"
-                className="btn btn-running"
-                disabled={!canSaveOnClose}
-                onClick={async () => {
-                  await saveAndReset();
-                  setShowCloseDialog(false);
-                  await window.electronAPI?.confirmQuit();
-                }}
-              >
-                <IconSave size={15} /> Save & Quit
-              </button>
+        <div className="dialog-footer">
+          <button
+            type="button"
+            className="btn-quiet btn-danger-text"
+            onClick={async () => {
+              await resetTimer();
+              setShowCloseDialog(false);
+              await window.electronAPI?.confirmQuit();
+            }}
+          >
+            Discard & Quit
+          </button>
 
-              <button
-                type="button"
-                className="btn btn-danger"
-                onClick={async () => {
-                  await resetTimer();
-                  setShowCloseDialog(false);
-                  await window.electronAPI?.confirmQuit();
-                }}
-              >
-                <IconTrash size={15} /> Discard & Quit
-              </button>
-
-              <button
-                type="button"
-                className="btn btn-ghost"
-                onClick={() => setShowCloseDialog(false)}
-              >
-                Cancel
-              </button>
-            </div>
+          <div className="dialog-footer-right">
+            <button
+              type="button"
+              className="btn-outline-sm"
+              onClick={() => setShowCloseDialog(false)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn-primary-sm"
+              disabled={!canSaveOnClose}
+              onClick={async () => {
+                await saveAndReset();
+                setShowCloseDialog(false);
+                await window.electronAPI?.confirmQuit();
+              }}
+            >
+              Save & Quit
+            </button>
           </div>
         </div>
-      )}
+      </dialog>
     </div>
   );
 }

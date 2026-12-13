@@ -122,10 +122,18 @@ export async function syncAndroidStatusBar(
 ): Promise<void> {
   if (!isAndroidNative()) return;
   try {
+    const cssCanvas =
+      typeof document !== 'undefined'
+        ? getComputedStyle(document.documentElement)
+            .getPropertyValue('--canvas')
+            .trim()
+        : '';
     await StatusBar.setOverlaysWebView({ overlay: false });
-    await StatusBar.setBackgroundColor({
-      color: theme === 'dark' ? '#0B0D10' : '#F7F8FA',
-    });
+    if (cssCanvas) {
+      await StatusBar.setBackgroundColor({
+        color: cssCanvas,
+      });
+    }
     await StatusBar.setStyle({
       style: theme === 'dark' ? Style.Dark : Style.Light,
     });

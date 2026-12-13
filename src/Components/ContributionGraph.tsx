@@ -1,6 +1,5 @@
-import React, { useMemo, useRef, useState } from 'react';
-import type { StudySession } from '../types/study';
-import { getLocalDateKey } from '../types/study';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { getLocalDateKey, type StudySession } from '../types/study';
 import { formatFullDate, formatMs } from '../utils/formatTime';
 import type { DailyAggregate } from '../utils/studyMetrics';
 
@@ -52,36 +51,50 @@ const ContributionGraph: React.FC<ContributionGraphProps> = ({
   dailyGoalMs,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
+  const cellRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const [isMobile, setIsMobile] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 600 : false,
+  );
   const [hovered, setHovered] = useState<{
     cell: GridCell;
     x: number;
     y: number;
   } | null>(null);
 
+  useEffect(() => {
+    const onResize = () => setIsMobile(window.innerWidth < 600);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  const weekCount = isMobile ? 17 : 52;
+
   const { weeks, monthLabels } = useMemo(() => {
     const today = new Date();
     today.setHours(0, 0, 0, 0);
     const todayKey = getLocalDateKey(today);
 
-    // End on Saturday of the current week, start 52 weeks earlier on Sunday
     const endSaturday = new Date(today);
     endSaturday.setDate(today.getDate() + (6 - today.getDay()));
 
     const startSunday = new Date(endSaturday);
-    startSunday.setDate(endSaturday.getDate() - (53 * 7 - 1));
+    startSunday.setDate(endSaturday.getDate() - (weekCount * 7 - 1));
 
     let maxObservedMs = dailyGoalMs;
     byDate.forEach((agg) => {
       if (agg.totalMs > maxObservedMs) maxObservedMs = agg.totalMs;
     });
-    const scaleMaxMs = Math.max(dailyGoalMs, Math.min(maxObservedMs, dailyGoalMs * 1.4));
+    const scaleMaxMs = Math.max(
+      dailyGoalMs,
+      Math.min(maxObservedMs, dailyGoalMs * 1.4),
+    );
 
     const weeksArr: GridCell[][] = [];
     const labels: Array<{ weekIndex: number; label: string }> = [];
     let lastMonth = -1;
 
     const cursor = new Date(startSunday);
-    for (let w = 0; w < 53; w++) {
+    for (let w = 0; w < weekCount; w++) {
       const col: GridCell[] = [];
       for (let d = 0; d < 7; d++) {
         const key = getLocalDateKey(cursor);
@@ -112,15 +125,12 @@ const ContributionGraph: React.FC<ContributionGraphProps> = ({
     }
 
     return { weeks: weeksArr, monthLabels: labels };
-  }, [byDate, dailyGoalMs]);
+  }, [byDate, dailyGoalMs, weekCount]);
 
-  const handleMouseEnter = (
-    e: React.MouseEvent<HTMLButtonElement>,
-    cell: GridCell,
-  ) => {
+  const showCellTooltip = (el: HTMLButtonElement, cell: GridCell) => {
     if (cell.isFuture || !containerRef.current) return;
     const containerRect = containerRef.current.getBoundingClientRect();
-    const cellRect = e.currentTarget.getBoundingClientRect();
+    const cellRect = el.getBoundingClientRect();
     setHovered({
       cell,
       x: cellRect.left - containerRect.left + cellRect.width / 2,
@@ -128,10 +138,39 @@ const ContributionGraph: React.FC<ContributionGraphProps> = ({
     });
   };
 
+  const handleCellKeyDown = (
+    e: React.KeyboardEvent<HTMLButtonElement>,
+    wIdx: number,
+    dIdx: number,
+  ) => {
+    let nextW = wIdx;
+    let nextD = dIdx;
+    if (e.key === 'ArrowRight') nextW += 1;
+    else if (e.key === 'ArrowLeft') nextW -= 1;
+    else if (e.key === 'ArrowDown') nextD += 1;
+    else if (e.key === 'ArrowUp') nextD -= 1;
+    else return;
+
+    if (nextD < 0) {
+      nextD = 6;
+      nextW -= 1;
+    } else if (nextD > 6) {
+      nextD = 0;
+      nextW += 1;
+    }
+
+    if (nextW < 0 || nextW >= weeks.length) return;
+    const candidate = weeks[nextW]?.[nextD];
+    if (!candidate || candidate.isFuture) return;
+    e.preventDefault();
+    const btn = cellRefs.current.get(candidate.dateKey);
+    btn?.focus();
+  };
+
   return (
     <div className="heatmap-wrapper" ref={containerRef}>
       <div className="heatmap-scroll">
-        <div className="heatmap-inner">
+        <div>
           <div className="heatmap-months" aria-hidden="true">
             <span className="heatmap-day-spacer" />
             <div className="heatmap-months-track">
@@ -139,7 +178,7 @@ const ContributionGraph: React.FC<ContributionGraphProps> = ({
                 <span
                   key={`${m.weekIndex}-${m.label}`}
                   className="heatmap-month-label"
-                  style={{ left: `${(m.weekIndex / 53) * 100}%` }}
+                  style={{ left: `${(m.weekIndex / weekCount) * 100}%` }}
                 >
                   {m.label}
                 </span>
@@ -161,11 +200,15 @@ const ContributionGraph: React.FC<ContributionGraphProps> = ({
             <div className="heatmap-grid" role="grid" aria-label="Study activity heatmap">
               {weeks.map((col, wIdx) => (
                 <div key={wIdx} className="heatmap-week">
-                  {col.map((cell) => {
+                  {col.map((cell, dIdx) => {
                     const isSelected = selectedDate === cell.dateKey;
                     return (
                       <button
                         key={cell.dateKey}
+                        ref={(el) => {
+                          if (el) cellRefs.current.set(cell.dateKey, el);
+                          else cellRefs.current.delete(cell.dateKey);
+                        }}
                         type="button"
                         disabled={cell.isFuture}
                         className={`heatmap-cell level-${cell.level} ${
@@ -173,8 +216,13 @@ const ContributionGraph: React.FC<ContributionGraphProps> = ({
                         } ${isSelected ? 'is-selected' : ''} ${
                           cell.isFuture ? 'is-future' : ''
                         }`}
-                        onMouseEnter={(e) => handleMouseEnter(e, cell)}
+                        onMouseEnter={(e) =>
+                          showCellTooltip(e.currentTarget, cell)
+                        }
                         onMouseLeave={() => setHovered(null)}
+                        onFocus={(e) => showCellTooltip(e.currentTarget, cell)}
+                        onBlur={() => setHovered(null)}
+                        onKeyDown={(e) => handleCellKeyDown(e, wIdx, dIdx)}
                         onClick={() => {
                           if (!cell.isFuture) {
                             onSelectDate(isSelected ? null : cell.dateKey);
@@ -192,15 +240,19 @@ const ContributionGraph: React.FC<ContributionGraphProps> = ({
       </div>
 
       <div className="heatmap-footer">
-        <span className="heatmap-hint">
+        <span>
           {selectedDate
             ? `Filtering: ${formatFullDate(selectedDate)}`
-            : 'Click any day to filter sessions'}
+            : 'Click any day to open that day in History'}
         </span>
         <div className="heatmap-legend">
           <span>Less</span>
           {[0, 1, 2, 3, 4].map((lvl) => (
-            <span key={lvl} className={`heatmap-legend-box level-${lvl}`} />
+            <span
+              key={lvl}
+              className="heatmap-legend-cell"
+              style={{ background: `var(--heat-${lvl})` }}
+            />
           ))}
           <span>More</span>
         </div>
@@ -208,20 +260,16 @@ const ContributionGraph: React.FC<ContributionGraphProps> = ({
 
       {hovered && (
         <div
-          className="heatmap-tooltip"
+          className="heatmap-tooltip num"
           style={{
             left: `${Math.min(Math.max(hovered.x, 90), 680)}px`,
-            top: `${Math.max(hovered.y - 10, 8)}px`,
+            top: `${Math.max(hovered.y - 4, 8)}px`,
           }}
         >
-          <span className="heatmap-tooltip-date">
-            {formatFullDate(hovered.cell.dateKey)}
-          </span>
-          <span className="heatmap-tooltip-meta mono">
-            {hovered.cell.totalMs > 0
-              ? `${formatMs(hovered.cell.totalMs, true)} · ${hovered.cell.count} session${hovered.cell.count === 1 ? '' : 's'}`
-              : 'No study logged'}
-          </span>
+          <strong>{formatFullDate(hovered.cell.dateKey)}</strong> ·{' '}
+          {hovered.cell.totalMs > 0
+            ? `${formatMs(hovered.cell.totalMs, true)} (${hovered.cell.count} session${hovered.cell.count === 1 ? '' : 's'})`
+            : 'No sessions'}
         </div>
       )}
     </div>

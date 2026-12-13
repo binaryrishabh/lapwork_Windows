@@ -1,7 +1,12 @@
 /* ==========================================================================
-   LAPWORK v3.7 — FLEXOKI MATTE MINI-TIMER
-   Zero glassmorphism, zero gradients, zero neon glows
+   LAPWORK v3.8 — MINI WINDOW (328 × 132) INK & RULE
+   Flat --surface canvas, 1px --line border, zero transparent cutout,
+   zero hex colours, zero uppercase, zero animations.
    ========================================================================== */
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
 
 html, body, #mini-root {
   margin: 0;
@@ -9,63 +14,99 @@ html, body, #mini-root {
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: transparent !important;
+  background: var(--surface);
+  color: var(--ink);
   font-family: var(--font-sans);
+  font-size: var(--t-meta);
   user-select: none;
+  -webkit-font-smoothing: antialiased;
 }
 
-.mini-pill {
+b, strong {
+  font-weight: 600;
+}
+
+.num {
+  font-variant-numeric: lining-nums tabular-nums;
+  font-optical-sizing: auto;
+}
+
+.mini-shell {
   width: 100%;
   height: 100%;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  padding: 12px 16px 14px;
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 14px 16px;
-  border-radius: 12px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-default);
-  color: var(--text-primary);
-  transition:
-    border-color var(--duration-fast) var(--ease-ui),
-    background var(--duration-fast) var(--ease-ui),
-    opacity var(--duration-fast) var(--ease-ui);
-}
-
-.mini-pill.state-running {
-  border-color: var(--accent-primary);
-}
-
-.mini-pill.state-overtime {
-  border-color: var(--accent-overtime);
-}
-
-.mini-pill.state-break {
-  border-color: var(--accent-break);
-}
-
-.mini-pill.state-paused {
-  border-color: var(--border-strong);
-}
-
-.mini-pill.unfocused {
-  opacity: 0.94;
-}
-
-.mini-pill.voice-awake {
-  border-color: var(--accent-primary);
-}
-
-/* Top Draggable Strip */
-.mini-top-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  justify-content: flex-end;
+  position: relative;
   -webkit-app-region: drag;
 }
 
-.mini-context {
+.mini-shell button,
+.mini-shell input,
+.mini-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+.mini-shell button {
+  cursor: pointer;
+}
+
+.mini-shell button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Optional top prompt extension (+80px for Micro-Break / Idle Nudge) */
+.mini-prompt-banner {
+  padding-bottom: 10px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mini-prompt-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mini-prompt-heading {
+  font-family: var(--font-serif);
+  font-size: var(--t-body);
+  font-weight: 400;
+  color: var(--ink);
+}
+
+.mini-prompt-sub {
+  font-size: var(--t-meta);
+  color: var(--ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mini-prompt-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Row A (24px): State dot + status/voice word + Eye | Expand + Minimise */
+.mini-row-a {
+  height: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mini-row-a-left {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -73,343 +114,240 @@ html, body, #mini-root {
   flex: 1;
 }
 
-.mini-subject-pill {
-  padding: 2px 8px;
-  font-size: 11px;
+.mini-state-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--state);
   flex-shrink: 0;
 }
 
-.mini-lecture-title {
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--text-secondary);
+.mini-voice-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.mini-voice-dot.standby {
+  border: 1.5px solid var(--ink-3);
+  background: transparent;
+}
+
+.mini-voice-dot.awake {
+  background: var(--focus);
+}
+
+.mini-state-word {
+  font-size: var(--t-meta);
+  font-weight: 600;
+  color: var(--state);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.mini-window-btns {
+.mini-cam-eye {
+  color: var(--ink-2);
+  flex-shrink: 0;
+}
+
+.mini-window-controls {
   display: flex;
   align-items: center;
   gap: 4px;
-  -webkit-app-region: no-drag;
+  flex-shrink: 0;
 }
 
-.mini-win-btn {
-  width: 26px;
-  height: 26px;
+.mini-icon-btn {
+  width: 28px;
+  height: 28px;
   border: none;
-  border-radius: 6px;
+  border-radius: var(--r-1);
   background: transparent;
-  color: var(--text-secondary);
+  color: var(--ink-2);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition:
-    background var(--duration-fast) var(--ease-ui),
-    color var(--duration-fast) var(--ease-ui);
 }
 
-.mini-win-btn:hover {
-  background: var(--bg-surface-hover);
-  color: var(--text-primary);
+.mini-icon-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
 }
 
-.mini-win-btn.danger:hover {
-  background: var(--accent-danger-soft);
-  color: var(--accent-danger);
-}
-
-/* Bottom Row */
-.mini-bottom-row {
+/* Row B (48px): Serif 40px/44px clock left | Play/Pause + Save/Skip right */
+.mini-row-b {
+  margin-top: 4px;
+  height: 48px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-}
-
-.mini-clock-group {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-width: 0;
-}
-
-.mini-status-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--text-tertiary);
-  flex-shrink: 0;
-}
-
-.mini-status-dot.state-running {
-  background: var(--accent-primary);
-  animation: miniPulse 2.2s ease-in-out infinite;
-}
-
-.mini-status-dot.state-overtime {
-  background: var(--accent-overtime);
-  animation: miniPulse 2s ease-in-out infinite;
-}
-
-.mini-status-dot.state-break {
-  background: var(--accent-break);
-}
-
-.mini-status-dot.state-paused {
-  background: var(--accent-overtime);
-}
-
-@keyframes miniPulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.45; }
-}
-
-.mini-voice-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--accent-primary);
-  flex-shrink: 0;
+  gap: 8px;
 }
 
 .mini-clock {
-  font-size: 25px;
-  font-weight: 500;
-  letter-spacing: -0.03em;
-  color: var(--text-primary);
-  line-height: 1;
-}
-
-.mini-adj-tag {
-  font-size: 10.5px;
-  font-weight: 500;
-  color: var(--accent-danger);
-  background: var(--accent-danger-soft);
-  padding: 2px 6px;
-  border-radius: 999px;
-}
-
-.mini-adj-tag.added {
-  color: var(--accent-success);
-  background: var(--accent-success-soft);
-}
-
-.mini-adj-tag.overtime {
-  color: var(--accent-overtime);
-  background: var(--accent-overtime-soft);
-}
-
-.mini-awake-pill {
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  color: var(--accent-primary);
-  background: var(--accent-primary-soft);
-  border: 1px solid var(--running-border);
-  padding: 2px 7px;
-  border-radius: 999px;
+  font-family: var(--font-serif);
+  font-size: 40px;
+  font-weight: 300;
+  line-height: 44px;
+  letter-spacing: -0.01em;
+  color: var(--ink);
   white-space: nowrap;
 }
 
-/* Controls */
+.mini-clock.is-muted {
+  color: var(--ink-3);
+}
+
+.mini-clock.is-overtime {
+  color: var(--overtime);
+}
+
+.mini-clock.is-break {
+  color: var(--break);
+}
+
+.mini-clock .secs {
+  color: var(--ink-3);
+}
+
 .mini-controls {
   display: flex;
   align-items: center;
   gap: 8px;
-  -webkit-app-region: no-drag;
-}
-
-.mini-action-btn {
-  width: 32px;
-  height: 32px;
-  padding: 0;
-  border-radius: 8px;
-  border: 1px solid var(--border-default);
-  background: var(--bg-canvas);
-  color: var(--text-secondary);
-  font-size: 11px;
-  font-weight: 600;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  transition:
-    background var(--duration-fast) var(--ease-ui),
-    border-color var(--duration-fast) var(--ease-ui),
-    color var(--duration-fast) var(--ease-ui);
-}
-
-.mini-action-btn:hover:not(:disabled) {
-  background: var(--bg-surface-hover);
-  border-color: var(--border-strong);
-  color: var(--text-primary);
-}
-
-.mini-action-btn:disabled {
-  opacity: 0.35;
-  cursor: not-allowed;
-}
-
-.mini-action-btn.primary {
-  background: var(--accent-primary);
-  border-color: var(--accent-primary);
-  color: var(--accent-on-primary);
-}
-
-.mini-action-btn.primary:hover:not(:disabled) {
-  background: var(--accent-primary-hover);
-  border-color: var(--accent-primary-hover);
-  color: var(--accent-on-primary);
-}
-
-.mini-action-btn.primary.state-running {
-  background: var(--bg-surface-hover);
-  border-color: var(--border-strong);
-  color: var(--accent-overtime);
-}
-
-.mini-action-btn.save:hover:not(:disabled) {
-  border-color: var(--accent-success);
-  color: var(--accent-success);
-}
-
-/* ── Smart Idle Blink Nudge ──────────────────────────────────────────────── */
-.mini-pill.nudge-active {
-  background: var(--bg-surface);
-  border-color: var(--accent-overtime);
-  cursor: pointer;
-  animation: nudgePulse 1.3s ease-in-out infinite;
-}
-
-@keyframes nudgePulse {
-  0%, 100% {
-    border-color: var(--accent-overtime);
-  }
-  50% {
-    border-color: var(--accent-primary);
-  }
-}
-
-.mini-nudge-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.mini-nudge-title-group {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.mini-nudge-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--accent-overtime);
   flex-shrink: 0;
 }
 
-.mini-nudge-title {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--text-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.mini-btn-primary {
+  width: 44px;
+  height: 44px;
+  border-radius: var(--r-2);
+  border: 1px solid var(--action);
+  background: var(--action);
+  color: var(--on-state);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
-.mini-nudge-bottom {
+.mini-btn-outline {
+  min-width: 44px;
+  height: 44px;
+  padding: 0 12px;
+  border-radius: var(--r-2);
+  border: 1px solid var(--line-strong);
+  background: transparent;
+  color: var(--ink);
+  font-size: var(--t-meta);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.mini-btn-outline:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--ink);
+}
+
+.mini-btn-save {
+  width: 64px;
+  height: 44px;
+  border-radius: var(--r-2);
+  border: 1px solid var(--line-strong);
+  background: transparent;
+  color: var(--ink);
+  font-size: var(--t-meta);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.mini-btn-save:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--ink);
+}
+
+/* Row C (24px): Concise context / undo / flow break */
+.mini-row-c {
+  margin-top: 4px;
+  height: 24px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-}
-
-.mini-nudge-sub {
-  font-size: 11px;
-  color: var(--accent-overtime);
-  font-weight: 500;
-}
-
-.mini-nudge-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.mini-action-btn.nudge-snooze {
-  width: auto;
-  height: 30px;
-  padding: 0 9px;
-  font-size: 11px;
-  color: var(--text-secondary);
-}
-
-.mini-action-btn.nudge-start {
-  width: auto;
-  height: 30px;
-  gap: 5px;
-  padding: 0 12px;
-  background: var(--accent-primary);
-  border-color: var(--accent-primary);
-  color: var(--accent-on-primary);
-}
-
-.mini-action-btn.nudge-start:hover:not(:disabled) {
-  background: var(--accent-primary-hover);
-  border-color: var(--accent-primary-hover);
-  color: var(--accent-on-primary);
-}
-
-.mini-pill.nudge-active.snooze-open {
-  animation: none;
-  cursor: default;
-  border-color: var(--accent-overtime);
   gap: 8px;
+  font-size: var(--t-meta);
+  color: var(--ink-3);
 }
 
-.mini-snooze-presets {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 6px;
-}
-
-.mini-snooze-custom-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.mini-snooze-input {
-  width: 56px;
-  height: 28px;
-  padding: 0 8px;
-  border-radius: 7px;
-  border: 1px solid var(--border-default);
-  background: var(--bg-canvas);
-  color: var(--text-primary);
-  font-size: 11.5px;
-  outline: none;
-}
-
-.mini-snooze-input:focus {
-  border-color: var(--accent-primary);
-}
-
-.mini-snooze-hint {
-  flex: 1;
-  font-size: 10.5px;
-  color: var(--text-secondary);
+.mini-context-text {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1;
 }
 
-.mini-snooze-hint.warn {
-  color: var(--accent-danger);
+.mini-inline-link {
+  background: transparent;
+  border: none;
+  padding: 0 4px;
+  font-size: var(--t-meta);
   font-weight: 600;
+  color: var(--focus);
+}
+
+.mini-inline-link:hover {
+  text-decoration: underline;
+}
+
+.mini-inline-muted {
+  background: transparent;
+  border: none;
+  padding: 0 4px;
+  font-size: var(--t-meta);
+  color: var(--ink-3);
+}
+
+.mini-snooze-input {
+  width: 58px;
+  height: 28px;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-1);
+  background: var(--canvas);
+  color: var(--ink);
+  font-size: var(--t-meta);
+}
+
+.mini-btn-xs {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--r-1);
+  border: 1px solid var(--line-strong);
+  background: transparent;
+  color: var(--ink);
+  font-size: var(--t-meta);
+}
+
+.mini-btn-xs.filled {
+  background: var(--action);
+  border-color: var(--action);
+  color: var(--on-state);
+  font-weight: 600;
+}
+
+/* Bottom 2px progress line (blocks / undo / prompt) */
+.mini-progress-edge {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: transparent;
+}
+
+.mini-progress-edge-fill {
+  height: 100%;
+  background: var(--state);
 }

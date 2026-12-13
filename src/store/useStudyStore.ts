@@ -723,6 +723,7 @@ export interface StudyStoreState {
   setSetting: (key: string, value: string) => Promise<void>;
   saveTags: (tags: StudyTag[]) => Promise<void>;
   addCustomTag: (tag: StudyTag) => Promise<void>;
+  renameTag: (code: string, newLabel: string) => Promise<void>;
   removeCustomTag: (code: string) => Promise<void>;
   applyTagPreset: (pack: TagPresetPack) => Promise<void>;
 
@@ -775,6 +776,9 @@ export interface StudyStoreState {
   preparePresenceModel: () => Promise<{ ok: boolean; error?: string }>;
   deletePresenceModel: () => Promise<boolean>;
   syncPresenceMonitoring: () => Promise<void>;
+  addBackCameraGrace: (
+    nowMs?: number,
+  ) => Promise<{ addedBackSeconds: number; remainingMs: number }>;
   dismissAutoPausedNotice: () => void;
 }
 
@@ -3344,6 +3348,17 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     await get().setSetting('custom_tags_json', JSON.stringify(tags));
   },
 
+  async renameTag(code: string, newLabel: string) {
+    const target = code.trim().toLowerCase();
+    const cleanLabel = newLabel.trim();
+    if (!target || !cleanLabel) return;
+    const current = getActiveTagsFromSettings(get().settings.custom_tags_json);
+    const next = current.map((t) =>
+      t.code.toLowerCase() === target ? { ...t, label: cleanLabel } : t,
+    );
+    await get().saveTags(next);
+  },
+
   async addCustomTag(tag: StudyTag) {
     const current = getActiveTagsFromSettings(get().settings.custom_tags_json);
     const code = tag.code.trim();
@@ -4519,6 +4534,50 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     return get().processParsedVoiceCommands(commands, transcript, options);
   },
 
+  async addBackCameraGrace(nowMs: number = Date.now()) {
+    const state = get();
+    const notice = state.autoPausedNotice;
+    const timer = state.activeTimer;
+    if (!notice || notice.subtractedSeconds <= 0 || timer.status === 'idle') {
+      if (notice) {
+        set({ autoPausedNotice: null });
+      }
+      return {
+        addedBackSeconds: 0,
+        remainingMs: computeNetElapsedMs(timer, nowMs),
+      };
+    }
+
+    const secToRestore = Math.max(0, Math.round(notice.subtractedSeconds));
+    const currentNet = computeNetElapsedMs(timer, nowMs);
+    const restoreMs = Math.min(MAX_ADJUST_MS, secToRestore * 1000);
+    const nextNet = currentNet + restoreMs;
+    const prevSubtractedSec = normalizeSubtractedSecondsValue(
+      timer.subtractedSeconds,
+    );
+    const nextTimer: ActiveTimerState = {
+      ...timer,
+      accumulatedMs: nextNet,
+      startedAtEpochMs: timer.status === 'running' ? nowMs : null,
+      subtractedMs: timer.subtractedMs - restoreMs,
+      subtractedSeconds: Math.max(0, prevSubtractedSec - secToRestore),
+      version: timer.version + 1,
+      updatedAtEpochMs: nowMs,
+      updatedByDeviceId: state.deviceId,
+    };
+
+    set({
+      activeTimer: nextTimer,
+      autoPausedNotice: null,
+    });
+    await getPlatformAdapter().saveActiveTimerState(nextTimer);
+    pushTimerIfConnected(nextTimer);
+    return {
+      addedBackSeconds: Math.round(restoreMs / 1000),
+      remainingMs: nextNet,
+    };
+  },
+
   dismissAutoPausedNotice() {
     set({ autoPausedNotice: null });
   },
@@ -4713,10 +4772,13 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
               const cur = get();
               if (cur.activeTimer.status !== 'running') return;
               await cur.pause();
-              await get().adjustActiveTimerByMs(-subtractedSeconds * 1000);
+              const adj = await get().adjustActiveTimerByMs(
+                -subtractedSeconds * 1000,
+              );
+              const actualSubtractedSec = Math.round(Math.abs(adj.deltaMs) / 1000);
               set({
                 autoPausedNotice: {
-                  subtractedSeconds,
+                  subtractedSeconds: actualSubtractedSec,
                   timestamp: Date.now(),
                 },
                 presenceStatus: 'paused_away',
@@ -4744,6 +4806,12 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
 
 export const DEFAULT_WEEKDAY_GOAL_HOURS = 5;
 export const DEFAULT_WEEKEND_GOAL_HOURS = 10;
+
+export function isSingleKeyShortcutsEnabled(
+  settings: Record<string, string>,
+): boolean {
+  return settings.single_key_shortcuts !== 'false';
+}
 
 export function getDailyGoalMs(
   settings: Record<string, string>,

@@ -1,0 +1,160 @@
+/* ==========================================================================
+   LAPWORK — INK & RULE DESIGN TOKENS
+   The single source of colour tokens across Light, Dark, and timer states.
+   ========================================================================== */
+
+:root,
+[data-theme="light"] {
+  --canvas: #F3F5F1;
+  --surface: #FCFDFB;
+  --hover: #EBEEE8;
+  --sunken: #E6EAE3;
+
+  --line: #DBE0D8;
+  --line-strong: #77827A;
+
+  --ink: #1A211D;
+  --ink-2: #434E48;
+  --ink-3: #59645D;
+
+  --focus: #1D6349;
+  --break: #305A84;
+  --overtime: #765308;
+  --danger: #9C362E;
+  --success: #1D6349;
+  --on-state: #FFFFFF;
+
+  --heat-0: #E6EAE3;
+  --heat-1: #BCD6C7;
+  --heat-2: #87B59E;
+  --heat-3: #4E8D72;
+  --heat-4: #1D6349;
+
+  --scrim: rgb(26 33 29 / 0.32);
+  --shadow-float: 0 1px 2px rgb(26 33 29 / 0.06), 0 12px 32px rgb(26 33 29 / 0.10);
+}
+
+[data-theme="dark"] {
+  --canvas: #131715;
+  --surface: #1B201D;
+  --hover: #1A1F1C;
+  --sunken: #0E1110;
+
+  --line: #29302C;
+  --line-strong: #69746D;
+
+  --ink: #DDE3DE;
+  --ink-2: #ACB6B0;
+  --ink-3: #8F9A93;
+
+  --focus: #82C1A4;
+  --break: #97BBE0;
+  --overtime: #D9B36B;
+  --danger: #E6968C;
+  --success: #82C1A4;
+  --on-state: #0F1512;
+
+  --heat-0: #1E2421;
+  --heat-1: #213B30;
+  --heat-2: #2F5C48;
+  --heat-3: #518C71;
+  --heat-4: #82C1A4;
+
+  --scrim: rgb(5 8 6 / 0.56);
+  --shadow-float: 0 1px 2px rgb(0 0 0 / 0.30), 0 12px 32px rgb(0 0 0 / 0.45);
+}
+
+:root {
+  --state: var(--ink-3);
+  --action: var(--focus);
+
+  --font-serif: "Source Serif 4 Variable", "Noto Sans Devanagari Variable", Georgia, serif;
+  --font-sans: "Source Sans 3 Variable", "Noto Sans Devanagari Variable", "Segoe UI", "Nirmala UI", Roboto, system-ui, sans-serif;
+
+  --t-clock: clamp(104px, 18vh, 168px);
+  --t-clock-zen: clamp(128px, 26vh, 232px);
+  --t-lead: 3rem;
+  --t-page: 2rem;
+  --t-session: 1.75rem;
+  --t-section: 1.25rem;
+  --t-body: 0.9375rem;
+  --t-meta: 0.8125rem;
+
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --s-5: 24px;
+  --s-6: 32px;
+  --s-7: 48px;
+  --s-8: 64px;
+  --s-9: 96px;
+
+  --r-1: 4px;
+  --r-2: 8px;
+  --r-3: 12px;
+}
+
+[data-state="ready"] {
+  --state: var(--ink-3);
+  --action: var(--focus);
+}
+
+[data-state="focusing"] {
+  --state: var(--focus);
+  --action: var(--focus);
+}
+
+[data-state="paused"] {
+  --state: var(--ink-2);
+  --action: var(--focus);
+}
+
+[data-state="overtime"] {
+  --state: var(--overtime);
+  --action: var(--overtime);
+}
+
+[data-state="block-complete"] {
+  --state: var(--focus);
+  --action: var(--focus);
+}
+
+[data-state="break"] {
+  --state: var(--break);
+  --action: var(--break);
+}
+
+[data-state="break-paused"] {
+  --state: var(--ink-2);
+  --action: var(--break);
+}
+
+[data-state="break-over"] {
+  --state: var(--break);
+  --action: var(--focus);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media (forced-colors: active) {
+  button,
+  input,
+  select,
+  textarea,
+  dialog {
+    forced-color-adjust: auto;
+  }
+  .btn-primary,
+  .masthead-link.active,
+  .settings-nav-item.active {
+    border: 2px solid ButtonText;
+  }
+}

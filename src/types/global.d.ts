@@ -17,17 +17,30 @@ export interface TimerSnapshotPayload {
   elapsedMs: number;
   lectureName: string;
   subject: string;
+  chapter?: string | null;
   subtractedMs: number;
   voiceWakeStage?: 'off' | 'standby' | 'awake';
   voiceStatus?: 'off' | 'starting' | 'listening' | 'error';
   voiceFeedback?: string | null;
+  presenceMonitoring?: boolean;
   mode?: 'stopwatch' | 'pomodoro';
-  phase?: 'stopwatch' | 'pomodoro' | 'overtime' | 'break';
+  phase?: 'stopwatch' | 'pomodoro' | 'overtime' | 'block-complete' | 'break';
   targetMs?: number;
   round?: number;
   roundsBeforeLong?: number;
   breakRemainingSec?: number;
   onBreak?: boolean;
+  microBreak?: {
+    phase: 'heads-up' | 'ready' | 'resting';
+    cue: string;
+    durationSeconds: number;
+    remainingSeconds: number;
+  } | null;
+  flowOfferMinutes?: number | null;
+  undoHint?: {
+    kind: 'discard' | 'save';
+    expiresAtMs: number;
+  } | null;
   receivedAt?: number;
 }
 
@@ -394,6 +407,10 @@ export interface ElectronAPI {
   ) => Promise<{ ok: boolean }>;
   setIdleNudgeInteracting: (interacting: boolean) => Promise<{ ok: boolean }>;
   resizeMiniForSnooze: (expanded: boolean) => Promise<{ ok: boolean }>;
+  resizeMiniForPrompt?: (
+    expanded: boolean,
+    extraHeight?: number,
+  ) => Promise<{ ok: boolean }>;
   testIdleNudgeNow: () => Promise<{ ok: boolean }>;
   onMiniNudgeState: (
     callback: (payload: MiniNudgeStatePayload) => void,
@@ -434,6 +451,9 @@ export interface ElectronAPI {
   appHideToTrayFromVoice: () => Promise<{ ok: boolean }>;
   appToggleMiniWindow: () => Promise<{ visible: boolean }>;
   appSetMiniWindowMode: (enabled: boolean) => Promise<{ visible: boolean }>;
+  appSetTitlebarTheme?: (
+    theme: 'dark' | 'light',
+  ) => Promise<{ ok: boolean }>;
   appGetCloseToTray: () => Promise<{ enabled: boolean }>;
   appSetCloseToTray: (
     enabled: boolean,

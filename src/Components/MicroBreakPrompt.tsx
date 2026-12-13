@@ -10,12 +10,18 @@ function MicroBreakPrompt() {
   const startMicroBreakNow = useStudyStore((s) => s.startMicroBreakNow);
   const postponeMicroBreak = useStudyStore((s) => s.postponeMicroBreak);
   const skipMicroBreak = useStudyStore((s) => s.skipMicroBreak);
+
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [expandedFromPill, setExpandedFromPill] = useState(false);
 
   const phase = microBreakRuntime.promptPhase;
 
   useEffect(() => {
-    if (!microBreakConfig.enabled || phase !== 'resting') return;
+    setExpandedFromPill(false);
+  }, [phase, microBreakRuntime.promptOpenedAtEpochMs]);
+
+  useEffect(() => {
+    if (!microBreakConfig.enabled || phase === 'none') return;
     setNowMs(Date.now());
     const id = window.setInterval(() => setNowMs(Date.now()), 250);
     return () => window.clearInterval(id);
@@ -32,29 +38,33 @@ function MicroBreakPrompt() {
 
   if (phase === 'heads-up') {
     return (
-      <div
-        className="micro-break-card heads-up"
-        role="status"
-        aria-live="polite"
-      >
-        <div className="micro-break-row">
-          <span className="micro-break-dot" />
-          <span className="micro-break-head">Micro-break in ~15s</span>
+      <div className="floating-prompt-card" role="status" aria-live="polite">
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <h3 className="floating-prompt-title">Rest your eyes soon</h3>
           <button
             type="button"
-            className="btn btn-xs btn-surface"
+            className="btn-quiet btn-quiet-sm"
+            onClick={() => skipMicroBreak()}
+            aria-label="Skip eye break"
+          >
+            <IconX size={14} />
+          </button>
+        </div>
+        <p className="floating-prompt-copy">Micro-break in about 15 seconds.</p>
+        <div style={{ display: 'flex', gap: 'var(--s-2)' }}>
+          <button
+            type="button"
+            className="btn-outline-sm"
             onClick={() => postponeMicroBreak(5)}
           >
-            +5m
+            Postpone 5 min
           </button>
           <button
             type="button"
-            className="icon-btn icon-btn-xs"
+            className="btn-quiet btn-quiet-sm"
             onClick={() => skipMicroBreak()}
-            aria-label="Dismiss micro-break"
-            title="Skip"
           >
-            <IconX size={12} />
+            Skip
           </button>
         </div>
       </div>
@@ -70,64 +80,80 @@ function MicroBreakPrompt() {
       ),
     );
     return (
-      <div
-        className="micro-break-card resting"
-        role="status"
-        aria-live="polite"
-      >
-        <div className="micro-break-row">
-          <span className="micro-break-title">Micro-Break</span>
-          <span className="micro-break-timer mono">
-            {formatMmSs(remainingSec)}
-          </span>
+      <div className="floating-prompt-card" role="status" aria-live="polite">
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <h3 className="floating-prompt-title">Rest your eyes</h3>
           <button
             type="button"
-            className="btn btn-xs btn-surface"
+            className="btn-outline-sm"
             onClick={() => skipMicroBreak()}
           >
             Done
           </button>
         </div>
-        <p className="micro-break-cue">{cue}</p>
+
+        <div className="floating-prompt-timer num">
+          {formatMmSs(remainingSec)}
+        </div>
+
+        <ul className="floating-prompt-cues">
+          <li>Look far</li>
+          <li>Blink slowly</li>
+          <li>Sit back</li>
+        </ul>
       </div>
     );
   }
 
+  const openedAt = microBreakRuntime.promptOpenedAtEpochMs ?? nowMs;
+  const isCollapsed = !expandedFromPill && nowMs - openedAt >= 60_000;
+
+  if (isCollapsed) {
+    return (
+      <button
+        type="button"
+        className="floating-prompt-pill"
+        onClick={() => setExpandedFromPill(true)}
+      >
+        Eye break waiting
+      </button>
+    );
+  }
+
   return (
-    <div className="micro-break-card ready" role="status" aria-live="polite">
-      <div className="micro-break-row">
-        <span className="micro-break-title">
-          Micro-Break · {microBreakConfig.durationSeconds}s
-        </span>
+    <div className="floating-prompt-card" role="status" aria-live="polite">
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <h3 className="floating-prompt-title">Rest your eyes</h3>
         <button
           type="button"
-          className="icon-btn icon-btn-xs"
+          className="btn-quiet btn-quiet-sm"
           onClick={() => skipMicroBreak()}
-          aria-label="Skip micro-break"
-          title="Skip"
+          aria-label="Dismiss eye break"
         >
-          <IconX size={12} />
+          <IconX size={14} />
         </button>
       </div>
-      <p className="micro-break-cue">{cue}</p>
-      <div className="micro-break-actions">
+
+      <p className="floating-prompt-copy">{cue}</p>
+
+      <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--s-2)', flexWrap: 'wrap' }}>
         <button
           type="button"
-          className="btn btn-xs btn-running"
+          className="btn-primary-sm"
           onClick={() => startMicroBreakNow()}
         >
           Start {microBreakConfig.durationSeconds}s
         </button>
         <button
           type="button"
-          className="btn btn-xs btn-surface"
+          className="btn-outline-sm"
           onClick={() => postponeMicroBreak(5)}
         >
-          +5m
+          Postpone 5 min
         </button>
         <button
           type="button"
-          className="btn btn-xs btn-ghost"
+          className="btn-quiet btn-quiet-sm"
           onClick={() => skipMicroBreak()}
         >
           Skip

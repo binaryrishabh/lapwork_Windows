@@ -174,6 +174,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.invoke("idle-nudge-set-interacting", interacting),
   resizeMiniForSnooze: (expanded) =>
     ipcRenderer.invoke("mini-resize-for-snooze", expanded),
+  resizeMiniForPrompt: (expanded, extraHeight = 80) =>
+    ipcRenderer.invoke("app:resize-mini-prompt", expanded, extraHeight),
   testIdleNudgeNow: () => ipcRenderer.invoke("idle-nudge-test"),
   onMiniNudgeState: (callback) =>
     subscribeChannel("mini-nudge-state", callback),
@@ -196,6 +198,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
   appToggleMiniWindow: () => ipcRenderer.invoke("app:toggle-mini-window"),
   appSetMiniWindowMode: (enabled) =>
     ipcRenderer.invoke("app:set-mini-window-mode", enabled),
+  appSetTitlebarTheme: (theme) =>
+    ipcRenderer.invoke("app:set-titlebar-theme", theme),
   appGetCloseToTray: () => ipcRenderer.invoke("app:get-close-to-tray"),
   appSetCloseToTray: (enabled) =>
     ipcRenderer.invoke("app:set-close-to-tray", enabled),

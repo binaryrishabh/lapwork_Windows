@@ -26,13 +26,18 @@ export function useTheme() {
     return getStoredTheme() ?? getSystemTheme();
   });
 
-  // Apply theme to document
+  // Apply theme to document + sync Electron frame/titleBarOverlay
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
     try {
       localStorage.setItem(THEME_KEY, theme);
     } catch {
       // Ignore storage errors
+    }
+    try {
+      void window.electronAPI?.appSetTitlebarTheme?.(theme);
+    } catch {
+      // Ignore outside Electron
     }
   }, [theme]);
 

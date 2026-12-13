@@ -5,6 +5,7 @@ import {
   Tray,
   Menu,
   nativeImage,
+  nativeTheme,
   screen,
   dialog,
   globalShortcut,
@@ -167,6 +168,100 @@ function notifyWindowVisibility(
   });
 }
 let closeToTrayEnabled = true;
+const INK_RULE_THEME = {
+  light: { canvas: "#F3F5F1", surface: "#FCFDFB", ink2: "#434E48" },
+  dark: { canvas: "#131715", surface: "#1B201D", ink2: "#ACB6B0" },
+} as const;
+let activeWindowTheme: "light" | "dark" = "dark";
+const MINI_BASE_WIDTH = 328;
+const MINI_BASE_HEIGHT = 132;
+const MINI_EDGE_MARGIN = 16;
+const miniPosByDisplay = new Map<number, { x: number; y: number }>();
+let miniExpandedUpward = false;
+
+function applyWindowThemeColors(theme: "light" | "dark"): void {
+  activeWindowTheme = theme;
+  const c = INK_RULE_THEME[theme];
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      mainWindow.setBackgroundColor(c.canvas);
+      if (process.platform === "win32") {
+        mainWindow.setTitleBarOverlay({
+          color: c.canvas,
+          symbolColor: c.ink2,
+          height: 48,
+        });
+      }
+    } catch {}
+  }
+  if (miniWindow && !miniWindow.isDestroyed()) {
+    try {
+      miniWindow.setBackgroundColor(c.surface);
+    } catch {}
+  }
+}
+
+function clampMiniPosition(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  display: Electron.Display,
+): { x: number; y: number } {
+  const wa = display.workArea;
+  const minX = wa.x + MINI_EDGE_MARGIN;
+  const maxX = Math.max(minX, wa.x + wa.width - w - MINI_EDGE_MARGIN);
+  const minY = wa.y + MINI_EDGE_MARGIN;
+  const maxY = Math.max(minY, wa.y + wa.height - h - MINI_EDGE_MARGIN);
+  return {
+    x: Math.min(maxX, Math.max(minX, Math.round(x))),
+    y: Math.min(maxY, Math.max(minY, Math.round(y))),
+  };
+}
+
+function resizeMiniPromptHeight(expanded: boolean, extraHeight = 80): boolean {
+  try {
+    if (!miniWindow || miniWindow.isDestroyed()) return false;
+    const extra = Math.max(40, Math.min(140, Math.round(extraHeight || 80)));
+    const targetHeight = expanded ? MINI_BASE_HEIGHT + extra : MINI_BASE_HEIGHT;
+    const b = miniWindow.getBounds();
+    if (b.height === targetHeight) {
+      if (!expanded) miniExpandedUpward = false;
+      return true;
+    }
+    const disp = screen.getDisplayMatching(b);
+    const wa = disp.workArea;
+    const delta = targetHeight - b.height;
+    let nextY = b.y;
+    if (delta > 0) {
+      if (b.y - delta >= wa.y + MINI_EDGE_MARGIN) {
+        nextY = b.y - delta;
+        miniExpandedUpward = true;
+      } else {
+        miniExpandedUpward = false;
+      }
+    } else if (miniExpandedUpward) {
+      nextY = b.y - delta;
+      miniExpandedUpward = false;
+    }
+    const clamped = clampMiniPosition(
+      b.x,
+      nextY,
+      MINI_BASE_WIDTH,
+      targetHeight,
+      disp,
+    );
+    miniWindow.setBounds({
+      x: clamped.x,
+      y: clamped.y,
+      width: MINI_BASE_WIDTH,
+      height: targetHeight,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
 let shownTrayStandbyBalloon = false;
 let isInstallingUpdate = false;
 let isManualUpdateCheck = false;
@@ -405,18 +500,10 @@ const idleNudgeManager = new IdleNudgeManager({
   sendNudgePayload: (payload) => {
     latestNudgePayload = payload;
     if (!payload.active && miniWindow && !miniWindow.isDestroyed()) {
-      try {
-        const b = miniWindow.getBounds();
-        if (b.height > 120) {
-          const delta = b.height - 112;
-          miniWindow.setBounds({
-            x: b.x,
-            y: b.y + delta,
-            width: b.width,
-            height: 112,
-          });
-        }
-      } catch {}
+      const b = miniWindow.getBounds();
+      if (b.height > MINI_BASE_HEIGHT) {
+        resizeMiniPromptHeight(false);
+      }
     }
     safeSend(miniWindow, "mini-nudge-state", payload);
   },
@@ -654,9 +741,10 @@ async function initDatabase() {
 
   try {
     const nudgeStmt = db.prepare(
-      "SELECT key, value FROM app_settings WHERE key IN ('close_to_tray', 'idle_nudge_enabled', 'idle_nudge_first_minutes', 'idle_nudge_repeat_minutes')",
+      "SELECT key, value FROM app_settings WHERE key IN ('close_to_tray', 'idle_nudge_enabled', 'idle_nudge_first_minutes', 'idle_nudge_repeat_minutes', 'app_theme')",
     );
     const cfgPatch: Record<string, any> = {};
+    let storedTheme: string | null = null;
     while (nudgeStmt.step()) {
       const row = nudgeStmt.getAsObject();
       const k = String(row.key ?? "");
@@ -669,12 +757,20 @@ async function initDatabase() {
         cfgPatch.firstMinutes = Number(v);
       } else if (k === "idle_nudge_repeat_minutes") {
         cfgPatch.repeatMinutes = Number(v);
+      } else if (k === "app_theme") {
+        storedTheme = v;
       }
     }
     nudgeStmt.free();
     idleNudgeManager.configure(cfgPatch);
+    if (storedTheme === "light" || storedTheme === "dark") {
+      activeWindowTheme = storedTheme;
+    } else {
+      activeWindowTheme = nativeTheme.shouldUseDarkColors ? "dark" : "light";
+    }
   } catch {
     closeToTrayEnabled = true;
+    activeWindowTheme = nativeTheme.shouldUseDarkColors ? "dark" : "light";
   }
 
   saveDatabase();
@@ -1636,6 +1732,11 @@ function setupIpcHandlers() {
                 typeof snapshotOrRunning.subject === "string"
                   ? snapshotOrRunning.subject
                   : "General",
+              chapter:
+                typeof snapshotOrRunning.chapter === "string" &&
+                snapshotOrRunning.chapter.trim()
+                  ? snapshotOrRunning.chapter.trim()
+                  : null,
               subtractedMs: Number.isFinite(snapshotOrRunning.subtractedMs)
                 ? snapshotOrRunning.subtractedMs
                 : 0,
@@ -1681,6 +1782,21 @@ function setupIpcHandlers() {
                 ? snapshotOrRunning.breakRemainingSec
                 : 0,
               onBreak: Boolean(snapshotOrRunning.onBreak),
+              microBreak:
+                snapshotOrRunning.microBreak &&
+                typeof snapshotOrRunning.microBreak === "object"
+                  ? snapshotOrRunning.microBreak
+                  : null,
+              flowOfferMinutes:
+                typeof snapshotOrRunning.flowOfferMinutes === "number" &&
+                Number.isFinite(snapshotOrRunning.flowOfferMinutes)
+                  ? snapshotOrRunning.flowOfferMinutes
+                  : null,
+              undoHint:
+                snapshotOrRunning.undoHint &&
+                typeof snapshotOrRunning.undoHint === "object"
+                  ? snapshotOrRunning.undoHint
+                  : null,
               receivedAt: Date.now(),
             }
           : {
@@ -1734,6 +1850,14 @@ function setupIpcHandlers() {
       "pause",
       "subtract-15",
       "save",
+      "skip-break",
+      "take-break",
+      "micro-start",
+      "micro-postpone",
+      "micro-skip",
+      "flow-break",
+      "flow-dismiss",
+      "mini-undo",
     ]);
     const normalized =
       command === "space"
@@ -2262,23 +2386,17 @@ function setupIpcHandlers() {
   );
 
   ipcMain.handle("mini-resize-for-snooze", (_event, expanded: boolean) => {
-    try {
-      if (!miniWindow || miniWindow.isDestroyed()) return { ok: false };
-      const targetHeight = expanded ? 192 : 118;
-      const b = miniWindow.getBounds();
-      if (b.height === targetHeight) return { ok: true };
-      const delta = targetHeight - b.height;
-      miniWindow.setBounds({
-        x: b.x,
-        y: Math.max(0, b.y - delta),
-        width: b.width,
-        height: targetHeight,
-      });
-      return { ok: true };
-    } catch {
-      return { ok: false };
-    }
+    const ok = resizeMiniPromptHeight(Boolean(expanded), 80);
+    return { ok };
   });
+
+  ipcMain.handle(
+    "app:resize-mini-prompt",
+    (_event, expanded: boolean, extraHeight = 80) => {
+      const ok = resizeMiniPromptHeight(Boolean(expanded), extraHeight);
+      return { ok };
+    },
+  );
 
   ipcMain.handle("idle-nudge-test", async () => {
     await idleNudgeManager.testBlinkNow();
@@ -2442,23 +2560,27 @@ function setupIpcHandlers() {
     return { ok: true, mode: "unchanged" as const };
   });
 
-  ipcMain.handle("app:open-main-from-presence-pause", () => {
-    idleNudgeManager.markOpenedByNudge(false);
-    if (miniWindow && !miniWindow.isDestroyed()) {
-      miniWindow.close();
-    }
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      wasMainWindowMaximized = true;
-      mainWindow.setSkipTaskbar(false);
-      if (mainWindow.isMinimized()) {
-        mainWindow.restore();
+  ipcMain.handle(
+    "app:open-main-from-presence-pause",
+    () => {
+      idleNudgeManager.markOpenedByNudge(false);
+      if (miniWindow && !miniWindow.isDestroyed()) {
+        miniWindow.close();
       }
-      mainWindow.show();
-      mainWindow.maximize();
-      mainWindow.focus();
-    }
-    return { ok: true };
-  });
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.setSkipTaskbar(false);
+        if (mainWindow.isMinimized()) {
+          mainWindow.restore();
+        }
+        mainWindow.show();
+        if (wasMainWindowMaximized && !mainWindow.isMaximized()) {
+          mainWindow.maximize();
+        }
+        mainWindow.focus();
+      }
+      return { ok: true };
+    },
+  );
 
   ipcMain.handle("app:hide-to-tray-from-voice", () => {
     if (miniWindow && !miniWindow.isDestroyed()) {
@@ -2483,6 +2605,25 @@ function setupIpcHandlers() {
     const visible = await setMiniWindowMode(Boolean(enabled), { focus: false });
     return { visible };
   });
+
+  ipcMain.handle(
+    "app:set-titlebar-theme",
+    (_event, requestedTheme: "light" | "dark") => {
+      const next: "light" | "dark" =
+        requestedTheme === "light" ? "light" : "dark";
+      applyWindowThemeColors(next);
+      if (db) {
+        try {
+          db.run(
+            "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)",
+            ["app_theme", next, new Date().toISOString()],
+          );
+          saveDatabase();
+        } catch {}
+      }
+      return { ok: true };
+    },
+  );
 
   ipcMain.handle("app:get-version", () => app.getVersion());
 
@@ -2636,18 +2777,18 @@ async function createMiniWindow(options?: { focus?: boolean }) {
 
   const miniIcon = loadAppIcon("window");
   const win = new BrowserWindow({
-    width: 368,
-    height: 118,
-    minWidth: 300,
-    minHeight: 96,
-    maxWidth: 440,
-    maxHeight: 220,
+    width: MINI_BASE_WIDTH,
+    height: MINI_BASE_HEIGHT,
+    minWidth: MINI_BASE_WIDTH,
+    minHeight: MINI_BASE_HEIGHT,
+    maxWidth: 360,
+    maxHeight: 260,
     frame: false,
     alwaysOnTop: true,
     skipTaskbar: true,
-    resizable: true,
-    transparent: true,
-    backgroundColor: "#00000000",
+    resizable: false,
+    transparent: false,
+    backgroundColor: INK_RULE_THEME[activeWindowTheme].surface,
     show: false,
     roundedCorners: true,
     ...(miniIcon ? { icon: miniIcon } : {}),
@@ -2678,7 +2819,16 @@ async function createMiniWindow(options?: { focus?: boolean }) {
       screen.getCursorScreenPoint(),
     );
     const { x, y, width, height } = display.workArea;
-    win.setPosition(x + width - 392, y + height - 148);
+    const saved = miniPosByDisplay.get(display.id);
+    const targetPos = clampMiniPosition(
+      saved ? saved.x : x + width - MINI_BASE_WIDTH - MINI_EDGE_MARGIN,
+      saved ? saved.y : y + height - MINI_BASE_HEIGHT - MINI_EDGE_MARGIN,
+      MINI_BASE_WIDTH,
+      MINI_BASE_HEIGHT,
+      display,
+    );
+    miniExpandedUpward = false;
+    win.setPosition(targetPos.x, targetPos.y);
     if (focusOnShow) {
       win.show();
       win.focus();
@@ -2720,6 +2870,15 @@ async function createMiniWindow(options?: { focus?: boolean }) {
     startMiniTopmostWatchdog(win);
   });
   win.on("moved", () => {
+    try {
+      const b = win.getBounds();
+      const disp = screen.getDisplayMatching(b);
+      const clamped = clampMiniPosition(b.x, b.y, b.width, b.height, disp);
+      miniPosByDisplay.set(disp.id, clamped);
+      if (clamped.x !== b.x || clamped.y !== b.y) {
+        win.setPosition(clamped.x, clamped.y);
+      }
+    } catch {}
     enforceMiniAlwaysOnTop(win);
   });
   win.on("blur", () => {
@@ -2743,15 +2902,33 @@ async function createMiniWindow(options?: { focus?: boolean }) {
 // ===== MAIN WINDOW =====
 function createWindow() {
   const winIcon = loadAppIcon("window");
+  const primaryWorkArea = screen.getPrimaryDisplay().workAreaSize;
+  const winW = Math.min(1180, primaryWorkArea.width);
+  const winH = Math.min(740, primaryWorkArea.height);
+  const minW = Math.min(880, primaryWorkArea.width);
+  const minH = Math.min(600, primaryWorkArea.height);
+  const themeColors = INK_RULE_THEME[activeWindowTheme];
+
   mainWindow = new BrowserWindow({
-    width: 1200,
-    height: 800,
-    minWidth: 900,
-    minHeight: 600,
+    width: winW,
+    height: winH,
+    minWidth: minW,
+    minHeight: minH,
+    center: true,
     title: "lapwork",
     show: false,
     autoHideMenuBar: true,
-    backgroundColor: "#100F0F",
+    backgroundColor: themeColors.canvas,
+    ...(process.platform === "win32"
+      ? {
+          titleBarStyle: "hidden" as const,
+          titleBarOverlay: {
+            color: themeColors.canvas,
+            symbolColor: themeColors.ink2,
+            height: 48,
+          },
+        }
+      : {}),
     ...(winIcon ? { icon: winIcon } : {}),
     webPreferences: {
       preload: path.join(app.getAppPath(), "electron", "preload.cjs"),
@@ -2780,8 +2957,7 @@ function createWindow() {
 
   mainWindow.once("ready-to-show", () => {
     if (!isHiddenVoiceLaunch) {
-      wasMainWindowMaximized = true;
-      mainWindow?.maximize();
+      wasMainWindowMaximized = false;
       mainWindow?.show();
     }
   });
