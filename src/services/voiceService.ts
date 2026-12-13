@@ -27,7 +27,10 @@ import {
   type VoiceEngineMode,
 } from './hybridVoiceController';
 import {
+  detectSpokenReplyLanguage,
+  formatDurationForHindiSpeech,
   formatDurationForSpeech,
+  formatVoiceReply,
   isSpeaking,
   speakFeedback,
 } from './ttsService';
@@ -121,6 +124,8 @@ export type VoiceCommandStoreSlice = Pick<
   | 'pomodoroConfig'
   | 'activeBreak'
   | 'microBreakConfig'
+  | 'zenMode'
+  | 'setZenMode'
   | 'setTimerModeConfig'
   | 'setMicroBreakConfig'
   | 'saveAndTakeBreak'
@@ -171,11 +176,19 @@ export async function executeVoiceCommand(
     ignoreEchoSuppression?: boolean;
     suppressTts?: boolean;
     nowMs?: number;
+    sourceTranscript?: string;
   },
 ): Promise<VoiceExecutionResult> {
   const nowMs = options?.nowMs ?? Date.now();
   const ttsEnabled =
     options?.ttsEnabled ?? store.settings.voice_tts_enabled !== 'false';
+  const replyLang = detectSpokenReplyLanguage(
+    options?.sourceTranscript,
+    store.settings.tts_reply_language === 'hindi' ||
+      store.settings.tts_reply_language === 'english'
+      ? store.settings.tts_reply_language
+      : 'auto',
+  );
 
   if (command.type === 'ignored') {
     return {
@@ -280,7 +293,10 @@ export async function executeVoiceCommand(
           : 'Focus timer started';
         result = {
           executed: true,
-          feedbackText: msg,
+          feedbackText:
+            replyLang === 'hindi'
+              ? formatVoiceReply('started', { title: finalName }, 'hindi')
+              : msg,
           toastMessage: msg,
           tone: 'success',
         };
@@ -331,7 +347,10 @@ export async function executeVoiceCommand(
         await store.pause();
         result = {
           executed: true,
-          feedbackText: 'Timer paused',
+          feedbackText:
+            replyLang === 'hindi'
+              ? formatVoiceReply('paused', {}, 'hindi')
+              : 'Timer paused',
           toastMessage: 'Timer paused',
           tone: 'info',
         };
@@ -351,7 +370,10 @@ export async function executeVoiceCommand(
         await store.resume();
         result = {
           executed: true,
-          feedbackText: 'Timer resumed',
+          feedbackText:
+            replyLang === 'hindi'
+              ? formatVoiceReply('resumed', {}, 'hindi')
+              : 'Timer resumed',
           toastMessage: 'Timer resumed',
           tone: 'success',
         };
@@ -470,7 +492,10 @@ export async function executeVoiceCommand(
       if (saved) {
         result = {
           executed: true,
-          feedbackText: `Saved ${saved.name}, ${formatDurationForSpeech(saved.totalMs)}`,
+          feedbackText:
+            replyLang === 'hindi'
+              ? formatVoiceReply('saved_undo', { title: saved.name }, 'hindi')
+              : `Saved ${saved.name}, ${formatDurationForSpeech(saved.totalMs)}`,
           toastMessage: `Saved "${saved.name}" (${formatMs(saved.totalMs, true)})`,
           tone: 'success',
           hasUndoAction: true,
@@ -539,7 +564,14 @@ export async function executeVoiceCommand(
       const speechTotal = formatDurationForSpeech(totalMs);
       result = {
         executed: true,
-        feedbackText: `Today's total is ${speechTotal}`,
+        feedbackText:
+          replyLang === 'hindi'
+            ? formatVoiceReply(
+                'today_total',
+                { duration: formatDurationForHindiSpeech(totalMs) },
+                'hindi',
+              )
+            : `Today's total is ${speechTotal}`,
         toastMessage: `Today's total: ${formatMs(totalMs, true)}`,
         tone: 'info',
       };
@@ -748,7 +780,10 @@ export async function executeVoiceCommand(
       if (discarded) {
         result = {
           executed: true,
-          feedbackText: 'Discarded. Say undo.',
+          feedbackText:
+            replyLang === 'hindi'
+              ? formatVoiceReply('discarded_undo', {}, 'hindi')
+              : 'Discarded. Say undo.',
           toastMessage: 'Session discarded',
           tone: 'info',
           hasUndoAction: true,
@@ -1301,6 +1336,121 @@ export async function executeVoiceCommand(
       }
       break;
     }
+
+    case 'set_daily_goal': {
+      const clampedMins = Math.min(960, Math.max(15, Math.round(command.minutes)));
+      const hoursVal = Math.round((clampedMins / 60) * 100) / 100;
+      const day = new Date(nowMs).getDay();
+      const isWeekend = day === 0 || day === 6;
+      const key = isWeekend ? 'weekend_goal_hours' : 'weekday_goal_hours';
+      await store.setSetting(key, String(hoursVal));
+      const durText = formatDurationForSpeech(clampedMins * 60_000);
+      const hiDur = formatDurationForHindiSpeech(clampedMins * 60_000);
+      result = {
+        executed: true,
+        feedbackText: formatVoiceReply(
+          'goal_set',
+          { duration: replyLang === 'hindi' ? hiDur : durText },
+          replyLang,
+        ),
+        toastMessage: `Daily goal set to ${hoursVal}h`,
+        tone: 'success',
+      };
+      break;
+    }
+
+    case 'toggle_zen_mode': {
+      const next = store.setZenMode(command.enabled);
+      if (next) {
+        store.navigateToTab('focus');
+      }
+      result = {
+        executed: true,
+        feedbackText: formatVoiceReply(
+          next ? 'zen_on' : 'zen_off',
+          {},
+          replyLang,
+        ),
+        toastMessage: next ? 'Zen Mode enabled' : 'Zen Mode exited',
+        tone: 'info',
+      };
+      break;
+    }
+
+    case 'idle_nudge_control': {
+      if (command.action === 'enable') {
+        await store.setSetting('idle_nudge_enabled', 'true');
+        if (
+          typeof window !== 'undefined' &&
+          typeof window.electronAPI?.appSetIdleNudgeConfig === 'function'
+        ) {
+          void window.electronAPI
+            .appSetIdleNudgeConfig({ enabled: true })
+            .catch(() => {});
+        }
+        result = {
+          executed: true,
+          feedbackText: formatVoiceReply('nudge_on', {}, replyLang),
+          toastMessage: 'Idle Nudge enabled',
+          tone: 'success',
+        };
+      } else if (command.action === 'disable') {
+        await store.setSetting('idle_nudge_enabled', 'false');
+        if (
+          typeof window !== 'undefined' &&
+          typeof window.electronAPI?.appSetIdleNudgeConfig === 'function'
+        ) {
+          void window.electronAPI
+            .appSetIdleNudgeConfig({ enabled: false })
+            .catch(() => {});
+        }
+        result = {
+          executed: true,
+          feedbackText: formatVoiceReply('nudge_off', {}, replyLang),
+          toastMessage: 'Idle Nudge disabled',
+          tone: 'info',
+        };
+      } else {
+        const mins = Math.min(120, Math.max(1, Math.round(command.minutes ?? 30)));
+        if (
+          typeof window !== 'undefined' &&
+          typeof window.electronAPI?.snoozeIdleNudge === 'function'
+        ) {
+          await window.electronAPI.snoozeIdleNudge(mins).catch(() => {});
+        }
+        result = {
+          executed: true,
+          feedbackText: formatVoiceReply(
+            'nudge_snooze',
+            { minutes: mins },
+            replyLang,
+          ),
+          toastMessage: `Idle Nudge snoozed for ${mins}m`,
+          tone: 'info',
+        };
+      }
+      break;
+    }
+
+    case 'set_tts_voice': {
+      if (command.voice) {
+        await store.setSetting('tts_voice', command.voice);
+      }
+      if (command.language) {
+        await store.setSetting('tts_reply_language', command.language);
+      }
+      const nextLang =
+        command.language === 'hindi' || command.language === 'english'
+          ? command.language
+          : replyLang;
+      result = {
+        executed: true,
+        feedbackText: formatVoiceReply('tts_voice_set', {}, nextLang),
+        toastMessage: `TTS voice updated${command.voice ? ` (${command.voice})` : ''}`,
+        tone: 'success',
+      };
+      break;
+    }
   }
 
   const effectiveTtsEnabled =
@@ -1351,6 +1501,8 @@ export async function executeVoiceCommand(
       command.type === 'query_stats' ||
       command.type === 'set_timer_mode' ||
       command.type === 'break_control' ||
+      command.type === 'set_daily_goal' ||
+      command.type === 'toggle_zen_mode' ||
       command.type === 'set_theme') &&
     typeof window !== 'undefined' &&
     typeof window.electronAPI?.appRevealFromVoice === 'function'

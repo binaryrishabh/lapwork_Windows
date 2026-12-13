@@ -49,6 +49,10 @@ import {
   IdleNudgeManager,
   type IdleNudgePayload,
 } from "./idleNudgeManager";
+import {
+  synthesizeNeuralTts,
+  type NeuralTtsSynthRequest,
+} from "./neuralTtsService";
 
 const isHiddenVoiceLaunch = process.argv.includes("--hidden-voice");
 
@@ -1630,6 +1634,13 @@ function setupIpcHandlers() {
     },
   );
 
+  ipcMain.handle(
+    "tts:synthesize-neural",
+    async (_event, req: NeuralTtsSynthRequest) => {
+      return synthesizeNeuralTts(req);
+    },
+  );
+
   ipcMain.handle("presence:get-model-status", () => {
     return getPresenceModelStatus();
   });
@@ -1728,7 +1739,7 @@ function setupIpcHandlers() {
   ipcMain.handle("mini-resize-for-snooze", (_event, expanded: boolean) => {
     try {
       if (!miniWindow || miniWindow.isDestroyed()) return { ok: false };
-      const targetHeight = expanded ? 182 : 112;
+      const targetHeight = expanded ? 192 : 118;
       const b = miniWindow.getBounds();
       if (b.height === targetHeight) return { ok: true };
       const delta = targetHeight - b.height;
@@ -2048,12 +2059,12 @@ async function createMiniWindow(options?: { focus?: boolean }) {
 
   const miniIcon = loadAppIcon("window");
   const win = new BrowserWindow({
-    width: 320,
-    height: 112,
-    minWidth: 270,
+    width: 368,
+    height: 118,
+    minWidth: 300,
     minHeight: 96,
-    maxWidth: 420,
-    maxHeight: 210,
+    maxWidth: 440,
+    maxHeight: 220,
     frame: false,
     alwaysOnTop: true,
     skipTaskbar: true,
@@ -2090,7 +2101,7 @@ async function createMiniWindow(options?: { focus?: boolean }) {
       screen.getCursorScreenPoint(),
     );
     const { x, y, width, height } = display.workArea;
-    win.setPosition(x + width - 344, y + height - 144);
+    win.setPosition(x + width - 392, y + height - 148);
     win.setAlwaysOnTop(true, "floating");
     if (focusOnShow) {
       win.show();
@@ -2130,7 +2141,7 @@ function createWindow() {
     title: "lapwork",
     show: false,
     autoHideMenuBar: true,
-    backgroundColor: "#0B0E14",
+    backgroundColor: "#100F0F",
     ...(winIcon ? { icon: winIcon } : {}),
     webPreferences: {
       preload: path.join(app.getAppPath(), "electron", "preload.cjs"),

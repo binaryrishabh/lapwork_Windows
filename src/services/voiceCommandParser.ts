@@ -91,6 +91,22 @@ export type VoiceCommand =
       durationSeconds?: number;
       postponeMinutes?: number;
     }
+  | { type: 'set_daily_goal'; minutes: number }
+  | { type: 'toggle_zen_mode'; enabled: boolean | 'toggle' }
+  | {
+      type: 'idle_nudge_control';
+      action: 'enable' | 'disable' | 'snooze';
+      minutes?: number;
+    }
+  | {
+      type: 'set_tts_voice';
+      voice?:
+        | 'hi-IN-SwaraNeural'
+        | 'hi-IN-MadhurNeural'
+        | 'en-IN-NeerjaNeural'
+        | 'en-IN-PrabhatNeural';
+      language?: 'auto' | 'hindi' | 'english';
+    }
   | { type: 'open_window' }
   | { type: 'hide_window' }
   | { type: 'sleep_voice' }
@@ -876,6 +892,93 @@ export function parseVoiceTranscript(
         target,
       };
     }
+  }
+
+  // Zen Mode control
+  if (/\b(?:zen\s*mode|zen)\b/i.test(remainder)) {
+    if (/\b(?:off|disable|exit|close|band|hatao)\b/i.test(remainder)) {
+      return { type: 'toggle_zen_mode', enabled: false };
+    }
+    if (/\b(?:on|enable|open|enter|start|chalu)\b/i.test(remainder)) {
+      return { type: 'toggle_zen_mode', enabled: true };
+    }
+    if (matchesRelaxedCommand(remainder, ['zen', 'zen mode', 'toggle zen', 'toggle zen mode'], [])) {
+      return { type: 'toggle_zen_mode', enabled: 'toggle' };
+    }
+  }
+
+  // Daily Goal adjustment (15..960m)
+  if (/\b(?:daily\s+goal|study\s+goal|today'?s?\s+goal|goal)\b/i.test(remainder)) {
+    const afterGoal = remainder
+      .replace(/^.*?\b(?:daily\s+goal|study\s+goal|today'?s?\s+goal|goal)\b/i, '')
+      .replace(/^(?:\s+(?:to|is|at|for|ko|set|kar\s+do|rakh\s+do))+/i, '')
+      .replace(/\s+(?:kar\s+do|rakh\s+do|set|hai|please)$/i, '')
+      .trim();
+    const mins = parseSpokenMinutes(afterGoal);
+    if (mins !== null) {
+      return {
+        type: 'set_daily_goal',
+        minutes: Math.min(960, Math.max(15, Math.round(mins))),
+      };
+    }
+  }
+
+  // Idle Nudge enable / disable / snooze (max 120m)
+  if (/\b(?:idle\s+nudge|nudge)\b/i.test(remainder)) {
+    if (/\b(?:off|disable|band|stop)\b/i.test(remainder)) {
+      return { type: 'idle_nudge_control', action: 'disable' };
+    }
+    if (/\b(?:snooze|pause|delay|later|baad)\b/i.test(remainder)) {
+      const durMatch = remainder.match(
+        /\b(\d+|one|two|three|five|ten|fifteen|twenty|thirty|forty\s*five|sixty|ninety)\s*(?:min|mins|minute|minutes|hr|hour|hours)?\b/i,
+      );
+      const mins = (durMatch ? parseSpokenMinutes(durMatch[0]) : null) ?? 30;
+      return {
+        type: 'idle_nudge_control',
+        action: 'snooze',
+        minutes: Math.min(120, Math.max(1, Math.round(mins))),
+      };
+    }
+    if (/\b(?:on|enable|chalu|start)\b/i.test(remainder)) {
+      return { type: 'idle_nudge_control', action: 'enable' };
+    }
+  }
+
+  // TTS Voice / Language switching
+  if (
+    /\b(?:swara|madhur|neerja|prabhat|male\s+voice|female\s+voice|hindi\s+voice|english\s+voice|hindi\s+reply|english\s+reply|auto\s+reply\s+language)\b/i.test(
+      remainder,
+    )
+  ) {
+    let voice:
+      | 'hi-IN-SwaraNeural'
+      | 'hi-IN-MadhurNeural'
+      | 'en-IN-NeerjaNeural'
+      | 'en-IN-PrabhatNeural'
+      | undefined;
+    let language: 'auto' | 'hindi' | 'english' | undefined;
+    const isEnglish = /\benglish\b/i.test(remainder);
+    const isMale = /\bmale\b/i.test(remainder);
+    const isFemale = /\bfemale\b/i.test(remainder);
+
+    if (/\bmadhur\b/i.test(remainder)) voice = 'hi-IN-MadhurNeural';
+    else if (/\bswara\b/i.test(remainder)) voice = 'hi-IN-SwaraNeural';
+    else if (/\bneerja\b/i.test(remainder)) voice = 'en-IN-NeerjaNeural';
+    else if (/\bprabhat\b/i.test(remainder)) voice = 'en-IN-PrabhatNeural';
+    else if (isMale) voice = isEnglish ? 'en-IN-PrabhatNeural' : 'hi-IN-MadhurNeural';
+    else if (isFemale) voice = isEnglish ? 'en-IN-NeerjaNeural' : 'hi-IN-SwaraNeural';
+    else if (isEnglish) voice = 'en-IN-NeerjaNeural';
+    else if (/\bhindi\s+voice\b/i.test(remainder)) voice = 'hi-IN-SwaraNeural';
+
+    if (/\bhindi\s+reply\b/i.test(remainder)) language = 'hindi';
+    else if (/\benglish\s+reply\b/i.test(remainder)) language = 'english';
+    else if (/\bauto\b/i.test(remainder)) language = 'auto';
+
+    return {
+      type: 'set_tts_voice',
+      ...(voice ? { voice } : {}),
+      ...(language ? { language } : {}),
+    };
   }
 
   // App-wide Navigation

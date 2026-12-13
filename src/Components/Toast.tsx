@@ -90,7 +90,7 @@ const ToastContainer: React.FC = () => {
           {toast.type === 'success' && (
             <IconCheck
               size={14}
-              style={{ color: 'var(--accent-running)', flexShrink: 0 }}
+              style={{ color: 'var(--accent-success)', flexShrink: 0 }}
             />
           )}
           {toast.type === 'error' && (

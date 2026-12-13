@@ -606,6 +606,93 @@ function parseSingleActionObject(
         ...(postponeMinutes !== undefined ? { postponeMinutes } : {}),
       });
     }
+    case 'set_daily_goal': {
+      let mins: number | null = null;
+      if (typeof obj.minutes === 'number' && Number.isFinite(obj.minutes)) {
+        mins = Math.round(obj.minutes);
+      } else if (typeof obj.hours === 'number' && Number.isFinite(obj.hours)) {
+        mins = Math.round(obj.hours * 60);
+      }
+      if (mins === null || mins <= 0) {
+        return {
+          type: 'ignored',
+          reason: 'unrecognized',
+          raw: transcript || rawJson,
+          ...(transcript ? { transcript } : {}),
+        };
+      }
+      return attachTranscript({
+        type: 'set_daily_goal',
+        minutes: Math.min(960, Math.max(15, mins)),
+      });
+    }
+    case 'toggle_zen_mode': {
+      const enabled: boolean | 'toggle' =
+        obj.enabled === true || obj.enabled === 'true'
+          ? true
+          : obj.enabled === false || obj.enabled === 'false'
+            ? false
+            : 'toggle';
+      return attachTranscript({ type: 'toggle_zen_mode', enabled });
+    }
+    case 'idle_nudge_control': {
+      const actRaw = String(obj.action || '')
+        .trim()
+        .toLowerCase();
+      if (actRaw !== 'enable' && actRaw !== 'disable' && actRaw !== 'snooze') {
+        return {
+          type: 'ignored',
+          reason: 'unrecognized',
+          raw: transcript || rawJson,
+          ...(transcript ? { transcript } : {}),
+        };
+      }
+      const mins =
+        typeof obj.minutes === 'number' && Number.isFinite(obj.minutes)
+          ? Math.min(120, Math.max(1, Math.round(obj.minutes)))
+          : undefined;
+      return attachTranscript({
+        type: 'idle_nudge_control',
+        action: actRaw,
+        ...(actRaw === 'snooze' ? { minutes: mins ?? 30 } : {}),
+      });
+    }
+    case 'set_tts_voice': {
+      const rawVoice = String(obj.voice || '').trim();
+      const validVoices = new Set([
+        'hi-IN-SwaraNeural',
+        'hi-IN-MadhurNeural',
+        'en-IN-NeerjaNeural',
+        'en-IN-PrabhatNeural',
+      ]);
+      const voice = validVoices.has(rawVoice)
+        ? (rawVoice as
+            | 'hi-IN-SwaraNeural'
+            | 'hi-IN-MadhurNeural'
+            | 'en-IN-NeerjaNeural'
+            | 'en-IN-PrabhatNeural')
+        : undefined;
+      const rawLang = String(obj.language || '')
+        .trim()
+        .toLowerCase();
+      const language =
+        rawLang === 'auto' || rawLang === 'hindi' || rawLang === 'english'
+          ? rawLang
+          : undefined;
+      if (!voice && !language) {
+        return {
+          type: 'ignored',
+          reason: 'unrecognized',
+          raw: transcript || rawJson,
+          ...(transcript ? { transcript } : {}),
+        };
+      }
+      return attachTranscript({
+        type: 'set_tts_voice',
+        ...(voice ? { voice } : {}),
+        ...(language ? { language } : {}),
+      });
+    }
     case 'open_window':
       return attachTranscript({ type: 'open_window' });
     case 'hide_window':

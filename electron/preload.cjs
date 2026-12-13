@@ -143,6 +143,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.invoke("voice:test-gemini-key", options),
   voiceGeminiInterpret: (req) =>
     ipcRenderer.invoke("voice:gemini-interpret", req),
+  synthesizeNeuralTts: (req) => ipcRenderer.invoke("tts:synthesize-neural", req),
 
   presenceGetModelStatus: () =>
     ipcRenderer.invoke("presence:get-model-status"),

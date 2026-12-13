@@ -1,162 +1,189 @@
 /* ==========================================================================
-   LAPWORK v3 — "OBSIDIAN FOCUS" & "WARM PAPER" DESIGN SYSTEM
-   Distraction-free Linear / Raycast / Apple Clock Studio aesthetic
+   LAPWORK v3.7 — FLEXOKI WARM INK & PAPER × LINEAR MATTE CRAFT
+   Zero glassmorphism, zero gradients, zero neon glows — pure editorial clarity
    ========================================================================== */
 
-:root {
-  /* Surfaces — Quiet Precision Studio (Obsidian-Slate Dark) */
-  --bg-canvas: #0B0E14;
-  --bg-rail: #090C11;
-  --bg-card: #121722;
-  --bg-surface: #171D2B;
-  --bg-elevated: #1C2333;
-  --bg-hover: rgba(255, 255, 255, 0.05);
-  --bg-active: rgba(255, 255, 255, 0.08);
-  --bg-overlay: rgba(5, 8, 13, 0.74);
+:root,
+:root[data-theme="dark"] {
+  /* Flexoki Dark ("Warm Ink Matte") */
+  --bg-canvas: #100F0F;
+  --bg-surface: #1C1B1A;
+  --bg-surface-hover: #282726;
+  --bg-surface-strong: #343331;
+  --bg-overlay: rgba(16, 15, 15, 0.78);
 
-  /* Hairlines & Surfaces */
-  --border-hairline: rgba(255, 255, 255, 0.07);
-  --border-strong: rgba(255, 255, 255, 0.14);
-  --border-specular: rgba(255, 255, 255, 0.065);
-  --glass-bg: rgba(18, 23, 34, 0.96);
-  --glass-bg-elevated: rgba(23, 29, 43, 0.98);
+  /* Surface compatibility aliases */
+  --bg-rail: var(--bg-surface);
+  --bg-card: var(--bg-surface);
+  --bg-elevated: var(--bg-surface-hover);
+  --bg-hover: var(--bg-surface-hover);
+  --bg-active: var(--bg-surface-strong);
 
-  /* Chronograph Dial */
-  --dial-face-top: rgba(255, 255, 255, 0.022);
-  --dial-face-edge: rgba(0, 0, 0, 0.26);
-  --dial-track: rgba(255, 255, 255, 0.065);
-  --dial-tick: rgba(255, 255, 255, 0.14);
-  --dial-tick-major: rgba(255, 255, 255, 0.34);
+  /* Borders & Dividers */
+  --border-subtle: #282726;
+  --border-default: #343331;
+  --border-strong: #403E3C;
+  --border-hairline: var(--border-subtle);
 
-  /* Text */
-  --text-primary: #F3F6FA;
-  --text-secondary: #B4BED0;
-  --text-muted: #7E8A9E;
+  /* Ink Hierarchy */
+  --text-primary: #CECDC3;
+  --text-secondary: #878580;
+  --text-tertiary: #575653;
+  --text-muted: var(--text-secondary);
 
-  /* State Accents */
-  --accent-idle: #94A3B8;
-  --accent-idle-soft: rgba(148, 163, 184, 0.12);
-  --accent-running: #10B981;
-  --accent-running-hover: #059669;
-  --accent-running-soft: rgba(16, 185, 129, 0.13);
-  --accent-paused: #F59E0B;
-  --accent-paused-soft: rgba(245, 158, 11, 0.13);
-  --accent-danger: #F43F5E;
-  --accent-danger-soft: rgba(244, 63, 94, 0.13);
-  --accent-primary: #6366F1;
-  --accent-primary-hover: #4F46E5;
-  --accent-primary-soft: rgba(99, 102, 241, 0.14);
+  /* Accents (Muted Matte Flexoki 400) */
+  --accent-primary: #4385BE;
+  --accent-primary-hover: #66A0C8;
+  --accent-primary-soft: rgba(67, 133, 190, 0.14);
+  --accent-on-primary: #100F0F;
 
-  /* Contribution & Chart Ramp */
-  --graph-0: rgba(255, 255, 255, 0.05);
-  --graph-1: rgba(16, 185, 129, 0.24);
-  --graph-2: rgba(16, 185, 129, 0.44);
-  --graph-3: rgba(16, 185, 129, 0.70);
-  --graph-4: #10B981;
+  --accent-break: #3AA99F;
+  --accent-break-soft: rgba(58, 169, 159, 0.14);
+  --accent-overtime: #DA702C;
+  --accent-overtime-soft: rgba(218, 112, 44, 0.14);
+  --accent-success: #879A39;
+  --accent-success-soft: rgba(135, 154, 57, 0.14);
+  --accent-danger: #D14D41;
+  --accent-danger-soft: rgba(209, 77, 65, 0.14);
+
+  /* State semantic aliases */
+  --accent-idle: var(--text-secondary);
+  --accent-idle-soft: rgba(135, 133, 128, 0.12);
+  --accent-running: var(--accent-primary);
+  --accent-running-hover: var(--accent-primary-hover);
+  --accent-running-soft: var(--accent-primary-soft);
+  --accent-paused: var(--accent-overtime);
+  --accent-paused-soft: var(--accent-overtime-soft);
+  --running-border: rgba(67, 133, 190, 0.42);
+  --danger-border: rgba(209, 77, 65, 0.42);
+
+  /* Dial tokens */
+  --dial-track: var(--border-default);
+  --dial-tick: var(--border-subtle);
+  --dial-tick-major: var(--border-strong);
+
+  /* Heatmap ramp (Flexoki Matte Cobalt) */
+  --graph-0: #1C1B1A;
+  --graph-1: rgba(67, 133, 190, 0.22);
+  --graph-2: rgba(67, 133, 190, 0.44);
+  --graph-3: rgba(67, 133, 190, 0.70);
+  --graph-4: #4385BE;
 
   /* Typography */
-  --font-sans: 'Inter', 'Segoe UI Variable Text', 'Segoe UI', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-mono: 'JetBrains Mono', 'Cascadia Code', 'Consolas', 'SF Mono', monospace;
+  --font-sans: 'IBM Plex Sans', 'Plus Jakarta Sans', 'Segoe UI Variable Text', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Mono', 'SF Mono', Consolas, monospace;
 
-  /* Radii */
+  /* Architectural Radii */
   --radius-sm: 6px;
-  --radius-control: 10px;
-  --radius-card: 14px;
-  --radius-lg: 18px;
+  --radius-control: 8px;
+  --radius-card: 12px;
+  --radius-lg: 12px;
   --radius-pill: 999px;
 
-  /* Shadows */
-  --shadow-card: 0 1px 0 var(--border-specular) inset, 0 8px 24px rgba(0, 0, 0, 0.26);
-  --shadow-popover: 0 1px 0 var(--border-specular) inset, 0 18px 40px rgba(0, 0, 0, 0.48), 0 0 0 1px var(--border-strong);
+  /* Elevation — strictly for popovers/modals, zero shadows on resting cards */
+  --shadow-card: none;
+  --shadow-popover: 0 8px 24px rgba(0, 0, 0, 0.36);
 
   /* Motion */
   --ease-ui: cubic-bezier(0.2, 0.8, 0.2, 1);
-  --duration-fast: 150ms;
-  --duration-mid: 210ms;
+  --duration-fast: 140ms;
+  --duration-mid: 200ms;
 
-  /* Subject Tokens (Dark Muted) */
-  --subj-em-fg: #93C5FD; --subj-em-bg: rgba(59, 130, 246, 0.14);
-  --subj-dm-fg: #C4B5FD; --subj-dm-bg: rgba(139, 92, 246, 0.14);
-  --subj-ga-fg: #FCD34D; --subj-ga-bg: rgba(245, 158, 11, 0.14);
-  --subj-c-fg: #67E8F9; --subj-c-bg: rgba(6, 182, 212, 0.14);
-  --subj-ds-fg: #6EE7B7; --subj-ds-bg: rgba(16, 185, 129, 0.14);
-  --subj-algo-fg: #5EEAD4; --subj-algo-bg: rgba(20, 184, 166, 0.14);
-  --subj-dl-fg: #FDBA74; --subj-dl-bg: rgba(249, 115, 22, 0.14);
-  --subj-coa-fg: #FCA5A5; --subj-coa-bg: rgba(239, 68, 68, 0.14);
-  --subj-os-fg: #A5B4FC; --subj-os-bg: rgba(99, 102, 241, 0.16);
-  --subj-dbms-fg: #F9A8D4; --subj-dbms-bg: rgba(236, 72, 153, 0.14);
-  --subj-cn-fg: #7DD3FC; --subj-cn-bg: rgba(14, 165, 233, 0.14);
-  --subj-toc-fg: #D8B4FE; --subj-toc-bg: rgba(168, 85, 247, 0.14);
-  --subj-cd-fg: #FDA4AF; --subj-cd-bg: rgba(244, 63, 94, 0.14);
-  --subj-rev-fg: #BEF264; --subj-rev-bg: rgba(132, 204, 22, 0.14);
-  --subj-general-fg: #CBD5E1; --subj-general-bg: rgba(148, 163, 184, 0.14);
+  /* Restrained Flexoki Subject Tag Tokens (Dark) */
+  --subj-em-fg: #66A0C8; --subj-em-bg: rgba(67, 133, 190, 0.14);
+  --subj-dm-fg: #A699D9; --subj-dm-bg: rgba(139, 126, 200, 0.14);
+  --subj-ga-fg: #D0A215; --subj-ga-bg: rgba(208, 162, 21, 0.14);
+  --subj-c-fg: #5ABDAC; --subj-c-bg: rgba(58, 169, 159, 0.14);
+  --subj-ds-fg: #879A39; --subj-ds-bg: rgba(135, 154, 57, 0.14);
+  --subj-algo-fg: #3AA99F; --subj-algo-bg: rgba(58, 169, 159, 0.14);
+  --subj-dl-fg: #DA702C; --subj-dl-bg: rgba(218, 112, 44, 0.14);
+  --subj-coa-fg: #D14D41; --subj-coa-bg: rgba(209, 77, 65, 0.14);
+  --subj-os-fg: #66A0C8; --subj-os-bg: rgba(67, 133, 190, 0.14);
+  --subj-dbms-fg: #CE5D97; --subj-dbms-bg: rgba(206, 93, 151, 0.14);
+  --subj-cn-fg: #4385BE; --subj-cn-bg: rgba(67, 133, 190, 0.14);
+  --subj-toc-fg: #8B7EC8; --subj-toc-bg: rgba(139, 126, 200, 0.14);
+  --subj-cd-fg: #D14D41; --subj-cd-bg: rgba(209, 77, 65, 0.14);
+  --subj-rev-fg: #879A39; --subj-rev-bg: rgba(135, 154, 57, 0.14);
+  --subj-general-fg: #CECDC3; --subj-general-bg: #282726;
 }
 
-/* ── Crisp Daylight (Light Mode) ─────────────────────────────────────────── */
+/* ── Warm Paper Editorial (Flexoki Light) ────────────────────────────────── */
 :root[data-theme="light"] {
-  --bg-canvas: #F7F8FB;
-  --bg-rail: #F1F3F8;
-  --bg-card: #FFFFFF;
-  --bg-surface: #EFF2F7;
-  --bg-elevated: #FFFFFF;
-  --bg-hover: rgba(15, 23, 42, 0.045);
-  --bg-active: rgba(15, 23, 42, 0.075);
-  --bg-overlay: rgba(15, 23, 42, 0.36);
+  --bg-canvas: #FFFCF0;
+  --bg-surface: #F2F0E5;
+  --bg-surface-hover: #E6E4D9;
+  --bg-surface-strong: #DAD8CE;
+  --bg-overlay: rgba(16, 15, 15, 0.34);
 
-  --border-hairline: rgba(15, 23, 42, 0.085);
-  --border-strong: rgba(15, 23, 42, 0.16);
-  --border-specular: rgba(255, 255, 255, 0.94);
-  --glass-bg: rgba(255, 255, 255, 0.97);
-  --glass-bg-elevated: rgba(255, 255, 255, 0.99);
+  --bg-rail: var(--bg-surface);
+  --bg-card: var(--bg-surface);
+  --bg-elevated: #FFFCF0;
+  --bg-hover: var(--bg-surface-hover);
+  --bg-active: var(--bg-surface-strong);
 
-  --dial-face-top: rgba(255, 255, 255, 0.94);
-  --dial-face-edge: rgba(239, 242, 247, 0.8);
-  --dial-track: rgba(15, 23, 42, 0.07);
-  --dial-tick: rgba(15, 23, 42, 0.13);
-  --dial-tick-major: rgba(15, 23, 42, 0.32);
+  --border-subtle: #E6E4D9;
+  --border-default: #DAD8CE;
+  --border-strong: #CECDC3;
+  --border-hairline: var(--border-subtle);
 
-  --text-primary: #0F172A;
-  --text-secondary: #475569;
-  --text-muted: #64748B;
+  --text-primary: #100F0F;
+  --text-secondary: #6F6E69;
+  --text-tertiary: #878580;
+  --text-muted: var(--text-secondary);
 
-  --accent-idle: #64748B;
-  --accent-idle-soft: rgba(100, 116, 139, 0.10);
-  --accent-running: #059669;
-  --accent-running-hover: #047857;
-  --accent-running-soft: rgba(5, 150, 105, 0.11);
-  --accent-paused: #D97706;
-  --accent-paused-soft: rgba(217, 119, 6, 0.11);
-  --accent-danger: #E11D48;
-  --accent-danger-soft: rgba(225, 29, 72, 0.10);
-  --accent-primary: #4F46E5;
-  --accent-primary-hover: #4338CA;
-  --accent-primary-soft: rgba(79, 70, 229, 0.10);
+  --accent-primary: #205EA6;
+  --accent-primary-hover: #1A4F8C;
+  --accent-primary-soft: rgba(32, 94, 166, 0.10);
+  --accent-on-primary: #FFFCF0;
 
-  --graph-0: #EBEDF0;
-  --graph-1: rgba(5, 150, 105, 0.25);
-  --graph-2: rgba(5, 150, 105, 0.45);
-  --graph-3: rgba(5, 150, 105, 0.72);
-  --graph-4: #059669;
+  --accent-break: #24837B;
+  --accent-break-soft: rgba(36, 131, 123, 0.10);
+  --accent-overtime: #BC5215;
+  --accent-overtime-soft: rgba(188, 82, 21, 0.10);
+  --accent-success: #66800B;
+  --accent-success-soft: rgba(102, 128, 11, 0.10);
+  --accent-danger: #AF3029;
+  --accent-danger-soft: rgba(175, 48, 41, 0.10);
 
-  --shadow-card: 0 1px 0 var(--border-specular) inset, 0 2px 6px rgba(17, 24, 39, 0.04), 0 10px 26px rgba(17, 24, 39, 0.05);
-  --shadow-popover: 0 1px 0 var(--border-specular) inset, 0 16px 38px rgba(17, 24, 39, 0.14), 0 0 0 1px var(--border-hairline);
+  --accent-idle: var(--text-secondary);
+  --accent-idle-soft: rgba(111, 110, 105, 0.10);
+  --accent-running: var(--accent-primary);
+  --accent-running-hover: var(--accent-primary-hover);
+  --accent-running-soft: var(--accent-primary-soft);
+  --accent-paused: var(--accent-overtime);
+  --accent-paused-soft: var(--accent-overtime-soft);
+  --running-border: rgba(32, 94, 166, 0.35);
+  --danger-border: rgba(175, 48, 41, 0.35);
 
-  /* Subject Tokens (Light Restrained) */
-  --subj-em-fg: #1D4ED8; --subj-em-bg: rgba(59, 130, 246, 0.10);
-  --subj-dm-fg: #6D28D9; --subj-dm-bg: rgba(139, 92, 246, 0.10);
-  --subj-ga-fg: #B45309; --subj-ga-bg: rgba(245, 158, 11, 0.12);
-  --subj-c-fg: #0E7490; --subj-c-bg: rgba(6, 182, 212, 0.11);
-  --subj-ds-fg: #047857; --subj-ds-bg: rgba(16, 185, 129, 0.11);
-  --subj-algo-fg: #0F766E; --subj-algo-bg: rgba(20, 184, 166, 0.11);
-  --subj-dl-fg: #C2410C; --subj-dl-bg: rgba(249, 115, 22, 0.11);
-  --subj-coa-fg: #B91C1C; --subj-coa-bg: rgba(239, 68, 68, 0.10);
-  --subj-os-fg: #4338CA; --subj-os-bg: rgba(99, 102, 241, 0.11);
-  --subj-dbms-fg: #BE185D; --subj-dbms-bg: rgba(236, 72, 153, 0.10);
-  --subj-cn-fg: #0369A1; --subj-cn-bg: rgba(14, 165, 233, 0.10);
-  --subj-toc-fg: #7E22CE; --subj-toc-bg: rgba(168, 85, 247, 0.10);
-  --subj-cd-fg: #BE123C; --subj-cd-bg: rgba(244, 63, 94, 0.10);
-  --subj-rev-fg: #4D7C0F; --subj-rev-bg: rgba(132, 204, 22, 0.13);
-  --subj-general-fg: #475569; --subj-general-bg: rgba(100, 116, 139, 0.11);
+  --dial-track: var(--border-default);
+  --dial-tick: var(--border-subtle);
+  --dial-tick-major: var(--border-strong);
+
+  --graph-0: #F2F0E5;
+  --graph-1: rgba(32, 94, 166, 0.22);
+  --graph-2: rgba(32, 94, 166, 0.44);
+  --graph-3: rgba(32, 94, 166, 0.72);
+  --graph-4: #205EA6;
+
+  --shadow-card: none;
+  --shadow-popover: 0 8px 24px rgba(16, 15, 15, 0.08);
+
+  /* Restrained Flexoki Subject Tag Tokens (Light) */
+  --subj-em-fg: #205EA6; --subj-em-bg: rgba(32, 94, 166, 0.10);
+  --subj-dm-fg: #5E409D; --subj-dm-bg: rgba(94, 64, 157, 0.10);
+  --subj-ga-fg: #AD8301; --subj-ga-bg: rgba(173, 131, 1, 0.11);
+  --subj-c-fg: #24837B; --subj-c-bg: rgba(36, 131, 123, 0.10);
+  --subj-ds-fg: #66800B; --subj-ds-bg: rgba(102, 128, 11, 0.10);
+  --subj-algo-fg: #24837B; --subj-algo-bg: rgba(36, 131, 123, 0.10);
+  --subj-dl-fg: #BC5215; --subj-dl-bg: rgba(188, 82, 21, 0.10);
+  --subj-coa-fg: #AF3029; --subj-coa-bg: rgba(175, 48, 41, 0.10);
+  --subj-os-fg: #205EA6; --subj-os-bg: rgba(32, 94, 166, 0.10);
+  --subj-dbms-fg: #A02F6F; --subj-dbms-bg: rgba(160, 47, 111, 0.10);
+  --subj-cn-fg: #205EA6; --subj-cn-bg: rgba(32, 94, 166, 0.10);
+  --subj-toc-fg: #5E409D; --subj-toc-bg: rgba(94, 64, 157, 0.10);
+  --subj-cd-fg: #AF3029; --subj-cd-bg: rgba(175, 48, 41, 0.10);
+  --subj-rev-fg: #66800B; --subj-rev-bg: rgba(102, 128, 11, 0.11);
+  --subj-general-fg: #100F0F; --subj-general-bg: #E6E4D9;
 }
 
 /* ── Reset & Base ────────────────────────────────────────────────────────── */
@@ -205,9 +232,9 @@ button {
   padding: 3px 9px;
   border-radius: var(--radius-pill);
   font-size: 11.5px;
-  font-weight: 600;
+  font-weight: 500;
   letter-spacing: 0.01em;
-  line-height: 1.4;
+  line-height: 1.35;
   white-space: nowrap;
   color: var(--subj-general-fg);
   background: var(--subj-general-bg);
@@ -248,6 +275,6 @@ button {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--border-strong);
+  background: var(--border-default);
   border-radius: 999px;
 }

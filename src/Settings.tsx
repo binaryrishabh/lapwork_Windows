@@ -36,6 +36,14 @@ import type {
   IdleNudgeLiveStatusPayload,
 } from './types/global';
 import type { VoiceEngineMode } from './services/hybridVoiceController';
+import {
+  NEURAL_TTS_VOICE_OPTIONS,
+  resolveTtsConfigFromSettings,
+  speakFeedback,
+  type NeuralTtsVoiceId,
+  type TtsEngineMode,
+  type TtsReplyLanguage,
+} from './services/ttsService';
 import { formatMs } from './utils/formatTime';
 import { formatVideoLength } from './utils/videoLength';
 import { showToast } from './Components/Toast';
@@ -236,6 +244,18 @@ function Settings() {
   const [ttsEnabled, setTtsEnabled] = useState(
     settings.voice_tts_enabled !== 'false',
   );
+  const [ttsEngine, setTtsEngine] = useState<TtsEngineMode>(
+    () => resolveTtsConfigFromSettings(settings).engine,
+  );
+  const [ttsVoice, setTtsVoice] = useState<NeuralTtsVoiceId>(
+    () => resolveTtsConfigFromSettings(settings).voice,
+  );
+  const [ttsRate, setTtsRate] = useState<number>(
+    () => resolveTtsConfigFromSettings(settings).rate,
+  );
+  const [ttsReplyLang, setTtsReplyLang] = useState<TtsReplyLanguage>(
+    () => resolveTtsConfigFromSettings(settings).replyLanguage,
+  );
   const [selectedMicId, setSelectedMicId] = useState(
     settings.voice_mic_device_id ?? '',
   );
@@ -373,6 +393,11 @@ function Settings() {
     );
     setWakeWord(settings.voice_wake_word ?? 'timer');
     setTtsEnabled(settings.voice_tts_enabled !== 'false');
+    const resolvedTts = resolveTtsConfigFromSettings(settings);
+    setTtsEngine(resolvedTts.engine);
+    setTtsVoice(resolvedTts.voice);
+    setTtsRate(resolvedTts.rate);
+    setTtsReplyLang(resolvedTts.replyLanguage);
     setSelectedMicId(settings.voice_mic_device_id ?? '');
     if (settings.voice_wake_on_startup !== undefined) {
       setWakeStartup(settings.voice_wake_on_startup === 'true');
@@ -627,6 +652,10 @@ function Settings() {
     const cleanWake = wakeWord.trim() || 'timer';
     await setSetting('voice_wake_word', cleanWake);
     await setSetting('voice_tts_enabled', String(ttsEnabled));
+    await setSetting('tts_engine', ttsEngine);
+    await setSetting('tts_voice', ttsVoice);
+    await setSetting('tts_rate', String(ttsRate));
+    await setSetting('tts_reply_language', ttsReplyLang);
     await setSetting('voice_mic_device_id', selectedMicId);
     await setSetting('voice_mic_sensitivity', micSensitivity);
     await setSetting('voice_awake_seconds', awakeSeconds);
@@ -1889,6 +1918,120 @@ function Settings() {
                           }}
                         />
                       </label>
+
+                      {ttsEnabled && !isAndroidNative() && (
+                        <div className="tts-config-group">
+                          <div className="settings-form-row two-col">
+                            <label className="settings-field">
+                              <span>Speech Engine</span>
+                              <select
+                                className="input-field"
+                                value={ttsEngine}
+                                onChange={(e) => {
+                                  const val: TtsEngineMode =
+                                    e.target.value === 'system'
+                                      ? 'system'
+                                      : 'neural';
+                                  setTtsEngine(val);
+                                  void setSetting('tts_engine', val);
+                                }}
+                              >
+                                <option value="neural">
+                                  Indian Neural AI (Warm · Auto Fallback)
+                                </option>
+                                <option value="system">
+                                  System Web Speech (100% Offline)
+                                </option>
+                              </select>
+                            </label>
+
+                            <label className="settings-field">
+                              <span>Reply Language</span>
+                              <select
+                                className="input-field"
+                                value={ttsReplyLang}
+                                onChange={(e) => {
+                                  const v = e.target.value;
+                                  const next: TtsReplyLanguage =
+                                    v === 'hindi' || v === 'english'
+                                      ? v
+                                      : 'auto';
+                                  setTtsReplyLang(next);
+                                  void setSetting('tts_reply_language', next);
+                                }}
+                              >
+                                <option value="auto">Auto (Match Speech)</option>
+                                <option value="hindi">Hindi / Hinglish</option>
+                                <option value="english">English</option>
+                              </select>
+                            </label>
+                          </div>
+
+                          <div className="settings-form-row two-col">
+                            <label className="settings-field">
+                              <span>Indian Neural Voice</span>
+                              <select
+                                className="input-field"
+                                value={ttsVoice}
+                                onChange={(e) => {
+                                  const val = e.target.value as NeuralTtsVoiceId;
+                                  setTtsVoice(val);
+                                  void setSetting('tts_voice', val);
+                                }}
+                              >
+                                {NEURAL_TTS_VOICE_OPTIONS.map((v) => (
+                                  <option key={v.id} value={v.id}>
+                                    {v.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+
+                            <label className="settings-field">
+                              <span>Speech Speed ({ttsRate.toFixed(2)}×)</span>
+                              <div className="tts-rate-row">
+                                <input
+                                  type="range"
+                                  min={0.85}
+                                  max={1.35}
+                                  step={0.05}
+                                  value={ttsRate}
+                                  onChange={(e) => {
+                                    const next = Number(e.target.value);
+                                    setTtsRate(next);
+                                    void setSetting('tts_rate', String(next));
+                                  }}
+                                />
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-surface"
+                                  onClick={() => {
+                                    const sampleText =
+                                      ttsReplyLang === 'english' ||
+                                      ttsVoice.startsWith('en-')
+                                        ? 'Session started. Stay focused.'
+                                        : 'सेशन शुरू हो गया है, पूरा फोकस रखें।';
+                                    speakFeedback(
+                                      sampleText,
+                                      true,
+                                      Date.now(),
+                                      undefined,
+                                      undefined,
+                                      {
+                                        engine: ttsEngine,
+                                        voice: ttsVoice,
+                                        rate: ttsRate,
+                                      },
+                                    );
+                                  }}
+                                >
+                                  Test Voice
+                                </button>
+                              </div>
+                            </label>
+                          </div>
+                        </div>
+                      )}
 
                       {(hasDesktopHybrid || hasDesktopVosk) && (
                         <>

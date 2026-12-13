@@ -1,6 +1,6 @@
 {
   "name": "lapwork",
-  "version": "3.6.0",
+  "version": "3.7.0",
   "description": "lapwork - personal productivity tracker",
   "main": "electron/main.js",
   "type": "commonjs",
@@ -26,6 +26,7 @@
     "@mediapipe/tasks-vision": "^1.4.0",
     "electron-updater": "^6.8.3",
     "firebase": "^13.5.0",
+    "msedge-tts": "^2.1.1",
     "onnxruntime-web": "1.31.0-dev.20260914-8d85527a0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",

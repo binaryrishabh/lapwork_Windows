@@ -42,8 +42,26 @@ function MiniStopwatch() {
   snoozeOpenRef.current = snoozePickerOpen;
 
   useEffect(() => {
+    const syncTheme = () => {
+      try {
+        const stored = localStorage.getItem('lapwork-theme');
+        if (stored === 'light' || stored === 'dark') {
+          document.documentElement.setAttribute('data-theme', stored);
+        }
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener('storage', syncTheme);
+    window.addEventListener('focus', syncTheme);
+
     const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
-    if (!api) return;
+    if (!api) {
+      return () => {
+        window.removeEventListener('storage', syncTheme);
+        window.removeEventListener('focus', syncTheme);
+      };
+    }
 
     api.onWindowBlur(() => setIsFocused(false));
     api.onWindowFocus(() => setIsFocused(true));
@@ -121,6 +139,8 @@ function MiniStopwatch() {
     }
 
     return () => {
+      window.removeEventListener('storage', syncTheme);
+      window.removeEventListener('focus', syncTheme);
       api.removeWindowBlurListener();
       api.removeWindowFocusListener();
       api.removeStopwatchStateListener();
@@ -401,9 +421,22 @@ function MiniStopwatch() {
         ? formatMmSs(Math.ceil(Math.max(0, (snapshot.targetMs || 0) - displayMs) / 1000))
         : formatClock(displayMs);
 
+  const pillPhaseClass = snapshot.onBreak
+    ? 'state-break'
+    : isPomodoroOvertime
+      ? 'state-overtime'
+      : `state-${snapshot.status}`;
+  const dotPhaseClass = snapshot.onBreak
+    ? snapshot.status === 'paused'
+      ? 'state-paused'
+      : 'state-break'
+    : isPomodoroOvertime
+      ? 'state-overtime'
+      : `state-${snapshot.status}`;
+
   return (
     <div
-      className={`mini-pill state-${snapshot.status} ${
+      className={`mini-pill ${pillPhaseClass} ${
         isFocused ? 'focused' : 'unfocused'
       }${isVoiceAwake ? ' voice-awake' : ''}`}
       onMouseDown={() => window.electronAPI?.focusMiniWindow()}
@@ -440,15 +473,16 @@ function MiniStopwatch() {
             aria-label="Minimize to Taskbar"
             onClick={() => void window.electronAPI?.minimizeMiniToTaskbar()}
           >
-            <IconMinus size={12} />
+            <IconMinus size={13} />
           </button>
           <button
             type="button"
             className="mini-win-btn"
             title="Expand to main window (F)"
+            aria-label="Expand to full window"
             onClick={() => void window.electronAPI?.restoreMainWindow()}
           >
-            <IconMaximize size={12} />
+            <IconMaximize size={13} />
           </button>
           <button
             type="button"
@@ -458,6 +492,7 @@ function MiniStopwatch() {
                 ? 'Quit lapwork'
                 : 'Restore & prompt before quit'
             }
+            aria-label="Close mini timer"
             onClick={() => {
               if (snapshot.status === 'idle' && displayMs < 1000) {
                 void window.electronAPI?.confirmQuit();
@@ -466,15 +501,15 @@ function MiniStopwatch() {
               }
             }}
           >
-            <IconX size={12} />
+            <IconX size={13} />
           </button>
         </div>
       </div>
 
-      {/* Bottom Clock & Controls */}
+      {/* Bottom Clock & Clean Action Row */}
       <div className="mini-bottom-row">
         <div className="mini-clock-group">
-          <span className={`mini-status-dot state-${snapshot.status}`} />
+          <span className={`mini-status-dot ${dotPhaseClass}`} />
           {showVoiceDot && (
             <span
               className="mini-voice-dot"
@@ -484,13 +519,13 @@ function MiniStopwatch() {
           )}
           <span className="mini-clock mono">{formattedMiniClock}</span>
           {!snapshot.onBreak && isPomodoroOvertime && (
-            <span className="mini-adj-tag mono" title="Flow-State Overtime">
+            <span className="mini-adj-tag overtime mono" title="Flow-State Overtime">
               OT
             </span>
           )}
           {isVoiceAwake && (
             <span className="mini-awake-pill" title="Awake — speak command">
-              Listening...
+              Awake
             </span>
           )}
           {snapshot.subtractedMs !== 0 && (
@@ -509,35 +544,25 @@ function MiniStopwatch() {
             type="button"
             className={`mini-action-btn primary state-${snapshot.status}`}
             title={snapshot.status === 'running' ? 'Pause (Space)' : 'Start / Resume (Space)'}
+            aria-label={snapshot.status === 'running' ? 'Pause' : 'Start or Resume'}
             onClick={() => window.electronAPI?.sendStopwatchCommand('toggle')}
           >
             {snapshot.status === 'running' ? (
-              <IconPause size={13} />
+              <IconPause size={14} />
             ) : (
-              <IconPlay size={13} />
+              <IconPlay size={14} />
             )}
-          </button>
-
-          <button
-            type="button"
-            className="mini-action-btn mono"
-            title="Subtract 15 minutes"
-            disabled={!canActOnElapsed}
-            onClick={() =>
-              window.electronAPI?.sendStopwatchCommand('subtract-15')
-            }
-          >
-            −15m
           </button>
 
           <button
             type="button"
             className="mini-action-btn save"
             title="Save & Reset (Ctrl+S)"
+            aria-label="Save session"
             disabled={!canActOnElapsed}
             onClick={() => window.electronAPI?.sendStopwatchCommand('save')}
           >
-            <IconSave size={13} />
+            <IconSave size={14} />
           </button>
         </div>
       </div>

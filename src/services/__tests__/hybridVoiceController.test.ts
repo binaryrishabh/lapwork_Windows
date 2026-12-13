@@ -1693,4 +1693,156 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
     await useStudyStore.getState().setMicroBreakConfig({ enabled: false });
     useStudyStore.setState({ voiceStatus: 'off', voiceWakeStage: 'off' });
   });
+
+  test('Step 20: daily goal, zen mode, idle nudge, tts voice & Hindi reply parity respect Standby lock', async () => {
+    // 1. Offline parser + bounds checks
+    expect(parseVoiceTranscript('timer daily goal 6 hours', 'timer')).toEqual({
+      type: 'set_daily_goal',
+      minutes: 360,
+    });
+    expect(parseVoiceTranscript('timer zen mode on', 'timer')).toEqual({
+      type: 'toggle_zen_mode',
+      enabled: true,
+    });
+    expect(
+      parseVoiceTranscript('timer snooze idle nudge 999 minutes', 'timer'),
+    ).toEqual({
+      type: 'idle_nudge_control',
+      action: 'snooze',
+      minutes: 120,
+    });
+    expect(
+      parseVoiceTranscript('timer use madhur hindi voice', 'timer'),
+    ).toEqual({
+      type: 'set_tts_voice',
+      voice: 'hi-IN-MadhurNeural',
+    });
+
+    // 2. Strict Standby wake-word lock rejects Step 20 intents without wake word
+    expect(
+      filterCommandsForStandbyWake(
+        [
+          { type: 'set_daily_goal', minutes: 360 },
+          { type: 'toggle_zen_mode', enabled: true },
+          { type: 'idle_nudge_control', action: 'disable' },
+          { type: 'set_tts_voice', voice: 'hi-IN-MadhurNeural' },
+        ],
+        'daily goal 6 hours zen mode on idle nudge disable switch to madhur voice',
+        'timer',
+      ),
+    ).toEqual({
+      allowed: false,
+      blockedReason: 'no-wake-word',
+      commands: [
+        {
+          type: 'ignored',
+          reason: 'no-wake-word',
+          raw: 'daily goal 6 hours zen mode on idle nudge disable switch to madhur voice',
+        },
+      ],
+    });
+
+    expect(
+      filterCommandsForStandbyWake(
+        [{ type: 'toggle_zen_mode', enabled: true }],
+        'timer zen mode on',
+        'timer',
+      ),
+    ).toEqual({
+      allowed: true,
+      commands: [{ type: 'toggle_zen_mode', enabled: true }],
+    });
+
+    // 3. Gemini multi-action JSON parsing + snooze clamping
+    const parsedStep20 = parseGeminiVoiceActions(
+      '{"transcript":"aaj ka goal 6 ghante karo aur zen mode chalu karo","actions":[{"intent":"set_daily_goal","hours":6},{"intent":"toggle_zen_mode","enabled":true},{"intent":"idle_nudge_control","action":"snooze","minutes":200},{"intent":"set_tts_voice","voice":"hi-IN-MadhurNeural","language":"hindi"}]}',
+      [],
+    );
+    expect(parsedStep20.actions).toEqual([
+      {
+        type: 'set_daily_goal',
+        minutes: 360,
+        transcript: 'aaj ka goal 6 ghante karo aur zen mode chalu karo',
+      },
+      {
+        type: 'toggle_zen_mode',
+        enabled: true,
+        transcript: 'aaj ka goal 6 ghante karo aur zen mode chalu karo',
+      },
+      {
+        type: 'idle_nudge_control',
+        action: 'snooze',
+        minutes: 120,
+        transcript: 'aaj ka goal 6 ghante karo aur zen mode chalu karo',
+      },
+      {
+        type: 'set_tts_voice',
+        voice: 'hi-IN-MadhurNeural',
+        language: 'hindi',
+        transcript: 'aaj ka goal 6 ghante karo aur zen mode chalu karo',
+      },
+    ]);
+
+    // 4. End-to-end store execution + Hindi reply formatting
+    setPlatformAdapter(webFallbackAdapter);
+    await useStudyStore.getState().hydrate();
+    await useStudyStore.getState().resetTimer();
+    await useStudyStore.getState().setSetting('voice_tts_enabled', 'false');
+    await useStudyStore.getState().setSetting('tts_reply_language', 'auto');
+    useStudyStore.setState({ voiceStatus: 'listening', voiceWakeStage: 'awake' });
+
+    const t0 = Date.now() - 60_000;
+    const goalRes = await executeVoiceCommand(
+      { type: 'set_daily_goal', minutes: 360 },
+      useStudyStore.getState(),
+      {
+        ttsEnabled: false,
+        ignoreEchoSuppression: true,
+        nowMs: t0,
+        sourceTranscript: 'aaj ka goal 6 ghante kar do',
+      },
+    );
+    expect(goalRes.executed).toBe(true);
+    expect(goalRes.feedbackText).toBe('आज का गोल 6 घंटे कर दिया।');
+
+    const zenRes = await executeVoiceCommand(
+      { type: 'toggle_zen_mode', enabled: true },
+      useStudyStore.getState(),
+      {
+        ttsEnabled: false,
+        ignoreEchoSuppression: true,
+        nowMs: t0 + 1000,
+        sourceTranscript: 'zen mode chalu karo',
+      },
+    );
+    expect(zenRes.executed).toBe(true);
+    expect(zenRes.feedbackText).toBe('ज़ेन मोड ऑन।');
+    expect(useStudyStore.getState().zenMode).toBe(true);
+
+    const ttsRes = await executeVoiceCommand(
+      {
+        type: 'set_tts_voice',
+        voice: 'hi-IN-MadhurNeural',
+        language: 'hindi',
+      },
+      useStudyStore.getState(),
+      {
+        ttsEnabled: false,
+        ignoreEchoSuppression: true,
+        nowMs: t0 + 2000,
+        sourceTranscript: 'switch to madhur hindi voice',
+      },
+    );
+    expect(ttsRes.executed).toBe(true);
+    expect(useStudyStore.getState().settings.tts_voice).toBe(
+      'hi-IN-MadhurNeural',
+    );
+    expect(useStudyStore.getState().settings.tts_reply_language).toBe('hindi');
+
+    // Cleanup cleanly
+    useStudyStore.getState().setZenMode(false);
+    await useStudyStore.getState().setSetting('tts_reply_language', 'auto');
+    await useStudyStore.getState().setSetting('tts_voice', 'hi-IN-SwaraNeural');
+    useStudyStore.setState({ voiceStatus: 'off', voiceWakeStage: 'off' });
+  });
 });

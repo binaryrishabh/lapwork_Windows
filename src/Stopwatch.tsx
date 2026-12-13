@@ -375,7 +375,8 @@ function Stopwatch() {
   const [pomCustomRounds, setPomCustomRounds] = useState(() =>
     String(pomodoroConfig.roundsBeforeLong),
   );
-  const [zenMode, setZenMode] = useState(false);
+  const zenMode = useStudyStore((s) => s.zenMode);
+  const setZenMode = useStudyStore((s) => s.setZenMode);
   const [zenControlsVisible, setZenControlsVisible] = useState(false);
   const [showHeardStrip, setShowHeardStrip] = useState(false);
 
@@ -648,7 +649,7 @@ function Stopwatch() {
         !e.altKey
       ) {
         e.preventDefault();
-        setZenMode((v) => !v);
+        setZenMode('toggle');
         return;
       }
 
@@ -734,7 +735,7 @@ function Stopwatch() {
         zenMode ? (zenControlsVisible ? 'zen-active zen-revealed' : 'zen-active') : ''
       }`}
     >
-      {/* Left 62% — Living Atmospheric Chronograph Stage */}
+      {/* Centered Editorial Sanctuary */}
       <section
         className={`focus-canvas state-${activeTimer.status}`}
         onClick={(e) => {
@@ -750,14 +751,143 @@ function Stopwatch() {
           setZenControlsVisible((v) => !v);
         }}
       >
-        <div className="focus-aurora-stage" aria-hidden="true">
-          <span className="aurora-orb primary" />
-          <span className="aurora-orb secondary" />
-        </div>
-
-        {/* Quiet Top Status Strip */}
+        {/* Quiet Top Utility Row */}
         <header className="focus-topbar">
           <div className="focus-topbar-left">
+            <div className="timer-mode-bar">
+              <div className="timer-mode-strip" role="group" aria-label="Timer pacing mode">
+                <button
+                  type="button"
+                  className={`timer-mode-pill ${timerMode === 'stopwatch' ? 'active' : ''}`}
+                  onClick={() => {
+                    setShowCustomPomodoro(false);
+                    void setTimerModeConfig({ timerMode: 'stopwatch' });
+                  }}
+                >
+                  Stopwatch
+                </button>
+                <button
+                  type="button"
+                  className={`timer-mode-pill ${timerMode === 'pomodoro' ? 'active' : ''}`}
+                  onClick={() => {
+                    void setTimerModeConfig({ timerMode: 'pomodoro' });
+                  }}
+                >
+                  Focus Block
+                </button>
+              </div>
+
+              {timerMode === 'pomodoro' && (
+                <div className="timer-preset-strip" role="group" aria-label="Pomodoro presets">
+                  {POMODORO_PRESET_ORDER.map((presetId) => {
+                    const isSelected = pomodoroConfig.preset === presetId;
+                    const label =
+                      presetId === 'custom'
+                        ? 'Custom'
+                        : POMODORO_PRESETS[presetId].label;
+                    return (
+                      <button
+                        key={presetId}
+                        type="button"
+                        className={`timer-preset-pill ${isSelected ? 'active' : ''}`}
+                        onClick={() => {
+                          if (presetId === 'custom') {
+                            setPomCustomFocus(String(pomodoroConfig.focusMinutes));
+                            setPomCustomShort(String(pomodoroConfig.shortBreakMinutes));
+                            setPomCustomLong(String(pomodoroConfig.longBreakMinutes));
+                            setPomCustomRounds(String(pomodoroConfig.roundsBeforeLong));
+                            setShowCustomPomodoro((v) =>
+                              isSelected ? !v : true,
+                            );
+                            void setTimerModeConfig({
+                              timerMode: 'pomodoro',
+                              preset: 'custom',
+                            });
+                          } else {
+                            setShowCustomPomodoro(false);
+                            void setTimerModeConfig({
+                              timerMode: 'pomodoro',
+                              preset: presetId,
+                            });
+                          }
+                        }}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {showCustomPomodoro && timerMode === 'pomodoro' && (
+                <form
+                  className="pomodoro-custom-popover"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void setTimerModeConfig({
+                      timerMode: 'pomodoro',
+                      preset: 'custom',
+                      focusMinutes: Number(pomCustomFocus),
+                      shortBreakMinutes: Number(pomCustomShort),
+                      longBreakMinutes: Number(pomCustomLong),
+                      roundsBeforeLong: Number(pomCustomRounds),
+                    });
+                    setShowCustomPomodoro(false);
+                  }}
+                >
+                  <label>
+                    <span>Focus (m)</span>
+                    <input
+                      type="number"
+                      min={POMODORO_LIMITS.focusMin}
+                      max={POMODORO_LIMITS.focusMax}
+                      className="input-field mono"
+                      value={pomCustomFocus}
+                      onChange={(e) => setPomCustomFocus(e.target.value)}
+                    />
+                  </label>
+                  <label>
+                    <span>Break (m)</span>
+                    <input
+                      type="number"
+                      min={POMODORO_LIMITS.shortBreakMin}
+                      max={POMODORO_LIMITS.shortBreakMax}
+                      className="input-field mono"
+                      value={pomCustomShort}
+                      onChange={(e) => setPomCustomShort(e.target.value)}
+                    />
+                  </label>
+                  <label>
+                    <span>Long (m)</span>
+                    <input
+                      type="number"
+                      min={POMODORO_LIMITS.longBreakMin}
+                      max={POMODORO_LIMITS.longBreakMax}
+                      className="input-field mono"
+                      value={pomCustomLong}
+                      onChange={(e) => setPomCustomLong(e.target.value)}
+                    />
+                  </label>
+                  <label>
+                    <span>Rounds</span>
+                    <input
+                      type="number"
+                      min={POMODORO_LIMITS.roundsMin}
+                      max={POMODORO_LIMITS.roundsMax}
+                      className="input-field mono"
+                      value={pomCustomRounds}
+                      onChange={(e) => setPomCustomRounds(e.target.value)}
+                    />
+                  </label>
+                  <button type="submit" className="btn btn-sm btn-running">
+                    Apply
+                  </button>
+                </form>
+              )}
+            </div>
+          </div>
+
+          <div className="focus-topbar-right">
             <button
               type="button"
               className={`meta-pill meta-pill-btn voice-pill status-${voiceStatus}${
@@ -803,13 +933,6 @@ function Stopwatch() {
                   : 'Cam Guard'}
               </span>
             )}
-          </div>
-
-          <div className="focus-topbar-right">
-            <div className="today-live-pill mono" title="Saved today + active session">
-              <span className="today-live-label">Today</span>
-              <strong>{formatMs(liveTodayTotalMs, true)}</strong>
-            </div>
 
             {typeof window !== 'undefined' &&
               typeof window.electronAPI?.appToggleMiniWindow === 'function' && (
@@ -818,8 +941,9 @@ function Stopwatch() {
                   className="meta-pill meta-pill-btn"
                   onClick={() => void window.electronAPI.appToggleMiniWindow()}
                   title="Switch to floating Mini Timer (hides main window)"
+                  aria-label="Open Mini Timer"
                 >
-                  <IconPictureInPicture size={13} />
+                  <IconPictureInPicture size={14} />
                   <span>Mini</span>
                 </button>
               )}
@@ -829,11 +953,11 @@ function Stopwatch() {
               className={`meta-pill meta-pill-btn zen-toggle-btn ${
                 zenMode ? 'active' : ''
               }`}
-              onClick={() => setZenMode((v) => !v)}
+              onClick={() => setZenMode('toggle')}
               title={zenMode ? 'Exit Zen Mode (Z)' : 'Zen Focus Mode (Z)'}
               aria-pressed={zenMode}
             >
-              {zenMode ? <IconMinimize size={13} /> : <IconMaximize size={13} />}
+              {zenMode ? <IconMinimize size={14} /> : <IconMaximize size={14} />}
               <span>Zen</span>
             </button>
           </div>
@@ -924,249 +1048,133 @@ function Stopwatch() {
             </div>
           )}
 
-          {/* Lecture Context Bar */}
-          <div className="lecture-context-bar">
-            <SubjectPicker
-              value={selectedSubject}
-              onChange={(code) => void handleSubjectChange(code)}
+          {/* Precision Chronograph Dial */}
+          <div className="focus-dial-stage">
+            <FocusRing
+              status={activeTimer.status}
+              elapsedMs={netElapsedMs}
+              rawElapsedMs={rawElapsedMs}
+              subtractedMs={activeTimer.subtractedMs}
+              liveTodayTotalMs={liveTodayTotalMs}
+              dailyGoalMs={dailyGoalMs}
+              tagMeta={subjectMeta}
+              timerMode={timerMode}
+              pomodoroConfig={pomodoroConfig}
+              pomodoroRoundsCompleted={pomodoroRoundsCompleted}
+              activeBreak={activeBreak}
+              nowMs={nowMs}
             />
-
-            <ChapterPicker
-              subject={selectedSubject}
-              value={activeTimer.chapter ?? null}
-              onChange={(ch) => void setActiveChapter(ch)}
-            />
-
-              <input
-                type="text"
-                className="lecture-title-input"
-                placeholder="What are you focusing on?"
-                value={lectureInput}
-                onChange={(e) => {
-                  const v = e.target.value;
-                  lastTypedTitleRef.current = v;
-                  setLectureInput(v);
-                  scheduleMetaSync(v, selectedSubject, noteInput);
-                }}
-                onBlur={() => void flushPendingMeta()}
-              />
-
-            <div
-              className={`video-length-chip ${
-                videoLengthInput.trim() ? 'has-value' : ''
-              }`}
-              title="Lecture video duration (e.g. 1h 45m, 90m, 1:45)"
-            >
-              <IconVideo size={13} />
-              <input
-                type="text"
-                className="video-length-input mono"
-                placeholder="Video 1h 45m"
-                aria-label="Lecture video length"
-                value={videoLengthInput}
-                onChange={(e) => {
-                  const v = e.target.value;
-                  lastTypedVideoRef.current = v;
-                  setVideoLengthInput(v);
-                }}
-                onBlur={() => void commitVideoLengthInput(videoLengthInput, true)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    void commitVideoLengthInput(videoLengthInput, true);
-                    e.currentTarget.blur();
-                  } else if (e.key === 'Escape') {
-                    const revert = formatVideoLength(
-                      activeTimer.videoDurationSeconds,
-                    );
-                    setVideoLengthInput(revert);
-                    lastTypedVideoRef.current = revert;
-                    e.currentTarget.blur();
-                  }
-                }}
-              />
-              {videoLengthInput.trim() && (
-                <button
-                  type="button"
-                  className="video-length-clear"
-                  aria-label="Clear video length"
-                  title="Clear video length"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => {
-                    setVideoLengthInput('');
-                    lastTypedVideoRef.current = '';
-                    void setActiveVideoDuration(null);
-                  }}
-                >
-                  <IconX size={11} />
-                </button>
-              )}
-            </div>
-
-            <button
-              type="button"
-              className={`note-toggle-btn ${showNoteField ? 'active' : ''}`}
-              onClick={() => setShowNoteField((v) => !v)}
-              title="Toggle session note"
-            >
-              <IconFileText size={14} />
-              <span>Note</span>
-            </button>
           </div>
 
-          {showNoteField && (
-            <div className="lecture-note-bar">
-              <input
-                type="text"
-                className="lecture-note-input"
-                placeholder="Quick session note (key ideas, links, timestamps to review)..."
-                value={noteInput}
-                onChange={(e) => {
-                  const v = e.target.value;
-                  lastTypedNoteRef.current = v;
-                  setNoteInput(v);
-                  scheduleMetaSync(lectureInput, selectedSubject, v);
-                }}
-                onBlur={() => void flushPendingMeta()}
-              />
-            </div>
-          )}
+          {/* Breathable Session Metadata */}
+          <div className="lecture-meta-stack">
+            <input
+              type="text"
+              className="lecture-title-input"
+              placeholder="What are you studying?"
+              value={lectureInput}
+              onChange={(e) => {
+                const v = e.target.value;
+                lastTypedTitleRef.current = v;
+                setLectureInput(v);
+                scheduleMetaSync(v, selectedSubject, noteInput);
+              }}
+              onBlur={() => void flushPendingMeta()}
+            />
 
-          {/* Mode & Pacing Selector (Subtle pill strip) */}
-          <div className="timer-mode-bar">
-            <div className="timer-mode-strip" role="group" aria-label="Timer pacing mode">
-              <button
-                type="button"
-                className={`timer-mode-pill ${timerMode === 'stopwatch' ? 'active' : ''}`}
-                onClick={() => {
-                  setShowCustomPomodoro(false);
-                  void setTimerModeConfig({ timerMode: 'stopwatch' });
-                }}
+            <div className="lecture-meta-controls">
+              <SubjectPicker
+                value={selectedSubject}
+                onChange={(code) => void handleSubjectChange(code)}
+              />
+
+              <ChapterPicker
+                subject={selectedSubject}
+                value={activeTimer.chapter ?? null}
+                onChange={(ch) => void setActiveChapter(ch)}
+              />
+
+              <div
+                className={`video-length-chip ${
+                  videoLengthInput.trim() ? 'has-value' : ''
+                }`}
+                title="Lecture video duration (e.g. 1h 45m, 90m, 1:45)"
               >
-                Stopwatch
-              </button>
-              {POMODORO_PRESET_ORDER.map((presetId) => {
-                const isSelected =
-                  timerMode === 'pomodoro' && pomodoroConfig.preset === presetId;
-                const label =
-                  presetId === 'custom'
-                    ? 'Custom'
-                    : POMODORO_PRESETS[presetId].label;
-                return (
+                <IconVideo size={13} />
+                <input
+                  type="text"
+                  className="video-length-input mono"
+                  placeholder="Video 1h 45m"
+                  aria-label="Lecture video length"
+                  value={videoLengthInput}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    lastTypedVideoRef.current = v;
+                    setVideoLengthInput(v);
+                  }}
+                  onBlur={() => void commitVideoLengthInput(videoLengthInput, true)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void commitVideoLengthInput(videoLengthInput, true);
+                      e.currentTarget.blur();
+                    } else if (e.key === 'Escape') {
+                      const revert = formatVideoLength(
+                        activeTimer.videoDurationSeconds,
+                      );
+                      setVideoLengthInput(revert);
+                      lastTypedVideoRef.current = revert;
+                      e.currentTarget.blur();
+                    }
+                  }}
+                />
+                {videoLengthInput.trim() && (
                   <button
-                    key={presetId}
                     type="button"
-                    className={`timer-mode-pill ${isSelected ? 'active' : ''}`}
+                    className="video-length-clear"
+                    aria-label="Clear video length"
+                    title="Clear video length"
+                    onMouseDown={(e) => e.preventDefault()}
                     onClick={() => {
-                      if (presetId === 'custom') {
-                        setPomCustomFocus(String(pomodoroConfig.focusMinutes));
-                        setPomCustomShort(String(pomodoroConfig.shortBreakMinutes));
-                        setPomCustomLong(String(pomodoroConfig.longBreakMinutes));
-                        setPomCustomRounds(String(pomodoroConfig.roundsBeforeLong));
-                        setShowCustomPomodoro((v) =>
-                          isSelected ? !v : true,
-                        );
-                        void setTimerModeConfig({
-                          timerMode: 'pomodoro',
-                          preset: 'custom',
-                        });
-                      } else {
-                        setShowCustomPomodoro(false);
-                        void setTimerModeConfig({
-                          timerMode: 'pomodoro',
-                          preset: presetId,
-                        });
-                      }
+                      setVideoLengthInput('');
+                      lastTypedVideoRef.current = '';
+                      void setActiveVideoDuration(null);
                     }}
                   >
-                    {label}
+                    <IconX size={11} />
                   </button>
-                );
-              })}
+                )}
+              </div>
+
+              <button
+                type="button"
+                className={`note-toggle-btn ${showNoteField ? 'active' : ''}`}
+                onClick={() => setShowNoteField((v) => !v)}
+                title="Toggle session note"
+              >
+                <IconFileText size={14} />
+                <span>Note</span>
+              </button>
             </div>
 
-            {showCustomPomodoro && (
-              <form
-                className="pomodoro-custom-popover"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void setTimerModeConfig({
-                    timerMode: 'pomodoro',
-                    preset: 'custom',
-                    focusMinutes: Number(pomCustomFocus),
-                    shortBreakMinutes: Number(pomCustomShort),
-                    longBreakMinutes: Number(pomCustomLong),
-                    roundsBeforeLong: Number(pomCustomRounds),
-                  });
-                  setShowCustomPomodoro(false);
-                }}
-              >
-                <label>
-                  <span>Focus (m)</span>
-                  <input
-                    type="number"
-                    min={POMODORO_LIMITS.focusMin}
-                    max={POMODORO_LIMITS.focusMax}
-                    className="input-field mono"
-                    value={pomCustomFocus}
-                    onChange={(e) => setPomCustomFocus(e.target.value)}
-                  />
-                </label>
-                <label>
-                  <span>Break (m)</span>
-                  <input
-                    type="number"
-                    min={POMODORO_LIMITS.shortBreakMin}
-                    max={POMODORO_LIMITS.shortBreakMax}
-                    className="input-field mono"
-                    value={pomCustomShort}
-                    onChange={(e) => setPomCustomShort(e.target.value)}
-                  />
-                </label>
-                <label>
-                  <span>Long (m)</span>
-                  <input
-                    type="number"
-                    min={POMODORO_LIMITS.longBreakMin}
-                    max={POMODORO_LIMITS.longBreakMax}
-                    className="input-field mono"
-                    value={pomCustomLong}
-                    onChange={(e) => setPomCustomLong(e.target.value)}
-                  />
-                </label>
-                <label>
-                  <span>Rounds</span>
-                  <input
-                    type="number"
-                    min={POMODORO_LIMITS.roundsMin}
-                    max={POMODORO_LIMITS.roundsMax}
-                    className="input-field mono"
-                    value={pomCustomRounds}
-                    onChange={(e) => setPomCustomRounds(e.target.value)}
-                  />
-                </label>
-                <button type="submit" className="btn btn-xs btn-running">
-                  Apply
-                </button>
-              </form>
+            {showNoteField && (
+              <div className="lecture-note-bar">
+                <input
+                  type="text"
+                  className="lecture-note-input"
+                  placeholder="Quick session note (key ideas, links, timestamps to review)..."
+                  value={noteInput}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    lastTypedNoteRef.current = v;
+                    setNoteInput(v);
+                    scheduleMetaSync(lectureInput, selectedSubject, v);
+                  }}
+                  onBlur={() => void flushPendingMeta()}
+                />
+              </div>
             )}
           </div>
-
-          {/* Precision Chronograph Dial */}
-          <FocusRing
-            status={activeTimer.status}
-            elapsedMs={netElapsedMs}
-            rawElapsedMs={rawElapsedMs}
-            subtractedMs={activeTimer.subtractedMs}
-            liveTodayTotalMs={liveTodayTotalMs}
-            dailyGoalMs={dailyGoalMs}
-            tagMeta={subjectMeta}
-            timerMode={timerMode}
-            pomodoroConfig={pomodoroConfig}
-            pomodoroRoundsCompleted={pomodoroRoundsCompleted}
-            activeBreak={activeBreak}
-            nowMs={nowMs}
-          />
 
           {/* Primary Action Bar */}
           {isOnBreak ? (
@@ -1214,14 +1222,14 @@ function Stopwatch() {
                 className="btn btn-hero btn-running"
                 onClick={() => void saveAndTakeBreak()}
               >
-                <IconSave size={15} /> Save &amp; Take Break ({nextBreakSpec.minutes}m)
+                <IconSave size={15} /> Save &amp; Break ({nextBreakSpec.minutes}m)
               </button>
               <button
                 type="button"
                 className="btn btn-surface"
                 onClick={() => void handleSaveAndReset()}
               >
-                <IconCheck size={15} /> Save &amp; Finish
+                <IconCheck size={15} /> Save
               </button>
               <button
                 type="button"
@@ -1262,7 +1270,7 @@ function Stopwatch() {
                   </>
                 ) : (
                   <>
-                    <IconPlay size={16} /> Start Session
+                    <IconPlay size={16} /> Start
                   </>
                 )}
               </button>
@@ -1276,7 +1284,7 @@ function Stopwatch() {
                     disabled={!hasSavableDuration}
                     title="Save session & reset (Ctrl+S)"
                   >
-                    <IconSave size={15} /> Save & Reset
+                    <IconSave size={15} /> Save
                   </button>
 
                   {timerMode === 'pomodoro' && (
@@ -1298,7 +1306,7 @@ function Stopwatch() {
                     disabled={!hasSavableDuration}
                     title="Save current & start next session (Ctrl+Enter)"
                   >
-                    <IconSkipForward size={15} /> Save & Start Next
+                    <IconSkipForward size={15} /> Save &amp; Next
                   </button>
 
                   {!confirmDiscard ? (
@@ -1483,83 +1491,81 @@ function Stopwatch() {
           )}
         </div>
 
-        {/* Shortcut Footer */}
+        {/* Quiet Shortcut Hint */}
         <footer className="focus-shortcuts">
           <span>
             <kbd>Space</kbd> Start / Pause
           </span>
           <span>
-            <kbd>Ctrl+S</kbd> Save & Reset
+            <kbd>Ctrl+S</kbd> Save
           </span>
           <span>
-            <kbd>Ctrl+Enter</kbd> Save & Next
+            <kbd>Ctrl+Enter</kbd> Save &amp; Next
           </span>
           <span>
             <kbd>Z</kbd> Zen Mode
           </span>
         </footer>
-      </section>
 
-      {/* Right 38% — Today's Session Log */}
-      <aside className="today-panel">
-        <div className="today-panel-header">
-          <div>
-            <div className="today-title-row">
-              <h2 className="panel-title">Today&apos;s Sessions</h2>
-              <span className="today-date-badge">{formatShortDate(todayKey)}</span>
-            </div>
-            <p className="today-subtitle">
-              {todaySessions.length === 0
-                ? 'No saved sessions yet'
-                : `${todaySessions.length} session${todaySessions.length === 1 ? '' : 's'} logged`}
-            </p>
-          </div>
-
-          <div className="today-total-block">
-            <span className="today-total-value mono">
-              {formatMs(savedTodayTotalMs, true)}
-            </span>
-            <span className="today-goal-caption mono">
-              / {formatGoalHours(dailyGoalMs)} goal ({goalProgressPct}%)
-            </span>
-          </div>
-        </div>
-
-        <div className="goal-progress-track" aria-label="Daily focus goal progress">
-          <div
-            className="goal-progress-fill"
-            style={{ width: `${goalProgressPct}%` }}
-          />
-        </div>
-
-        <div className="today-sessions-list">
-          {todaySessions.length === 0 ? (
-            <div className="empty-state-card">
-              <div className="empty-state-icon">
-                <IconBookOpen size={22} />
+        {/* Today's Session Log — Separated cleanly by hairline divider */}
+        <section className="today-section">
+          <div className="today-panel-header">
+            <div>
+              <div className="today-title-row">
+                <h2 className="panel-title">Today&apos;s Sessions</h2>
+                <span className="today-date-badge">{formatShortDate(todayKey)}</span>
               </div>
-              <p className="empty-state-title">Ready when you are</p>
-              <p className="empty-state-desc">
-                Pick a tag, name what you&apos;re working on, and hit{' '}
-                <strong>Start Session</strong>. Saved sessions appear here with
-                instant time edits.
+              <p className="today-subtitle">
+                {todaySessions.length === 0
+                  ? 'No saved sessions yet'
+                  : `${todaySessions.length} session${todaySessions.length === 1 ? '' : 's'} logged`}
               </p>
             </div>
-          ) : (
-            todaySessions.map((session, idx) => (
-              <SessionRowCard
-                key={session.id}
-                session={session}
-                onSubtract={subtractFromSavedSession}
-                onAdjust={adjustSavedSessionByMs}
-                onEdit={editSavedSession}
-                onDelete={deleteSavedSession}
-                onResumeSession={idx === 0 ? handleResumeTopSession : undefined}
-              />
-            ))
-          )}
-        </div>
-      </aside>
+
+            <div className="today-total-block">
+              <span className="today-total-value mono">
+                {formatMs(savedTodayTotalMs, true)}
+              </span>
+              <span className="today-goal-caption mono">
+                / {formatGoalHours(dailyGoalMs)} goal ({goalProgressPct}%)
+              </span>
+            </div>
+          </div>
+
+          <div className="goal-progress-track" aria-label="Daily focus goal progress">
+            <div
+              className="goal-progress-fill"
+              style={{ width: `${goalProgressPct}%` }}
+            />
+          </div>
+
+          <div className="today-sessions-list">
+            {todaySessions.length === 0 ? (
+              <div className="empty-state-card">
+                <div className="empty-state-icon">
+                  <IconBookOpen size={20} />
+                </div>
+                <p className="empty-state-title">Ready when you are</p>
+                <p className="empty-state-desc">
+                  Name your session above and press <strong>Start</strong>. Completed sessions appear here with quick edits.
+                </p>
+              </div>
+            ) : (
+              todaySessions.map((session, idx) => (
+                <SessionRowCard
+                  key={session.id}
+                  session={session}
+                  onSubtract={subtractFromSavedSession}
+                  onAdjust={adjustSavedSessionByMs}
+                  onEdit={editSavedSession}
+                  onDelete={deleteSavedSession}
+                  onResumeSession={idx === 0 ? handleResumeTopSession : undefined}
+                />
+              ))
+            )}
+          </div>
+        </section>
+      </section>
     </div>
   );
 }

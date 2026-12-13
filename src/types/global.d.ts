@@ -59,6 +59,30 @@ export interface AllVoiceModelsStatusPayload {
   vosk: VoiceModelStatusPayload;
 }
 
+export type NeuralTtsVoice =
+  | 'hi-IN-SwaraNeural'
+  | 'hi-IN-MadhurNeural'
+  | 'en-IN-NeerjaNeural'
+  | 'en-IN-PrabhatNeural';
+
+export interface NeuralTtsRequest {
+  text: string;
+  voice?: NeuralTtsVoice;
+  rate?: number;
+}
+
+export type NeuralTtsResponse =
+  | {
+      ok: true;
+      audioBase64: string;
+      mimeType: 'audio/mpeg';
+      cached: boolean;
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
 export interface GeminiConfigPayload {
   configured: boolean;
   maskedKey: string;
@@ -315,6 +339,7 @@ export interface ElectronAPI {
     errorCode?: GeminiErrorCode;
     error?: string;
   }>;
+  synthesizeNeuralTts?: (req: NeuralTtsRequest) => Promise<NeuralTtsResponse>;
 
   presenceGetModelStatus: () => Promise<PresenceModelStatusPayload>;
   presencePrepareModel: () => Promise<{

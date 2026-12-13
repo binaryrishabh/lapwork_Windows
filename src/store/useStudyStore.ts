@@ -17,7 +17,12 @@ import {
   resolveSessionMerge,
   shouldAcceptRemoteTimer,
 } from '../services/syncConflict';
-import { isSpeaking, speakFeedback } from '../services/ttsService';
+import {
+  isSpeaking,
+  resolveTtsConfigFromSettings,
+  setTtsConfig,
+  speakFeedback,
+} from '../services/ttsService';
 import {
   getHybridVoiceController,
   type HybridEngineStatus,
@@ -440,6 +445,8 @@ export interface StudyStoreState {
   applyThemeCommand: (theme: 'dark' | 'light' | 'toggle') => 'dark' | 'light';
   activeSettingsTab: SettingsTabId;
   setActiveSettingsTab: (tab: SettingsTabId | 'focus-guard') => void;
+  zenMode: boolean;
+  setZenMode: (mode: boolean | 'toggle') => boolean;
 
   presenceStatus: PresenceStatus;
   presenceError: string | null;
@@ -747,6 +754,12 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
   setActiveSettingsTab(tab) {
     const normalized: SettingsTabId = tab === 'focus-guard' ? 'guard' : tab;
     set({ activeSettingsTab: normalized });
+  },
+  zenMode: false,
+  setZenMode(mode) {
+    const next = mode === 'toggle' ? !get().zenMode : Boolean(mode);
+    set({ zenMode: next });
+    return next;
   },
 
   presenceStatus: 'off',
@@ -1396,6 +1409,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     }
 
     lastNotifiedPomodoroSessionId = null;
+    setTtsConfig(resolveTtsConfigFromSettings(settings));
 
     set({
       deviceId,
@@ -2864,6 +2878,15 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       void get().refreshHybridVoiceState();
     } else if (key === 'presence_auto_pause_enabled') {
       void get().syncPresenceMonitoring();
+    } else if (
+      key === 'tts_engine' ||
+      key === 'tts_voice' ||
+      key === 'tts_rate' ||
+      key === 'tts_reply_language'
+    ) {
+      setTtsConfig(
+        resolveTtsConfigFromSettings({ ...get().settings, [key]: value }),
+      );
     }
     set((state) => {
       const nextSettings = {
@@ -3916,6 +3939,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
         ignoreEchoSuppression: isChain ? true : options?.ignoreEchoSuppression,
         suppressTts: isChain,
         nowMs: options?.nowMs,
+        sourceTranscript: transcript,
       });
       results.push(stepResult);
     }
