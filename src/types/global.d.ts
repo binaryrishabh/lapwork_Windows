@@ -19,6 +19,13 @@ export interface TimerSnapshotPayload {
   subject: string;
   subtractedMs: number;
   voiceWakeStage?: 'off' | 'standby' | 'awake';
+  mode?: 'stopwatch' | 'pomodoro';
+  phase?: 'stopwatch' | 'pomodoro' | 'overtime' | 'break';
+  targetMs?: number;
+  round?: number;
+  roundsBeforeLong?: number;
+  breakRemainingSec?: number;
+  onBreak?: boolean;
   receivedAt?: number;
 }
 
@@ -78,6 +85,10 @@ export interface GeminiInterpretRequestPayload {
     lectureName: string;
     subject: string;
     netMinutes: number;
+    timerMode?: 'stopwatch' | 'pomodoro';
+    focusPhase?: 'focus' | 'overtime';
+    onBreak?: boolean;
+    breakRemainingMinutes?: number;
   };
   tags: Array<{ code: string; label: string }>;
   subjectChapters?: string[];

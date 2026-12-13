@@ -37,6 +37,7 @@ export class IdleNudgeManager {
   private nudgeActive = false;
   private interactionPaused = false;
   private openedByNudge = false;
+  private breakActive = false;
   private host: IdleNudgeHost;
 
   constructor(host: IdleNudgeHost) {
@@ -74,6 +75,7 @@ export class IdleNudgeManager {
       timerStatus: this.host.getTimerStatus(),
       systemIdleSeconds,
       isMainWindowFocused: this.host.isMainWindowFocused(),
+      isOnBreak: this.breakActive,
       nowMs: Date.now(),
     });
     return {
@@ -111,6 +113,24 @@ export class IdleNudgeManager {
     this.interactionPaused = false;
     this.nudgeActive = false;
     this.openedByNudge = false;
+  }
+
+  onBreakStateChanged(active: boolean): void {
+    this.breakActive = Boolean(active);
+    if (this.breakActive && this.nudgeActive) {
+      this.clearNudgeTimers();
+      this.interactionPaused = false;
+      this.nudgeActive = false;
+      this.host.sendNudgePayload({
+        active: false,
+        durationMs: 0,
+        idleMinutes: 0,
+      });
+      if (this.openedByNudge) {
+        this.openedByNudge = false;
+        this.host.hideNudgeMiniWindow();
+      }
+    }
   }
 
   onTimerStatusChanged(status: "idle" | "running" | "paused"): void {
@@ -279,6 +299,7 @@ export class IdleNudgeManager {
       timerStatus: this.host.getTimerStatus(),
       systemIdleSeconds,
       isMainWindowFocused: this.host.isMainWindowFocused(),
+      isOnBreak: this.breakActive,
     });
 
     if (res.shouldNudge) {

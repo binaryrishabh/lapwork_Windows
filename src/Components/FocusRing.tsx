@@ -1,10 +1,21 @@
 import React, { useMemo } from 'react';
-import type { StudyTag, TimerStatus } from '../types/study';
+import type {
+  BreakState,
+  PomodoroConfig,
+  StudyTag,
+  TimerMode,
+  TimerStatus,
+} from '../types/study';
 import {
   formatClock,
   formatGoalHours,
   formatMinutesRounded,
 } from '../utils/formatTime';
+import {
+  computeBreakRemainingSeconds,
+  computePomodoroDisplay,
+  formatMmSs,
+} from '../utils/pomodoro';
 
 interface FocusRingProps {
   status: TimerStatus;
@@ -14,6 +25,11 @@ interface FocusRingProps {
   liveTodayTotalMs: number;
   dailyGoalMs: number;
   tagMeta: StudyTag;
+  timerMode?: TimerMode;
+  pomodoroConfig?: PomodoroConfig;
+  pomodoroRoundsCompleted?: number;
+  activeBreak?: BreakState;
+  nowMs?: number;
 }
 
 const DIAL_CENTER = 180;
@@ -71,38 +87,109 @@ const FocusRing: React.FC<FocusRingProps> = React.memo(
     liveTodayTotalMs,
     dailyGoalMs,
     tagMeta,
+    timerMode = 'stopwatch',
+    pomodoroConfig,
+    pomodoroRoundsCompleted = 0,
+    activeBreak,
+    nowMs = Date.now(),
   }) => {
+    const isOnBreak = Boolean(activeBreak && activeBreak.status !== 'idle');
+    const breakRemainingSec =
+      isOnBreak && activeBreak
+        ? computeBreakRemainingSeconds(activeBreak, nowMs)
+        : 0;
+    const breakProgressRatio =
+      isOnBreak && activeBreak && activeBreak.targetSeconds > 0
+        ? Math.min(
+            1,
+            Math.max(0, 1 - breakRemainingSec / activeBreak.targetSeconds),
+          )
+        : 0;
+
+    const isPomodoro = !isOnBreak && timerMode === 'pomodoro' && Boolean(pomodoroConfig);
+    const pomDisplay =
+      isPomodoro && pomodoroConfig
+        ? computePomodoroDisplay(
+            elapsedMs,
+            pomodoroConfig.focusMinutes,
+            pomodoroConfig.flowOvertimeEnabled,
+          )
+        : null;
+
+    const effectiveStatus: TimerStatus = isOnBreak
+      ? activeBreak!.status
+      : status;
+
     const safeGoalMs = Math.max(1, dailyGoalMs);
     const goalRatio = Math.min(1, Math.max(0, liveTodayTotalMs / safeGoalMs));
     const goalPct = Math.min(100, Math.round(goalRatio * 100));
-    const dashOffset = GOAL_CIRCUMFERENCE * (1 - goalRatio);
+    const arcRatio = isOnBreak
+      ? breakProgressRatio
+      : pomDisplay && status !== 'idle'
+        ? pomDisplay.progressRatio
+        : goalRatio;
+    const dashOffset = GOAL_CIRCUMFERENCE * (1 - arcRatio);
 
+    const sweepClockMs = isOnBreak
+      ? breakRemainingSec * 1000
+      : elapsedMs;
     const { sweepAngleDeg, litTick } = useMemo(() => {
-      const secondsInMinute = (elapsedMs % 60_000) / 1000;
+      const secondsInMinute = (sweepClockMs % 60_000) / 1000;
       const idx = Math.floor(secondsInMinute) % 60;
       return {
-        sweepAngleDeg: (elapsedMs / 1000) * 6,
+        sweepAngleDeg: (sweepClockMs / 1000) * 6,
         litTick: BEZEL_TICKS[idx] || null,
       };
-    }, [elapsedMs]);
+    }, [sweepClockMs]);
 
   const accentStroke =
-    status === 'running'
-      ? 'var(--accent-running)'
-      : status === 'paused'
-        ? 'var(--accent-paused)'
-        : 'var(--accent-primary)';
+    isOnBreak
+      ? 'var(--accent-paused)'
+      : effectiveStatus === 'running'
+        ? 'var(--accent-running)'
+        : effectiveStatus === 'paused'
+          ? 'var(--accent-paused)'
+          : 'var(--accent-primary)';
 
-  const dialStateLabel =
-    status === 'running' ? 'FOCUSING' : status === 'paused' ? 'PAUSED' : 'READY';
+  const dialStateLabel = isOnBreak
+    ? activeBreak!.status === 'paused'
+      ? 'BREAK · PAUSED'
+      : activeBreak!.kind === 'long'
+        ? 'LONG BREAK'
+        : activeBreak!.kind === 'flow'
+          ? 'FLOW BREAK'
+          : 'SHORT BREAK'
+    : pomDisplay
+      ? pomDisplay.phase === 'overtime'
+        ? 'FLOW OVERTIME'
+        : status === 'running'
+          ? `FOCUS · ${pomodoroConfig!.focusMinutes}M`
+          : status === 'paused'
+            ? 'PAUSED'
+            : `POMODORO · ${pomodoroConfig!.focusMinutes}M`
+      : status === 'running'
+        ? 'FOCUSING'
+        : status === 'paused'
+          ? 'PAUSED'
+          : 'READY';
+
+  const heroClockText = isOnBreak
+    ? formatMmSs(breakRemainingSec)
+    : pomDisplay
+      ? status === 'idle'
+        ? formatMmSs(pomodoroConfig!.focusMinutes * 60)
+        : pomDisplay.phase === 'overtime'
+          ? `+${formatClock(pomDisplay.overtimeMs)}`
+          : formatMmSs(Math.ceil(pomDisplay.remainingMs / 1000))
+      : formatClock(elapsedMs);
 
   return (
-    <div className={`focus-dial-shell state-${status}`}>
+    <div className={`focus-dial-shell state-${effectiveStatus}`}>
       <svg
         className="focus-dial-svg"
         viewBox="0 0 360 360"
         role="img"
-        aria-label={`Session clock ${formatClock(elapsedMs)}, daily goal ${goalPct}%`}
+        aria-label={`Session clock ${heroClockText}, daily goal ${goalPct}%`}
       >
         <defs>
           <radialGradient id="lapworkDialFace" cx="50%" cy="45%" r="55%">
@@ -123,7 +210,7 @@ const FocusRing: React.FC<FocusRingProps> = React.memo(
 
         {/* Outer 60-tick precision bezel (memoized static geometry + single active tick) */}
         <StaticDialTicks />
-        {status !== 'idle' && litTick && (
+        {effectiveStatus !== 'idle' && litTick && (
           <line
             aria-hidden="true"
             x1={litTick.x1}
@@ -161,11 +248,11 @@ const FocusRing: React.FC<FocusRingProps> = React.memo(
         />
 
         {/* Second-sweep orbital beacon */}
-        {status !== 'idle' && (
+        {effectiveStatus !== 'idle' && (
           <g
             aria-hidden="true"
             className={
-              status === 'running' && elapsedMs >= 250
+              effectiveStatus === 'running' && sweepClockMs >= 250
                 ? 'dial-sweep-arm smooth'
                 : 'dial-sweep-arm'
             }
@@ -176,7 +263,7 @@ const FocusRing: React.FC<FocusRingProps> = React.memo(
               cy={DIAL_CENTER - SWEEP_DOT_R}
               r={7.5}
               fill={accentStroke}
-              opacity={status === 'running' ? 0.24 : 0.14}
+              opacity={effectiveStatus === 'running' ? 0.24 : 0.14}
             />
             <circle
               cx={DIAL_CENTER}
@@ -190,16 +277,22 @@ const FocusRing: React.FC<FocusRingProps> = React.memo(
 
       {/* Crisp Center Digital Readout */}
       <div className="focus-dial-inner">
-        <span className={`dial-state-caption state-${status}`}>
+        <span className={`dial-state-caption state-${effectiveStatus}`}>
           <span className="dial-state-dot" />
           {dialStateLabel}
         </span>
 
-        <div className={`hero-clock mono state-${status}`} aria-live="off">
-          {formatClock(elapsedMs)}
+        <div className={`hero-clock mono state-${effectiveStatus}`} aria-live="off">
+          {heroClockText}
         </div>
 
-        {subtractedMs !== 0 ? (
+        {isOnBreak ? (
+          <div className="dial-meta-footer">
+            <span className="dial-goal-meta mono">
+              Rest &amp; recharge · Excluded from study total
+            </span>
+          </div>
+        ) : subtractedMs !== 0 ? (
           <div
             className={`adjusted-pill mono${subtractedMs < 0 ? ' added' : ''}`}
           >
@@ -214,7 +307,9 @@ const FocusRing: React.FC<FocusRingProps> = React.memo(
               {tagMeta.label}
             </span>
             <span className="dial-goal-meta mono">
-              {goalPct}% of {formatGoalHours(safeGoalMs)}
+              {pomDisplay
+                ? `Round ${pomodoroRoundsCompleted + 1}/${pomodoroConfig!.roundsBeforeLong} · ${goalPct}% goal`
+                : `${goalPct}% of ${formatGoalHours(safeGoalMs)}`}
             </span>
           </div>
         )}

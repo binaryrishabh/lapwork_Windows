@@ -465,6 +465,10 @@ export interface HybridStartContext {
       lectureName: string;
       subject: string;
       netMinutes: number;
+      timerMode?: 'stopwatch' | 'pomodoro';
+      focusPhase?: 'focus' | 'overtime';
+      onBreak?: boolean;
+      breakRemainingMinutes?: number;
     };
     tags: StudyTag[];
     subjectChapters?: string[];

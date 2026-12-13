@@ -22,6 +22,13 @@ import {
   formatShortDate,
 } from './utils/formatTime';
 import { getSubjectMeta } from './utils/subjects';
+import {
+  computePomodoroDisplay,
+  getNextBreakSpec,
+  POMODORO_LIMITS,
+  POMODORO_PRESETS,
+  POMODORO_PRESET_ORDER,
+} from './utils/pomodoro';
 import { formatVideoLength, parseVideoLengthInput } from './utils/videoLength';
 import { triggerAndroidHaptic } from './services/androidBridge';
 import FocusRing from './Components/FocusRing';
@@ -52,6 +59,13 @@ const HEARD_TRANSCRIPT_TTL_MS = 5000;
 
 function Stopwatch() {
   const activeTimer = useStudyStore((s) => s.activeTimer);
+  const activeBreak = useStudyStore((s) => s.activeBreak);
+  const timerMode = useStudyStore((s) => s.timerMode);
+  const pomodoroConfig = useStudyStore((s) => s.pomodoroConfig);
+  const pomodoroRoundsCompleted = useStudyStore(
+    (s) => s.pomodoroRoundsCompleted,
+  );
+  const flowmodoroSuggestion = useStudyStore((s) => s.flowmodoroSuggestion);
   const sessions = useStudyStore((s) => s.sessions);
   const todaySessions = useStudyStore((s) => s.todaySessions);
   const currentDateKey = useStudyStore((s) => s.currentDateKey);
@@ -78,6 +92,16 @@ function Stopwatch() {
   const setActiveChapter = useStudyStore((s) => s.setActiveChapter);
   const setActiveVideoDuration = useStudyStore((s) => s.setActiveVideoDuration);
   const setSetting = useStudyStore((s) => s.setSetting);
+  const setTimerModeConfig = useStudyStore((s) => s.setTimerModeConfig);
+  const saveAndTakeBreak = useStudyStore((s) => s.saveAndTakeBreak);
+  const startBreak = useStudyStore((s) => s.startBreak);
+  const pauseBreak = useStudyStore((s) => s.pauseBreak);
+  const resumeBreak = useStudyStore((s) => s.resumeBreak);
+  const extendBreak = useStudyStore((s) => s.extendBreak);
+  const skipBreak = useStudyStore((s) => s.skipBreak);
+  const dismissFlowmodoroSuggestion = useStudyStore(
+    (s) => s.dismissFlowmodoroSuggestion,
+  );
   const start = useStudyStore((s) => s.start);
   const pause = useStudyStore((s) => s.pause);
   const resume = useStudyStore((s) => s.resume);
@@ -102,7 +126,7 @@ function Stopwatch() {
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
     setNowMs(Date.now());
-    if (activeTimer.status !== 'running') {
+    if (activeTimer.status !== 'running' && activeBreak.status !== 'running') {
       return;
     }
     const id = window.setInterval(() => {
@@ -114,7 +138,15 @@ function Stopwatch() {
       }
     }, 250);
     return () => window.clearInterval(id);
-  }, [activeTimer.status, activeTimer.startedAtEpochMs, activeTimer.version, refreshTodayBucket]);
+  }, [
+    activeTimer.status,
+    activeTimer.startedAtEpochMs,
+    activeTimer.version,
+    activeBreak.status,
+    activeBreak.startedAtEpochMs,
+    activeBreak.targetSeconds,
+    refreshTodayBucket,
+  ]);
 
   // Controlled lecture title & note synced safely with store
   const [lectureInput, setLectureInput] = useState(activeTimer.lectureName);
@@ -330,6 +362,19 @@ function Stopwatch() {
   const [nextLectureName, setNextLectureName] = useState('');
   const [nextSubject, setNextSubject] = useState(selectedSubject);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [showCustomPomodoro, setShowCustomPomodoro] = useState(false);
+  const [pomCustomFocus, setPomCustomFocus] = useState(() =>
+    String(pomodoroConfig.focusMinutes),
+  );
+  const [pomCustomShort, setPomCustomShort] = useState(() =>
+    String(pomodoroConfig.shortBreakMinutes),
+  );
+  const [pomCustomLong, setPomCustomLong] = useState(() =>
+    String(pomodoroConfig.longBreakMinutes),
+  );
+  const [pomCustomRounds, setPomCustomRounds] = useState(() =>
+    String(pomodoroConfig.roundsBeforeLong),
+  );
   const [zenMode, setZenMode] = useState(false);
   const [zenControlsVisible, setZenControlsVisible] = useState(false);
   const [showHeardStrip, setShowHeardStrip] = useState(false);
@@ -383,6 +428,33 @@ function Stopwatch() {
   const hasSavableDuration = Math.max(netElapsedMs, rawElapsedMs) >= 1000;
   const canSaveOrDiscard =
     activeTimer.status !== 'idle' || hasSavableDuration;
+
+  const isOnBreak = activeBreak.status !== 'idle';
+  const pomodoroComputed =
+    timerMode === 'pomodoro'
+      ? computePomodoroDisplay(
+          netElapsedMs,
+          pomodoroConfig.focusMinutes,
+          pomodoroConfig.flowOvertimeEnabled,
+        )
+      : null;
+  const isPomodoroOvertime =
+    !isOnBreak &&
+    activeTimer.status !== 'idle' &&
+    pomodoroComputed?.phase === 'overtime';
+  const nextBreakSpec = getNextBreakSpec(
+    pomodoroConfig,
+    pomodoroRoundsCompleted + 1,
+  );
+
+  // Auto-dismiss earned Flowmodoro break prompt cleanly after 12s
+  useEffect(() => {
+    if (!flowmodoroSuggestion) return;
+    const t = window.setTimeout(() => {
+      dismissFlowmodoroSuggestion();
+    }, 12_000);
+    return () => window.clearTimeout(t);
+  }, [flowmodoroSuggestion, dismissFlowmodoroSuggestion]);
 
   const todayKey = currentDateKey || getLocalDateKey(new Date(nowMs));
   const savedTodayTotalMs = useMemo(
@@ -960,6 +1032,126 @@ function Stopwatch() {
             </div>
           )}
 
+          {/* Mode & Pacing Selector (Subtle pill strip) */}
+          <div className="timer-mode-bar">
+            <div className="timer-mode-strip" role="group" aria-label="Timer pacing mode">
+              <button
+                type="button"
+                className={`timer-mode-pill ${timerMode === 'stopwatch' ? 'active' : ''}`}
+                onClick={() => {
+                  setShowCustomPomodoro(false);
+                  void setTimerModeConfig({ timerMode: 'stopwatch' });
+                }}
+              >
+                Stopwatch
+              </button>
+              {POMODORO_PRESET_ORDER.map((presetId) => {
+                const isSelected =
+                  timerMode === 'pomodoro' && pomodoroConfig.preset === presetId;
+                const label =
+                  presetId === 'custom'
+                    ? 'Custom'
+                    : POMODORO_PRESETS[presetId].label;
+                return (
+                  <button
+                    key={presetId}
+                    type="button"
+                    className={`timer-mode-pill ${isSelected ? 'active' : ''}`}
+                    onClick={() => {
+                      if (presetId === 'custom') {
+                        setPomCustomFocus(String(pomodoroConfig.focusMinutes));
+                        setPomCustomShort(String(pomodoroConfig.shortBreakMinutes));
+                        setPomCustomLong(String(pomodoroConfig.longBreakMinutes));
+                        setPomCustomRounds(String(pomodoroConfig.roundsBeforeLong));
+                        setShowCustomPomodoro((v) =>
+                          isSelected ? !v : true,
+                        );
+                        void setTimerModeConfig({
+                          timerMode: 'pomodoro',
+                          preset: 'custom',
+                        });
+                      } else {
+                        setShowCustomPomodoro(false);
+                        void setTimerModeConfig({
+                          timerMode: 'pomodoro',
+                          preset: presetId,
+                        });
+                      }
+                    }}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {showCustomPomodoro && (
+              <form
+                className="pomodoro-custom-popover"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void setTimerModeConfig({
+                    timerMode: 'pomodoro',
+                    preset: 'custom',
+                    focusMinutes: Number(pomCustomFocus),
+                    shortBreakMinutes: Number(pomCustomShort),
+                    longBreakMinutes: Number(pomCustomLong),
+                    roundsBeforeLong: Number(pomCustomRounds),
+                  });
+                  setShowCustomPomodoro(false);
+                }}
+              >
+                <label>
+                  <span>Focus (m)</span>
+                  <input
+                    type="number"
+                    min={POMODORO_LIMITS.focusMin}
+                    max={POMODORO_LIMITS.focusMax}
+                    className="input-field mono"
+                    value={pomCustomFocus}
+                    onChange={(e) => setPomCustomFocus(e.target.value)}
+                  />
+                </label>
+                <label>
+                  <span>Break (m)</span>
+                  <input
+                    type="number"
+                    min={POMODORO_LIMITS.shortBreakMin}
+                    max={POMODORO_LIMITS.shortBreakMax}
+                    className="input-field mono"
+                    value={pomCustomShort}
+                    onChange={(e) => setPomCustomShort(e.target.value)}
+                  />
+                </label>
+                <label>
+                  <span>Long (m)</span>
+                  <input
+                    type="number"
+                    min={POMODORO_LIMITS.longBreakMin}
+                    max={POMODORO_LIMITS.longBreakMax}
+                    className="input-field mono"
+                    value={pomCustomLong}
+                    onChange={(e) => setPomCustomLong(e.target.value)}
+                  />
+                </label>
+                <label>
+                  <span>Rounds</span>
+                  <input
+                    type="number"
+                    min={POMODORO_LIMITS.roundsMin}
+                    max={POMODORO_LIMITS.roundsMax}
+                    className="input-field mono"
+                    value={pomCustomRounds}
+                    onChange={(e) => setPomCustomRounds(e.target.value)}
+                  />
+                </label>
+                <button type="submit" className="btn btn-xs btn-running">
+                  Apply
+                </button>
+              </form>
+            )}
+          </div>
+
           {/* Precision Chronograph Dial */}
           <FocusRing
             status={activeTimer.status}
@@ -969,86 +1161,208 @@ function Stopwatch() {
             liveTodayTotalMs={liveTodayTotalMs}
             dailyGoalMs={dailyGoalMs}
             tagMeta={subjectMeta}
+            timerMode={timerMode}
+            pomodoroConfig={pomodoroConfig}
+            pomodoroRoundsCompleted={pomodoroRoundsCompleted}
+            activeBreak={activeBreak}
+            nowMs={nowMs}
           />
 
           {/* Primary Action Bar */}
-          <div className="primary-actions">
-            <button
-              type="button"
-              className={`btn btn-hero ${
-                activeTimer.status === 'running'
-                  ? 'btn-paused'
-                  : 'btn-running'
-              }`}
-              onClick={() => void handlePrimaryToggle()}
-            >
-              {activeTimer.status === 'running' ? (
-                <>
-                  <IconPause size={16} /> Pause
-                </>
-              ) : activeTimer.status === 'paused' ? (
-                <>
-                  <IconPlay size={16} /> Resume
-                </>
-              ) : (
-                <>
-                  <IconPlay size={16} /> Start Session
-                </>
-              )}
-            </button>
+          {isOnBreak ? (
+            <div className="primary-actions">
+              <button
+                type="button"
+                className={`btn btn-hero ${
+                  activeBreak.status === 'running' ? 'btn-paused' : 'btn-running'
+                }`}
+                onClick={() =>
+                  void (activeBreak.status === 'running'
+                    ? pauseBreak()
+                    : resumeBreak())
+                }
+              >
+                {activeBreak.status === 'running' ? (
+                  <>
+                    <IconPause size={16} /> Pause Break
+                  </>
+                ) : (
+                  <>
+                    <IconPlay size={16} /> Resume Break
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                className="btn btn-surface mono"
+                onClick={() => void extendBreak(5)}
+              >
+                +5m Break
+              </button>
+              <button
+                type="button"
+                className="btn btn-surface"
+                onClick={() => void skipBreak()}
+              >
+                <IconCheck size={15} /> End Break
+              </button>
+            </div>
+          ) : isPomodoroOvertime ? (
+            <div className="primary-actions">
+              <button
+                type="button"
+                className="btn btn-hero btn-running"
+                onClick={() => void saveAndTakeBreak()}
+              >
+                <IconSave size={15} /> Save &amp; Take Break ({nextBreakSpec.minutes}m)
+              </button>
+              <button
+                type="button"
+                className="btn btn-surface"
+                onClick={() => void handleSaveAndReset()}
+              >
+                <IconCheck size={15} /> Save &amp; Finish
+              </button>
+              <button
+                type="button"
+                className={`btn btn-surface ${
+                  activeTimer.status === 'running' ? 'btn-paused' : ''
+                }`}
+                onClick={() => void handlePrimaryToggle()}
+              >
+                {activeTimer.status === 'running' ? (
+                  <>
+                    <IconPause size={15} /> Pause
+                  </>
+                ) : (
+                  <>
+                    <IconPlay size={15} /> Resume
+                  </>
+                )}
+              </button>
+            </div>
+          ) : (
+            <div className="primary-actions">
+              <button
+                type="button"
+                className={`btn btn-hero ${
+                  activeTimer.status === 'running'
+                    ? 'btn-paused'
+                    : 'btn-running'
+                }`}
+                onClick={() => void handlePrimaryToggle()}
+              >
+                {activeTimer.status === 'running' ? (
+                  <>
+                    <IconPause size={16} /> Pause
+                  </>
+                ) : activeTimer.status === 'paused' ? (
+                  <>
+                    <IconPlay size={16} /> Resume
+                  </>
+                ) : (
+                  <>
+                    <IconPlay size={16} /> Start Session
+                  </>
+                )}
+              </button>
 
-            {canSaveOrDiscard && (
-              <>
-                <button
-                  type="button"
-                  className="btn btn-surface"
-                  onClick={() => void handleSaveAndReset()}
-                  disabled={!hasSavableDuration}
-                  title="Save session & reset (Ctrl+S)"
-                >
-                  <IconSave size={15} /> Save & Reset
-                </button>
-
-                <button
-                  type="button"
-                  className={`btn btn-surface ${showNextPrompt ? 'active' : ''}`}
-                  onClick={() => setShowNextPrompt((v) => !v)}
-                  disabled={!hasSavableDuration}
-                  title="Save current & start next session (Ctrl+Enter)"
-                >
-                  <IconSkipForward size={15} /> Save & Start Next
-                </button>
-
-                {!confirmDiscard ? (
+              {canSaveOrDiscard && (
+                <>
                   <button
                     type="button"
-                    className="btn btn-ghost danger-text"
-                    onClick={() => void handleDiscard()}
+                    className="btn btn-surface"
+                    onClick={() => void handleSaveAndReset()}
+                    disabled={!hasSavableDuration}
+                    title="Save session & reset (Ctrl+S)"
                   >
-                    <IconTrash size={15} /> Discard
+                    <IconSave size={15} /> Save & Reset
                   </button>
-                ) : (
-                  <div className="discard-confirm-pill">
+
+                  {timerMode === 'pomodoro' && (
                     <button
                       type="button"
-                      className="btn btn-sm btn-danger"
+                      className="btn btn-surface"
+                      disabled={!hasSavableDuration}
+                      onClick={() => void saveAndTakeBreak()}
+                      title={`Save session & start ${nextBreakSpec.minutes}m break`}
+                    >
+                      Take Break ({nextBreakSpec.minutes}m)
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    className={`btn btn-surface ${showNextPrompt ? 'active' : ''}`}
+                    onClick={() => setShowNextPrompt((v) => !v)}
+                    disabled={!hasSavableDuration}
+                    title="Save current & start next session (Ctrl+Enter)"
+                  >
+                    <IconSkipForward size={15} /> Save & Start Next
+                  </button>
+
+                  {!confirmDiscard ? (
+                    <button
+                      type="button"
+                      className="btn btn-ghost danger-text"
                       onClick={() => void handleDiscard()}
                     >
-                      Confirm Discard
+                      <IconTrash size={15} /> Discard
                     </button>
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      onClick={() => setConfirmDiscard(false)}
-                      aria-label="Cancel discard"
-                    >
-                      <IconX size={14} />
-                    </button>
-                  </div>
-                )}
-              </>
-            )}
-          </div>
+                  ) : (
+                    <div className="discard-confirm-pill">
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger"
+                        onClick={() => void handleDiscard()}
+                      >
+                        Confirm Discard
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        onClick={() => setConfirmDiscard(false)}
+                        aria-label="Cancel discard"
+                      >
+                        <IconX size={14} />
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {!isOnBreak && flowmodoroSuggestion && (
+            <div className="flowmodoro-pill" role="status">
+              <span>
+                Good block! Earned a{' '}
+                <strong className="mono">
+                  {flowmodoroSuggestion.breakMinutes}m
+                </strong>{' '}
+                break
+              </span>
+              <div className="flowmodoro-actions">
+                <button
+                  type="button"
+                  className="btn btn-xs btn-running"
+                  onClick={() =>
+                    void startBreak(flowmodoroSuggestion.breakMinutes, 'flow')
+                  }
+                >
+                  Start {flowmodoroSuggestion.breakMinutes}m Break
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn icon-btn-xs"
+                  onClick={() => dismissFlowmodoroSuggestion()}
+                  aria-label="Dismiss break suggestion"
+                >
+                  <IconX size={12} />
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Save & Start Next Inline Fast Bar */}
           {showNextPrompt && (

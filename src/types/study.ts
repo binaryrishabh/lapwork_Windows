@@ -93,6 +93,58 @@ export interface StudySession {
 
 export type TimerStatus = 'idle' | 'running' | 'paused';
 
+export type TimerMode = 'stopwatch' | 'pomodoro';
+
+export type PomodoroPresetId = 'classic' | 'deep' | 'ultradian' | 'custom';
+
+export type FocusPhase = 'focus' | 'overtime';
+
+export interface PomodoroConfig {
+  preset: PomodoroPresetId;
+  focusMinutes: number;
+  shortBreakMinutes: number;
+  longBreakMinutes: number;
+  roundsBeforeLong: number;
+  autoStartBreak: boolean;
+  flowOvertimeEnabled: boolean;
+}
+
+export type BreakKind = 'short' | 'long' | 'flow';
+
+export interface BreakState {
+  status: TimerStatus;
+  kind: BreakKind;
+  targetSeconds: number;
+  startedAtEpochMs: number | null;
+  accumulatedSeconds: number;
+  dateKey: string;
+}
+
+export interface DailyBreakStats {
+  totalSeconds: number;
+  breakCount: number;
+  focusBlocksCompleted: number;
+  updatedAt: string;
+}
+
+export interface MicroBreakSettings {
+  enabled: boolean;
+  intervalMinutes: number;
+  durationSeconds: number;
+}
+
+export type MicroBreakPromptPhase = 'none' | 'heads-up' | 'ready' | 'resting';
+
+export interface MicroBreakRuntime {
+  activeRunningMs: number;
+  pausedOrIdleSinceEpochMs: number | null;
+  promptPhase: MicroBreakPromptPhase;
+  promptOpenedAtEpochMs: number | null;
+  restStartedAtEpochMs: number | null;
+  postponeUntilEpochMs: number | null;
+  cueIndex: number;
+}
+
 export interface ActiveTimerState {
   status: TimerStatus;
   sessionId: string | null;

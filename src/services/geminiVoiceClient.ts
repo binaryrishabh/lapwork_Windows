@@ -465,6 +465,147 @@ function parseSingleActionObject(
         ...(scope === 'chapter' ? { chapter } : {}),
       });
     }
+    case 'set_timer_mode': {
+      const modeRaw = String(obj.timerMode || obj.mode || '')
+        .trim()
+        .toLowerCase();
+      const presetRaw = String(obj.preset || '').trim().toLowerCase();
+      const preset =
+        presetRaw === 'classic' ||
+        presetRaw === 'deep' ||
+        presetRaw === 'ultradian' ||
+        presetRaw === 'custom'
+          ? presetRaw
+          : undefined;
+      const timerMode =
+        modeRaw === 'stopwatch' || modeRaw === 'flowtime'
+          ? 'stopwatch'
+          : modeRaw === 'pomodoro' || preset !== undefined
+            ? 'pomodoro'
+            : null;
+      if (!timerMode) {
+        return {
+          type: 'ignored',
+          reason: 'unrecognized',
+          raw: transcript || rawJson,
+          ...(transcript ? { transcript } : {}),
+        };
+      }
+      const focusMinutes =
+        typeof obj.focusMinutes === 'number' && Number.isFinite(obj.focusMinutes)
+          ? Math.min(180, Math.max(5, Math.round(obj.focusMinutes)))
+          : undefined;
+      const shortBreakMinutes =
+        typeof obj.shortBreakMinutes === 'number' &&
+        Number.isFinite(obj.shortBreakMinutes)
+          ? Math.min(45, Math.max(1, Math.round(obj.shortBreakMinutes)))
+          : undefined;
+      const longBreakMinutes =
+        typeof obj.longBreakMinutes === 'number' &&
+        Number.isFinite(obj.longBreakMinutes)
+          ? Math.min(60, Math.max(5, Math.round(obj.longBreakMinutes)))
+          : undefined;
+      const roundsBeforeLong =
+        typeof obj.roundsBeforeLong === 'number' &&
+        Number.isFinite(obj.roundsBeforeLong)
+          ? Math.min(8, Math.max(1, Math.round(obj.roundsBeforeLong)))
+          : undefined;
+      return attachTranscript({
+        type: 'set_timer_mode',
+        timerMode,
+        ...(preset ? { preset } : {}),
+        ...(focusMinutes !== undefined ? { focusMinutes } : {}),
+        ...(shortBreakMinutes !== undefined ? { shortBreakMinutes } : {}),
+        ...(longBreakMinutes !== undefined ? { longBreakMinutes } : {}),
+        ...(roundsBeforeLong !== undefined ? { roundsBeforeLong } : {}),
+        ...(typeof obj.autoStartBreak === 'boolean'
+          ? { autoStartBreak: obj.autoStartBreak }
+          : {}),
+        ...(typeof obj.flowOvertimeEnabled === 'boolean'
+          ? { flowOvertimeEnabled: obj.flowOvertimeEnabled }
+          : {}),
+      });
+    }
+    case 'break_control': {
+      const actRaw = String(obj.action || '')
+        .trim()
+        .toLowerCase();
+      const validActions = new Set([
+        'save_and_take_break',
+        'start_break',
+        'pause_break',
+        'resume_break',
+        'extend_break',
+        'skip_break',
+        'break_status',
+      ]);
+      if (!validActions.has(actRaw)) {
+        return {
+          type: 'ignored',
+          reason: 'unrecognized',
+          raw: transcript || rawJson,
+          ...(transcript ? { transcript } : {}),
+        };
+      }
+      const mins =
+        typeof obj.minutes === 'number' && Number.isFinite(obj.minutes)
+          ? Math.min(60, Math.max(1, Math.round(obj.minutes)))
+          : undefined;
+      return attachTranscript({
+        type: 'break_control',
+        action: actRaw as
+          | 'save_and_take_break'
+          | 'start_break'
+          | 'pause_break'
+          | 'resume_break'
+          | 'extend_break'
+          | 'skip_break'
+          | 'break_status',
+        ...(mins !== undefined ? { minutes: mins } : {}),
+      });
+    }
+    case 'micro_break_control': {
+      const actRaw = String(obj.action || '')
+        .trim()
+        .toLowerCase();
+      const validActions = new Set([
+        'enable',
+        'disable',
+        'start_now',
+        'postpone',
+        'skip',
+      ]);
+      if (!validActions.has(actRaw)) {
+        return {
+          type: 'ignored',
+          reason: 'unrecognized',
+          raw: transcript || rawJson,
+          ...(transcript ? { transcript } : {}),
+        };
+      }
+      const intervalMinutes =
+        typeof obj.intervalMinutes === 'number' &&
+        [20, 25, 30, 45].includes(Math.round(obj.intervalMinutes))
+          ? Math.round(obj.intervalMinutes)
+          : undefined;
+      const durationSeconds =
+        typeof obj.durationSeconds === 'number' &&
+        [20, 30, 60].includes(Math.round(obj.durationSeconds))
+          ? Math.round(obj.durationSeconds)
+          : undefined;
+      const postponeMinutes =
+        typeof obj.postponeMinutes === 'number' &&
+        Number.isFinite(obj.postponeMinutes)
+          ? Math.min(30, Math.max(1, Math.round(obj.postponeMinutes)))
+          : undefined;
+      return attachTranscript({
+        type: 'micro_break_control',
+        action: actRaw as 'enable' | 'disable' | 'start_now' | 'postpone' | 'skip',
+        ...(intervalMinutes !== undefined ? { intervalMinutes } : {}),
+        ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+        ...(postponeMinutes !== undefined ? { postponeMinutes } : {}),
+      });
+    }
     case 'open_window':
       return attachTranscript({ type: 'open_window' });
     case 'hide_window':
@@ -579,6 +720,10 @@ export async function interpretWithGeminiBridge(params: {
     lectureName: string;
     subject: string;
     netMinutes: number;
+    timerMode?: 'stopwatch' | 'pomodoro';
+    focusPhase?: 'focus' | 'overtime';
+    onBreak?: boolean;
+    breakRemainingMinutes?: number;
   };
   tags: Array<{ code: string; label: string }>;
   subjectChapters?: string[];

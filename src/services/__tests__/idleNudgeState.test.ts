@@ -217,6 +217,7 @@ describe('Smart Idle Blink Nudge State Machine', () => {
       snoozedUntilMs: 0,
       isSuppressedByFocus: false,
       isSuppressedByAway: false,
+      isSuppressedByBreak: false,
     });
 
     // Remaining 2m30s in paused state triggers nudge

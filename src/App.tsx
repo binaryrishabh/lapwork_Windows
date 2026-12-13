@@ -32,12 +32,17 @@ import {
   type UpdatePlatform,
 } from './services/updateService';
 import { formatClock, formatMinutesRounded } from './utils/formatTime';
+import {
+  computeBreakRemainingSeconds,
+  computePomodoroDisplay,
+} from './utils/pomodoro';
 import Stopwatch from './Stopwatch';
 import History from './History';
 import Stats from './Stats';
 import Settings from './Settings';
 import ThemeToggle from './Components/ThemeToggle';
 import ToastContainer, { showToast } from './Components/Toast';
+import MicroBreakPrompt from './Components/MicroBreakPrompt';
 import {
   IconClock,
   IconHistory,
@@ -61,6 +66,17 @@ function App() {
   const location = useLocation();
   const { theme, setTheme, toggleTheme } = useTheme();
   const activeTimer = useStudyStore((s) => s.activeTimer);
+  const activeBreak = useStudyStore((s) => s.activeBreak);
+  const timerMode = useStudyStore((s) => s.timerMode);
+  const pomodoroConfig = useStudyStore((s) => s.pomodoroConfig);
+  const pomodoroRoundsCompleted = useStudyStore(
+    (s) => s.pomodoroRoundsCompleted,
+  );
+  const pomodoroToastNotice = useStudyStore((s) => s.pomodoroToastNotice);
+  const microBreakConfig = useStudyStore((s) => s.microBreakConfig);
+  const pauseBreak = useStudyStore((s) => s.pauseBreak);
+  const resumeBreak = useStudyStore((s) => s.resumeBreak);
+  const tickFocusEngine = useStudyStore((s) => s.tickFocusEngine);
   const hydrate = useStudyStore((s) => s.hydrate);
   const refreshTodayBucket = useStudyStore((s) => s.refreshTodayBucket);
   const start = useStudyStore((s) => s.start);
@@ -138,6 +154,14 @@ function App() {
 
   const activeTimerRef = useRef(activeTimer);
   activeTimerRef.current = activeTimer;
+  const activeBreakRef = useRef(activeBreak);
+  activeBreakRef.current = activeBreak;
+  const timerModeRef = useRef(timerMode);
+  timerModeRef.current = timerMode;
+  const pomodoroConfigRef = useRef(pomodoroConfig);
+  pomodoroConfigRef.current = pomodoroConfig;
+  const pomodoroRoundsRef = useRef(pomodoroRoundsCompleted);
+  pomodoroRoundsRef.current = pomodoroRoundsCompleted;
   const voiceWakeStageRef = useRef(voiceWakeStage);
   voiceWakeStageRef.current = voiceWakeStage;
 
@@ -221,17 +245,51 @@ function App() {
     };
   }, [hydrate, connectCloudSync, disconnectCloudSync, stopVoiceListening]);
 
-  // Camera Presence Auto-Pause Guard: active strictly when Windows Electron + enabled + model ready + running
+  // Camera Presence Auto-Pause Guard: active strictly when Windows Electron + enabled + model ready + focus running (never on break)
   useEffect(() => {
     void syncPresenceMonitoring();
   }, [
     syncPresenceMonitoring,
     activeTimer.status,
+    activeBreak.status,
     settings.presence_auto_pause_enabled,
     settings.presence_camera_device_id,
     settings.presence_grace_seconds,
     presenceModelStatus?.ready,
   ]);
+
+  // Background Pomodoro, Break & Guided Micro-Break engine tick (runs regardless of active tab)
+  useEffect(() => {
+    const needsTick =
+      activeTimer.status === 'running' ||
+      activeBreak.status === 'running' ||
+      microBreakConfig.enabled;
+    if (!needsTick) return;
+
+    const intervalMs =
+      activeTimer.status === 'running' || activeBreak.status === 'running'
+        ? 500
+        : 1000;
+    const id = window.setInterval(() => {
+      void tickFocusEngine(Date.now());
+    }, intervalMs);
+    return () => window.clearInterval(id);
+  }, [
+    activeTimer.status,
+    activeBreak.status,
+    microBreakConfig.enabled,
+    tickFocusEngine,
+  ]);
+
+  useEffect(() => {
+    if (!pomodoroToastNotice) return;
+    showToast(
+      pomodoroToastNotice.message,
+      pomodoroToastNotice.tone === 'warning'
+        ? 'error'
+        : pomodoroToastNotice.tone,
+    );
+  }, [pomodoroToastNotice]);
 
   // Midnight local-date rollover check (30s interval + focus/visibility changes)
   useEffect(() => {
@@ -429,23 +487,58 @@ function App() {
 
   // Push timer snapshots to Electron main / mini-window on transitions and every 250ms while running
   useEffect(() => {
-    const pushSnapshot = () => {
-      const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
-      if (!api?.updateRunningState) return;
+    const buildPayload = () => {
+      const now = Date.now();
       const timer = activeTimerRef.current;
-      api.updateRunningState({
-        status: timer.status,
-        elapsedMs: Math.round(computeNetElapsedMs(timer, Date.now())),
+      const brk = activeBreakRef.current;
+      const mode = timerModeRef.current;
+      const cfg = pomodoroConfigRef.current;
+      const onBreak = brk.status !== 'idle';
+      const elapsedMs = Math.round(computeNetElapsedMs(timer, now));
+      const breakRemainingSec = onBreak
+        ? computeBreakRemainingSeconds(brk, now)
+        : 0;
+      const targetMs = mode === 'pomodoro' ? cfg.focusMinutes * 60_000 : 0;
+      let phase: 'stopwatch' | 'pomodoro' | 'overtime' | 'break' = 'stopwatch';
+      if (onBreak) {
+        phase = 'break';
+      } else if (mode === 'pomodoro') {
+        const comp = computePomodoroDisplay(
+          elapsedMs,
+          cfg.focusMinutes,
+          cfg.flowOvertimeEnabled,
+        );
+        phase = comp.phase === 'overtime' ? 'overtime' : 'pomodoro';
+      }
+
+      return {
+        status: onBreak ? brk.status : timer.status,
+        elapsedMs,
         lectureName: timer.lectureName,
         subject: timer.subject,
         subtractedMs: timer.subtractedMs,
         voiceWakeStage: voiceWakeStageRef.current,
-      });
+        mode,
+        phase,
+        targetMs,
+        round: pomodoroRoundsRef.current + 1,
+        roundsBeforeLong: cfg.roundsBeforeLong,
+        breakRemainingSec,
+        onBreak,
+      };
+    };
+
+    const pushSnapshot = () => {
+      const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
+      if (!api?.updateRunningState) return;
+      api.updateRunningState(buildPayload());
     };
 
     pushSnapshot();
 
-    if (activeTimer.status !== 'running') return;
+    if (activeTimer.status !== 'running' && activeBreak.status !== 'running') {
+      return;
+    }
     const intervalId = window.setInterval(pushSnapshot, 250);
     return () => window.clearInterval(intervalId);
   }, [
@@ -456,6 +549,15 @@ function App() {
     activeTimer.subtractedMs,
     activeTimer.accumulatedMs,
     activeTimer.startedAtEpochMs,
+    activeBreak.status,
+    activeBreak.targetSeconds,
+    activeBreak.startedAtEpochMs,
+    activeBreak.accumulatedSeconds,
+    timerMode,
+    pomodoroConfig.focusMinutes,
+    pomodoroConfig.roundsBeforeLong,
+    pomodoroConfig.flowOvertimeEnabled,
+    pomodoroRoundsCompleted,
     voiceWakeStage,
   ]);
 
@@ -465,14 +567,43 @@ function App() {
     if (!api?.onGetStopwatchState) return;
 
     const handleStateRequest = () => {
+      const now = Date.now();
       const timer = activeTimerRef.current;
+      const brk = activeBreakRef.current;
+      const mode = timerModeRef.current;
+      const cfg = pomodoroConfigRef.current;
+      const onBreak = brk.status !== 'idle';
+      const elapsedMs = Math.round(computeNetElapsedMs(timer, now));
+      const targetMs = mode === 'pomodoro' ? cfg.focusMinutes * 60_000 : 0;
+      const breakRemainingSec = onBreak
+        ? computeBreakRemainingSeconds(brk, now)
+        : 0;
+      const phase: 'stopwatch' | 'pomodoro' | 'overtime' | 'break' = onBreak
+        ? 'break'
+        : mode === 'pomodoro'
+          ? computePomodoroDisplay(
+              elapsedMs,
+              cfg.focusMinutes,
+              cfg.flowOvertimeEnabled,
+            ).phase === 'overtime'
+            ? 'overtime'
+            : 'pomodoro'
+          : 'stopwatch';
+
       api.updateRunningState({
-        status: timer.status,
-        elapsedMs: Math.round(computeNetElapsedMs(timer, Date.now())),
+        status: onBreak ? brk.status : timer.status,
+        elapsedMs,
         lectureName: timer.lectureName,
         subject: timer.subject,
         subtractedMs: timer.subtractedMs,
         voiceWakeStage: voiceWakeStageRef.current,
+        mode,
+        phase,
+        targetMs,
+        round: pomodoroRoundsRef.current + 1,
+        roundsBeforeLong: cfg.roundsBeforeLong,
+        breakRemainingSec,
+        onBreak,
       });
     };
 
@@ -542,10 +673,15 @@ function App() {
 
     const handleCommand = async (key: string) => {
       const timer = activeTimerRef.current;
+      const brk = activeBreakRef.current;
       switch (key) {
         case 'toggle':
         case 'space':
-          if (timer.status === 'running') {
+          if (brk.status === 'running') {
+            await pauseBreak();
+          } else if (brk.status === 'paused') {
+            await resumeBreak();
+          } else if (timer.status === 'running') {
             await pause();
           } else if (timer.status === 'paused') {
             await resume();
@@ -713,6 +849,7 @@ function App() {
         </main>
       </div>
 
+      <MicroBreakPrompt />
       <ToastContainer />
 
       {/* Close Confirmation Modal */}

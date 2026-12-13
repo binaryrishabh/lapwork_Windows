@@ -10,6 +10,7 @@ export interface IdleNudgeTickInput {
   timerStatus: "idle" | "running" | "paused";
   systemIdleSeconds: number;
   isMainWindowFocused: boolean;
+  isOnBreak?: boolean;
 }
 
 export interface IdleNudgeTickResult {
@@ -28,6 +29,7 @@ export interface IdleNudgeDiagnostics {
   snoozedUntilMs: number;
   isSuppressedByFocus: boolean;
   isSuppressedByAway: boolean;
+  isSuppressedByBreak: boolean;
 }
 
 export const DEFAULT_IDLE_NUDGE_CONFIG: IdleNudgeConfig = {
@@ -104,16 +106,21 @@ export class IdleNudgeStateMachine {
     timerStatus: "idle" | "running" | "paused";
     systemIdleSeconds: number;
     isMainWindowFocused: boolean;
+    isOnBreak?: boolean;
     nowMs?: number;
   }): IdleNudgeDiagnostics {
     const nowMs = input.nowMs ?? Date.now();
     const snoozed = nowMs < this.snoozedUntilMs;
     const isSuppressedByFocus = Boolean(input.isMainWindowFocused);
     const isSuppressedByAway = input.systemIdleSeconds >= 60;
+    const isSuppressedByBreak = Boolean(input.isOnBreak);
     const thresholdMinutes = this.getCurrentThresholdMinutes();
     const thresholdMs = thresholdMinutes * 60_000;
     const nextNudgeInSeconds =
-      !this.config.enabled || input.timerStatus === "running" || snoozed
+      !this.config.enabled ||
+      input.timerStatus === "running" ||
+      isSuppressedByBreak ||
+      snoozed
         ? null
         : Math.max(
             0,
@@ -130,6 +137,7 @@ export class IdleNudgeStateMachine {
       snoozedUntilMs: this.snoozedUntilMs,
       isSuppressedByFocus,
       isSuppressedByAway,
+      isSuppressedByBreak,
     };
   }
 
@@ -169,6 +177,11 @@ export class IdleNudgeStateMachine {
   tick(input: IdleNudgeTickInput): IdleNudgeTickResult {
     if (input.timerStatus === "running") {
       this.onTimerStarted();
+      return { shouldNudge: false, idleMinutes: 0, snoozed: false };
+    }
+
+    if (input.isOnBreak) {
+      this.accumulatedActiveIdleMs = 0;
       return { shouldNudge: false, idleMinutes: 0, snoozed: false };
     }
 

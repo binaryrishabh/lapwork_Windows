@@ -69,6 +69,74 @@ export function playWakeChime(): void {
 }
 
 /**
+ * Plays a calm two-note bell (~350ms) when a Pomodoro focus block finishes.
+ * Protected via beginPlaybackMute/schedulePlaybackUnmute so Silero VAD ignores speaker output.
+ */
+export function playBlockCompleteChime(): void {
+  try {
+    const ctx = getChimeAudioContext();
+    if (!ctx) return;
+    beginPlaybackMute(6000);
+
+    const now = ctx.currentTime;
+    const notes = [
+      { freq: 523.25, delay: 0, dur: 0.19, type: 'sine' as OscillatorType },
+      { freq: 659.25, delay: 0.14, dur: 0.24, type: 'triangle' as OscillatorType },
+    ];
+    for (const n of notes) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = n.type;
+      osc.frequency.setValueAtTime(n.freq, now + n.delay);
+      gain.gain.setValueAtTime(0.0001, now + n.delay);
+      gain.gain.exponentialRampToValueAtTime(0.13, now + n.delay + 0.018);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + n.delay + n.dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + n.delay);
+      osc.stop(now + n.delay + n.dur + 0.01);
+    }
+    schedulePlaybackUnmute(420 + 350);
+  } catch {
+    schedulePlaybackUnmute(350);
+  }
+}
+
+/**
+ * Plays a bright gentle return-to-study chime (~300ms) when a Break timer finishes.
+ * Protected via beginPlaybackMute/schedulePlaybackUnmute so Silero VAD ignores speaker output.
+ */
+export function playBreakCompleteChime(): void {
+  try {
+    const ctx = getChimeAudioContext();
+    if (!ctx) return;
+    beginPlaybackMute(6000);
+
+    const now = ctx.currentTime;
+    const notes = [
+      { freq: 587.33, delay: 0, dur: 0.14, type: 'sine' as OscillatorType },
+      { freq: 880, delay: 0.11, dur: 0.2, type: 'sine' as OscillatorType },
+    ];
+    for (const n of notes) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = n.type;
+      osc.frequency.setValueAtTime(n.freq, now + n.delay);
+      gain.gain.setValueAtTime(0.0001, now + n.delay);
+      gain.gain.exponentialRampToValueAtTime(0.12, now + n.delay + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + n.delay + n.dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + n.delay);
+      osc.stop(now + n.delay + n.dur + 0.01);
+    }
+    schedulePlaybackUnmute(360 + 350);
+  } catch {
+    schedulePlaybackUnmute(350);
+  }
+}
+
+/**
  * Plays a subtle descending tone (~100ms) when the 8s Awake window expires cleanly.
  */
 export function playSleepChime(): void {

@@ -1587,4 +1587,110 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
     useStudyStore.getState().clearDiscardUndo();
     useStudyStore.setState({ voiceStatus: 'off', voiceWakeStage: 'off' });
   });
+
+  test('Step 19 voice parity: set_timer_mode, break_control, micro_break_control (Gemini, offline parser, Standby wake gate & store execution)', async () => {
+    // 1. Standby wake gate strictly rejects Pomodoro / Break phrases without "Timer"
+    expect(parseVoiceTranscript('switch to 50 10 pomodoro', 'timer').type).toBe(
+      'ignored',
+    );
+    expect(parseVoiceTranscript('take a 10 minute break', 'timer').type).toBe(
+      'ignored',
+    );
+
+    // 2. Wake-prefixed and Awake offline parsing
+    expect(parseVoiceTranscript('timer switch to 50 10 pomodoro', 'timer')).toEqual({
+      type: 'set_timer_mode',
+      timerMode: 'pomodoro',
+      preset: 'deep',
+    });
+    expect(parseVoiceTranscript('timer 90 20 ultradian', 'timer')).toEqual({
+      type: 'set_timer_mode',
+      timerMode: 'pomodoro',
+      preset: 'ultradian',
+    });
+    expect(parseVoiceTranscript('timer stopwatch mode', 'timer')).toEqual({
+      type: 'set_timer_mode',
+      timerMode: 'stopwatch',
+    });
+    expect(parseVoiceTranscript('timer save and take break', 'timer')).toEqual({
+      type: 'break_control',
+      action: 'save_and_take_break',
+    });
+    expect(parseVoiceTranscript('timer extend break 5 minutes', 'timer')).toEqual({
+      type: 'break_control',
+      action: 'extend_break',
+      minutes: 5,
+    });
+    expect(
+      parseVoiceTranscript('timer enable micro breaks every 30 minutes', 'timer'),
+    ).toEqual({
+      type: 'micro_break_control',
+      action: 'enable',
+      intervalMinutes: 30,
+    });
+
+    // 3. Gemini multi-action JSON parsing for Step 19 intents
+    const parsedGem = parseGeminiVoiceActions(
+      '{"transcript":"50 10 pomodoro lagao aur micro break on karo","actions":[{"intent":"set_timer_mode","timerMode":"pomodoro","preset":"deep"},{"intent":"micro_break_control","action":"enable","intervalMinutes":20,"durationSeconds":20}]}',
+      [],
+    );
+    expect(parsedGem.actions).toEqual([
+      {
+        type: 'set_timer_mode',
+        timerMode: 'pomodoro',
+        preset: 'deep',
+        transcript: '50 10 pomodoro lagao aur micro break on karo',
+      },
+      {
+        type: 'micro_break_control',
+        action: 'enable',
+        intervalMinutes: 20,
+        durationSeconds: 20,
+        transcript: '50 10 pomodoro lagao aur micro break on karo',
+      },
+    ]);
+
+    // 4. End-to-end Store Execution
+    setPlatformAdapter(webFallbackAdapter);
+    await useStudyStore.getState().hydrate();
+    await useStudyStore.getState().resetTimer();
+    await useStudyStore.getState().skipBreak();
+    await useStudyStore.getState().setSetting('voice_tts_enabled', 'false');
+    useStudyStore.setState({ voiceStatus: 'listening', voiceWakeStage: 'awake' });
+
+    const t0 = Date.now() - 200_000;
+    const modeRes = await useStudyStore
+      .getState()
+      .processParsedVoiceCommands(parsedGem.actions, parsedGem.transcript, {
+        ignoreEchoSuppression: true,
+        nowMs: t0,
+      });
+    expect(modeRes.result.executed).toBe(true);
+    expect(useStudyStore.getState().timerMode).toBe('pomodoro');
+    expect(useStudyStore.getState().pomodoroConfig.focusMinutes).toBe(50);
+    expect(useStudyStore.getState().microBreakConfig.enabled).toBe(true);
+
+    const startBreakRes = await executeVoiceCommand(
+      { type: 'break_control', action: 'start_break', minutes: 10 },
+      useStudyStore.getState(),
+      { ttsEnabled: false, ignoreEchoSuppression: true, nowMs: t0 },
+    );
+    expect(startBreakRes.executed).toBe(true);
+    expect(useStudyStore.getState().activeBreak.status).toBe('running');
+
+    const skipBreakRes = await executeVoiceCommand(
+      { type: 'break_control', action: 'skip_break' },
+      useStudyStore.getState(),
+      { ttsEnabled: false, ignoreEchoSuppression: true, nowMs: t0 + 10_000 },
+    );
+    expect(skipBreakRes.executed).toBe(true);
+    expect(useStudyStore.getState().activeBreak.status).toBe('idle');
+
+    // Cleanup cleanly
+    await useStudyStore
+      .getState()
+      .setTimerModeConfig({ timerMode: 'stopwatch' });
+    await useStudyStore.getState().setMicroBreakConfig({ enabled: false });
+    useStudyStore.setState({ voiceStatus: 'off', voiceWakeStage: 'off' });
+  });
 });

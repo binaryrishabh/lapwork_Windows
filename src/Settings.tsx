@@ -21,7 +21,16 @@ import {
   DEFAULT_WEEKEND_GOAL_HOURS,
   useStudyStore,
 } from './store/useStudyStore';
-import { getLocalDateKey, type StudySession } from './types/study';
+import { getLocalDateKey, type PomodoroPresetId, type StudySession, type TimerMode } from './types/study';
+import {
+  POMODORO_LIMITS,
+  POMODORO_PRESETS,
+  POMODORO_PRESET_ORDER,
+} from './utils/pomodoro';
+import {
+  MICRO_BREAK_DURATION_OPTIONS,
+  MICRO_BREAK_INTERVAL_OPTIONS,
+} from './utils/microBreaks';
 import type {
   GeminiConfigPayload,
   IdleNudgeLiveStatusPayload,
@@ -163,6 +172,11 @@ function Settings() {
   const lastCloudSyncAt = useStudyStore((s) => s.lastCloudSyncAt);
   const voiceStatus = useStudyStore((s) => s.voiceStatus);
   const voiceWakeStage = useStudyStore((s) => s.voiceWakeStage);
+  const timerMode = useStudyStore((s) => s.timerMode);
+  const pomodoroConfig = useStudyStore((s) => s.pomodoroConfig);
+  const microBreakConfig = useStudyStore((s) => s.microBreakConfig);
+  const setTimerModeConfig = useStudyStore((s) => s.setTimerModeConfig);
+  const setMicroBreakConfig = useStudyStore((s) => s.setMicroBreakConfig);
   const hybridVoiceState = useStudyStore((s) => s.hybridVoiceState);
   const voicePartialTranscript = useStudyStore((s) => s.voicePartialTranscript);
   const voiceModelProgress = useStudyStore((s) => s.voiceModelProgress);
@@ -2133,6 +2147,227 @@ function Settings() {
           {/* ── 3. FOCUS GUARD ────────────────────────────────────────────── */}
           {activeTab === 'guard' && (
             <>
+              <section className="surface-card settings-card">
+                <div className="settings-card-header">
+                  <div>
+                    <h2 className="card-heading">
+                      Focus Pacing &amp; Guided Micro-Breaks
+                    </h2>
+                    <p className="card-subheading">
+                      Adaptive Pomodoro / Ultradian blocks, Flow-State Overtime, and non-intrusive eye/posture resets
+                    </p>
+                  </div>
+                  <span
+                    className={`status-tag ${
+                      timerMode === 'pomodoro' || microBreakConfig.enabled
+                        ? 'configured'
+                        : ''
+                    }`}
+                  >
+                    {timerMode === 'pomodoro'
+                      ? pomodoroConfig.preset === 'custom'
+                        ? `Custom ${pomodoroConfig.focusMinutes}/${pomodoroConfig.shortBreakMinutes}`
+                        : POMODORO_PRESETS[pomodoroConfig.preset].label
+                      : 'Stopwatch'}
+                  </span>
+                </div>
+
+                <div className="settings-form-row two-col">
+                  <label className="settings-field">
+                    <span>Timer Mode</span>
+                    <select
+                      className="input-field"
+                      value={timerMode}
+                      onChange={(e) =>
+                        void setTimerModeConfig({
+                          timerMode: e.target.value as TimerMode,
+                        })
+                      }
+                    >
+                      <option value="stopwatch">Stopwatch (Flowtime Default)</option>
+                      <option value="pomodoro">Pomodoro / Ultradian Blocks</option>
+                    </select>
+                  </label>
+
+                  <label className="settings-field">
+                    <span>Pomodoro Preset</span>
+                    <select
+                      className="input-field"
+                      value={pomodoroConfig.preset}
+                      onChange={(e) =>
+                        void setTimerModeConfig({
+                          timerMode: 'pomodoro',
+                          preset: e.target.value as PomodoroPresetId,
+                        })
+                      }
+                    >
+                      {POMODORO_PRESET_ORDER.map((id) => (
+                        <option key={id} value={id}>
+                          {id === 'custom'
+                            ? 'Custom Durations'
+                            : `${POMODORO_PRESETS[id].label} — ${POMODORO_PRESETS[id].shortDesc}`}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+
+                <div className="settings-form-row two-col">
+                  <label className="settings-field">
+                    <span>Focus Block (5–180m)</span>
+                    <input
+                      type="number"
+                      min={POMODORO_LIMITS.focusMin}
+                      max={POMODORO_LIMITS.focusMax}
+                      className="input-field mono"
+                      value={pomodoroConfig.focusMinutes}
+                      onChange={(e) =>
+                        void setTimerModeConfig({
+                          focusMinutes: Number(e.target.value),
+                        })
+                      }
+                    />
+                  </label>
+                  <label className="settings-field">
+                    <span>Short Break (1–45m)</span>
+                    <input
+                      type="number"
+                      min={POMODORO_LIMITS.shortBreakMin}
+                      max={POMODORO_LIMITS.shortBreakMax}
+                      className="input-field mono"
+                      value={pomodoroConfig.shortBreakMinutes}
+                      onChange={(e) =>
+                        void setTimerModeConfig({
+                          shortBreakMinutes: Number(e.target.value),
+                        })
+                      }
+                    />
+                  </label>
+                  <label className="settings-field">
+                    <span>Long Break (5–60m)</span>
+                    <input
+                      type="number"
+                      min={POMODORO_LIMITS.longBreakMin}
+                      max={POMODORO_LIMITS.longBreakMax}
+                      className="input-field mono"
+                      value={pomodoroConfig.longBreakMinutes}
+                      onChange={(e) =>
+                        void setTimerModeConfig({
+                          longBreakMinutes: Number(e.target.value),
+                        })
+                      }
+                    />
+                  </label>
+                  <label className="settings-field">
+                    <span>Rounds Before Long Break (1–8)</span>
+                    <input
+                      type="number"
+                      min={POMODORO_LIMITS.roundsMin}
+                      max={POMODORO_LIMITS.roundsMax}
+                      className="input-field mono"
+                      value={pomodoroConfig.roundsBeforeLong}
+                      onChange={(e) =>
+                        void setTimerModeConfig({
+                          roundsBeforeLong: Number(e.target.value),
+                        })
+                      }
+                    />
+                  </label>
+                </div>
+
+                <label className="settings-toggle-row">
+                  <div>
+                    <strong>Flow-State Overtime</strong>
+                    <span>
+                      At 00:00 keep counting upward softly (+00:01) instead of interrupting deep focus
+                    </span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={pomodoroConfig.flowOvertimeEnabled}
+                    onChange={(e) =>
+                      void setTimerModeConfig({
+                        flowOvertimeEnabled: e.target.checked,
+                      })
+                    }
+                  />
+                </label>
+
+                <label className="settings-toggle-row">
+                  <div>
+                    <strong>Auto-Start Break</strong>
+                    <span>
+                      When Flow Overtime is off, save the completed block and start Break automatically
+                    </span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={pomodoroConfig.autoStartBreak}
+                    onChange={(e) =>
+                      void setTimerModeConfig({
+                        autoStartBreak: e.target.checked,
+                      })
+                    }
+                  />
+                </label>
+
+                <label className="settings-toggle-row">
+                  <div>
+                    <strong>Guided Micro-Breaks</strong>
+                    <span>
+                      Floating non-blocking eye/posture reset prompt counted strictly during active focus
+                    </span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={microBreakConfig.enabled}
+                    onChange={(e) =>
+                      void setMicroBreakConfig({ enabled: e.target.checked })
+                    }
+                  />
+                </label>
+
+                <div className="settings-form-row two-col">
+                  <label className="settings-field">
+                    <span>Micro-Break Interval</span>
+                    <select
+                      className="input-field"
+                      value={String(microBreakConfig.intervalMinutes)}
+                      onChange={(e) =>
+                        void setMicroBreakConfig({
+                          intervalMinutes: Number(e.target.value),
+                        })
+                      }
+                    >
+                      {MICRO_BREAK_INTERVAL_OPTIONS.map((m) => (
+                        <option key={m} value={m}>
+                          Every {m} minutes{m === 20 ? ' (20-20-20 Rule)' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label className="settings-field">
+                    <span>Micro-Break Duration</span>
+                    <select
+                      className="input-field"
+                      value={String(microBreakConfig.durationSeconds)}
+                      onChange={(e) =>
+                        void setMicroBreakConfig({
+                          durationSeconds: Number(e.target.value),
+                        })
+                      }
+                    >
+                      {MICRO_BREAK_DURATION_OPTIONS.map((sec) => (
+                        <option key={sec} value={sec}>
+                          {sec} seconds
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              </section>
+
               {!hasDesktopAutomation ? (
                 <section className="surface-card settings-card">
                   <div className="settings-card-header">

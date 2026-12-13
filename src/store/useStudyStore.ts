@@ -52,12 +52,38 @@ import type {
 import {
   getLocalDateKey,
   type ActiveTimerState,
+  type BreakKind,
+  type BreakState,
   type ChapterItem,
+  type DailyBreakStats,
+  type MicroBreakRuntime,
+  type MicroBreakSettings,
+  type PomodoroConfig,
+  type PomodoroPresetId,
   type SessionUpdatePatch,
   type StudySession,
   type StudyTag,
   type TagPresetPack,
+  type TimerMode,
 } from '../types/study';
+import {
+  appendBreakStatsEntry,
+  calculateFlowmodoroBreakMinutes,
+  clampPomodoroValue,
+  computeBreakElapsedSeconds,
+  computeBreakRemainingSeconds,
+  createIdleBreakState,
+  FLOWMODORO_MIN_ELIGIBLE_SECONDS,
+  getNextBreakSpec,
+  parseBreakLogByDate,
+  POMODORO_LIMITS,
+  resolvePomodoroConfig,
+} from '../utils/pomodoro';
+import {
+  advanceMicroBreakRuntime,
+  createInitialMicroBreakRuntime,
+  resolveMicroBreakSettings,
+} from '../utils/microBreaks';
 import {
   buildDeterministicChapterId,
   buildInitialSeededChapters,
@@ -68,7 +94,12 @@ import {
   toCleanChapterTitle,
 } from '../utils/gateChapters';
 import { extractDateKey, shiftLocalDateKey } from '../utils/studyMetrics';
-import { playSleepChime, playWakeChime } from '../utils/chime';
+import {
+  playBlockCompleteChime,
+  playBreakCompleteChime,
+  playSleepChime,
+  playWakeChime,
+} from '../utils/chime';
 import { getActiveTagsFromSettings, getPresetPackTags } from '../utils/subjects';
 import { normalizeVideoDurationSeconds } from '../utils/videoLength';
 
@@ -120,6 +151,9 @@ let discardUndoTimer: ReturnType<typeof setTimeout> | null = null;
 let hybridUnsubscribe: (() => void) | null = null;
 let lastPartialWakeAtMs = 0;
 let lastPresenceConfigSig = '';
+let lastEngineTickAtMs = 0;
+let lastNotifiedPomodoroSessionId: string | null = null;
+let breakCompleteInFlight = false;
 
 let appNavigateHandler:
   | ((target: AppTabId, settingsTab?: SettingsTabId) => void)
@@ -413,6 +447,51 @@ export interface StudyStoreState {
   presenceModelProgress: PresenceModelProgressPayload | null;
   autoPausedNotice: { subtractedSeconds: number; timestamp: number } | null;
 
+  timerMode: TimerMode;
+  pomodoroConfig: PomodoroConfig;
+  pomodoroRoundsCompleted: number;
+  activeBreak: BreakState;
+  breakHistoryByDate: Record<string, DailyBreakStats>;
+  microBreakConfig: MicroBreakSettings;
+  microBreakRuntime: MicroBreakRuntime;
+  flowmodoroSuggestion: {
+    studySeconds: number;
+    breakMinutes: number;
+    createdAtMs: number;
+  } | null;
+  pomodoroToastNotice: VoiceToastNotice | null;
+
+  setTimerModeConfig: (patch: {
+    timerMode?: TimerMode;
+    preset?: PomodoroPresetId;
+    focusMinutes?: number;
+    shortBreakMinutes?: number;
+    longBreakMinutes?: number;
+    roundsBeforeLong?: number;
+    autoStartBreak?: boolean;
+    flowOvertimeEnabled?: boolean;
+  }) => Promise<void>;
+  setMicroBreakConfig: (patch: Partial<MicroBreakSettings>) => Promise<void>;
+  saveAndTakeBreak: (nowMs?: number) => Promise<{
+    session: StudySession | null;
+    breakMinutes: number;
+    kind: BreakKind;
+  }>;
+  startBreak: (
+    minutes?: number,
+    kind?: BreakKind,
+    nowMs?: number,
+  ) => Promise<{ breakMinutes: number; kind: BreakKind }>;
+  pauseBreak: (nowMs?: number) => Promise<void>;
+  resumeBreak: (nowMs?: number) => Promise<void>;
+  extendBreak: (minutes: number, nowMs?: number) => Promise<{ targetSeconds: number }>;
+  skipBreak: (nowMs?: number) => Promise<{ recordedSeconds: number }>;
+  dismissFlowmodoroSuggestion: () => void;
+  startMicroBreakNow: (nowMs?: number) => void;
+  postponeMicroBreak: (minutes?: number, nowMs?: number) => void;
+  skipMicroBreak: (nowMs?: number) => void;
+  tickFocusEngine: (nowMs?: number) => Promise<void>;
+
   hydrate: () => Promise<void>;
   refreshTodayBucket: (nowMs?: number) => boolean;
   setLectureMeta: (
@@ -676,6 +755,507 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
   presenceModelProgress: null,
   autoPausedNotice: null,
 
+  timerMode: 'stopwatch',
+  pomodoroConfig: resolvePomodoroConfig({}).config,
+  pomodoroRoundsCompleted: 0,
+  activeBreak: createIdleBreakState(),
+  breakHistoryByDate: {},
+  microBreakConfig: resolveMicroBreakSettings({}),
+  microBreakRuntime: createInitialMicroBreakRuntime(),
+  flowmodoroSuggestion: null,
+  pomodoroToastNotice: null,
+
+  async setTimerModeConfig(patch) {
+    const adapter = getPlatformAdapter();
+    const state = get();
+    const updates: Array<[string, string]> = [];
+
+    if (patch.timerMode !== undefined) {
+      const m: TimerMode =
+        patch.timerMode === 'pomodoro' ? 'pomodoro' : 'stopwatch';
+      updates.push(['timer_mode', m]);
+    }
+    if (patch.preset !== undefined) {
+      updates.push(['pomodoro_preset', patch.preset]);
+    }
+    if (patch.focusMinutes !== undefined) {
+      updates.push([
+        'pomodoro_custom_focus',
+        String(
+          clampPomodoroValue(
+            patch.focusMinutes,
+            POMODORO_LIMITS.focusMin,
+            POMODORO_LIMITS.focusMax,
+            state.pomodoroConfig.focusMinutes,
+          ),
+        ),
+      ]);
+      if (patch.preset === undefined) {
+        updates.push(['pomodoro_preset', 'custom']);
+      }
+    }
+    if (patch.shortBreakMinutes !== undefined) {
+      updates.push([
+        'pomodoro_custom_short',
+        String(
+          clampPomodoroValue(
+            patch.shortBreakMinutes,
+            POMODORO_LIMITS.shortBreakMin,
+            POMODORO_LIMITS.shortBreakMax,
+            state.pomodoroConfig.shortBreakMinutes,
+          ),
+        ),
+      ]);
+      if (patch.preset === undefined) {
+        updates.push(['pomodoro_preset', 'custom']);
+      }
+    }
+    if (patch.longBreakMinutes !== undefined) {
+      updates.push([
+        'pomodoro_custom_long',
+        String(
+          clampPomodoroValue(
+            patch.longBreakMinutes,
+            POMODORO_LIMITS.longBreakMin,
+            POMODORO_LIMITS.longBreakMax,
+            state.pomodoroConfig.longBreakMinutes,
+          ),
+        ),
+      ]);
+      if (patch.preset === undefined) {
+        updates.push(['pomodoro_preset', 'custom']);
+      }
+    }
+    if (patch.roundsBeforeLong !== undefined) {
+      updates.push([
+        'pomodoro_custom_rounds',
+        String(
+          clampPomodoroValue(
+            patch.roundsBeforeLong,
+            POMODORO_LIMITS.roundsMin,
+            POMODORO_LIMITS.roundsMax,
+            state.pomodoroConfig.roundsBeforeLong,
+          ),
+        ),
+      ]);
+      if (patch.preset === undefined) {
+        updates.push(['pomodoro_preset', 'custom']);
+      }
+    }
+    if (patch.autoStartBreak !== undefined) {
+      updates.push([
+        'pomodoro_auto_start_break',
+        patch.autoStartBreak ? 'true' : 'false',
+      ]);
+    }
+    if (patch.flowOvertimeEnabled !== undefined) {
+      updates.push([
+        'pomodoro_flow_overtime',
+        patch.flowOvertimeEnabled ? 'true' : 'false',
+      ]);
+    }
+
+    const nextSettings = { ...state.settings };
+    for (const [k, v] of updates) {
+      nextSettings[k] = v;
+    }
+    const resolved = resolvePomodoroConfig(nextSettings);
+    lastNotifiedPomodoroSessionId = null;
+    set({
+      settings: nextSettings,
+      timerMode: resolved.timerMode,
+      pomodoroConfig: resolved.config,
+    });
+    for (const [k, v] of updates) {
+      await adapter.setSetting(k, v);
+    }
+  },
+
+  async setMicroBreakConfig(patch) {
+    const adapter = getPlatformAdapter();
+    const state = get();
+    const updates: Array<[string, string]> = [];
+    if (patch.enabled !== undefined) {
+      updates.push(['micro_break_enabled', patch.enabled ? 'true' : 'false']);
+    }
+    if (patch.intervalMinutes !== undefined) {
+      updates.push([
+        'micro_break_interval_minutes',
+        String(patch.intervalMinutes),
+      ]);
+    }
+    if (patch.durationSeconds !== undefined) {
+      updates.push([
+        'micro_break_duration_seconds',
+        String(patch.durationSeconds),
+      ]);
+    }
+    const nextSettings = { ...state.settings };
+    for (const [k, v] of updates) {
+      nextSettings[k] = v;
+    }
+    const resolved = resolveMicroBreakSettings(nextSettings);
+    set({
+      settings: nextSettings,
+      microBreakConfig: resolved,
+      microBreakRuntime: resolved.enabled
+        ? state.microBreakRuntime
+        : createInitialMicroBreakRuntime(),
+    });
+    for (const [k, v] of updates) {
+      await adapter.setSetting(k, v);
+    }
+  },
+
+  async saveAndTakeBreak(nowMs: number = Date.now()) {
+    const state = get();
+    const timer = state.activeTimer;
+    const netSeconds = Math.round(computeNetElapsedMs(timer, nowMs) / 1000);
+    const saved = await get().saveAndReset(nowMs);
+    const afterSave = get();
+
+    let kind: BreakKind = 'flow';
+    let breakMinutes = calculateFlowmodoroBreakMinutes(netSeconds);
+    if (afterSave.timerMode === 'pomodoro') {
+      const nextRounds = afterSave.pomodoroRoundsCompleted;
+      const spec = getNextBreakSpec(afterSave.pomodoroConfig, nextRounds);
+      kind = spec.kind;
+      breakMinutes = spec.minutes;
+    }
+
+    await get().startBreak(breakMinutes, kind, nowMs);
+    return { session: saved, breakMinutes, kind };
+  },
+
+  async startBreak(
+    minutes?: number,
+    kind?: BreakKind,
+    nowMs: number = Date.now(),
+  ) {
+    const state = get();
+    const adapter = getPlatformAdapter();
+    const dateKey = getLocalDateKey(new Date(nowMs));
+
+    // If a focus session is currently running, pause it so focus & break never run simultaneously
+    if (state.activeTimer.status === 'running') {
+      await get().pause(nowMs);
+    }
+
+    let resolvedMinutes = Number(minutes);
+    let resolvedKind: BreakKind =
+      kind === 'short' || kind === 'long' || kind === 'flow' ? kind : 'short';
+    if (!Number.isFinite(resolvedMinutes) || resolvedMinutes <= 0) {
+      if (state.timerMode === 'pomodoro') {
+        const roundCount = Math.max(1, state.pomodoroRoundsCompleted);
+        const spec = getNextBreakSpec(state.pomodoroConfig, roundCount);
+        resolvedMinutes = spec.minutes;
+        if (!kind) resolvedKind = spec.kind;
+      } else {
+        resolvedMinutes = state.flowmodoroSuggestion?.breakMinutes ?? 5;
+        if (!kind) resolvedKind = 'flow';
+      }
+    }
+    const clampedMinutes = Math.min(60, Math.max(1, Math.round(resolvedMinutes)));
+    const nextBreak: BreakState = {
+      status: 'running',
+      kind: resolvedKind,
+      targetSeconds: clampedMinutes * 60,
+      startedAtEpochMs: nowMs,
+      accumulatedSeconds: 0,
+      dateKey,
+    };
+
+    const nextJson = JSON.stringify(nextBreak);
+    set((cur) => ({
+      activeBreak: nextBreak,
+      flowmodoroSuggestion: null,
+      microBreakRuntime: createInitialMicroBreakRuntime(),
+      settings: {
+        ...cur.settings,
+        active_break_state_json: nextJson,
+      },
+    }));
+    await adapter.setSetting('active_break_state_json', nextJson);
+    void get().syncPresenceMonitoring();
+    return { breakMinutes: clampedMinutes, kind: resolvedKind };
+  },
+
+  async pauseBreak(nowMs: number = Date.now()) {
+    const state = get();
+    const curBreak = state.activeBreak;
+    if (curBreak.status !== 'running') return;
+    const elapsed = computeBreakElapsedSeconds(curBreak, nowMs);
+    const nextBreak: BreakState = {
+      ...curBreak,
+      status: 'paused',
+      startedAtEpochMs: null,
+      accumulatedSeconds: Math.min(curBreak.targetSeconds, elapsed),
+    };
+    const nextJson = JSON.stringify(nextBreak);
+    set((cur) => ({
+      activeBreak: nextBreak,
+      settings: { ...cur.settings, active_break_state_json: nextJson },
+    }));
+    await getPlatformAdapter().setSetting('active_break_state_json', nextJson);
+    void get().syncPresenceMonitoring();
+  },
+
+  async resumeBreak(nowMs: number = Date.now()) {
+    const state = get();
+    const curBreak = state.activeBreak;
+    if (curBreak.status !== 'paused') return;
+    if (state.activeTimer.status === 'running') {
+      await get().pause(nowMs);
+    }
+    const nextBreak: BreakState = {
+      ...curBreak,
+      status: 'running',
+      startedAtEpochMs: nowMs,
+    };
+    const nextJson = JSON.stringify(nextBreak);
+    set((cur) => ({
+      activeBreak: nextBreak,
+      settings: { ...cur.settings, active_break_state_json: nextJson },
+    }));
+    await getPlatformAdapter().setSetting('active_break_state_json', nextJson);
+    void get().syncPresenceMonitoring();
+  },
+
+  async extendBreak(minutes: number, nowMs: number = Date.now()) {
+    const addMins = Math.min(60, Math.max(1, Math.round(Number(minutes) || 0)));
+    const state = get();
+    const curBreak = state.activeBreak;
+    if (curBreak.status === 'idle') {
+      await get().startBreak(addMins, 'short', nowMs);
+      return { targetSeconds: addMins * 60 };
+    }
+    const nextTarget = Math.min(
+      120 * 60,
+      curBreak.targetSeconds + addMins * 60,
+    );
+    const nextBreak: BreakState = {
+      ...curBreak,
+      targetSeconds: nextTarget,
+    };
+    const nextJson = JSON.stringify(nextBreak);
+    set((cur) => ({
+      activeBreak: nextBreak,
+      settings: { ...cur.settings, active_break_state_json: nextJson },
+    }));
+    await getPlatformAdapter().setSetting('active_break_state_json', nextJson);
+    return { targetSeconds: nextTarget };
+  },
+
+  async skipBreak(nowMs: number = Date.now()) {
+    const state = get();
+    const curBreak = state.activeBreak;
+    if (curBreak.status === 'idle') {
+      return { recordedSeconds: 0 };
+    }
+    const elapsed = Math.min(
+      curBreak.targetSeconds,
+      computeBreakElapsedSeconds(curBreak, nowMs),
+    );
+    const nextHistory = appendBreakStatsEntry(
+      state.breakHistoryByDate,
+      curBreak.dateKey || getLocalDateKey(new Date(nowMs)),
+      elapsed,
+      true,
+      0,
+    );
+    const nextBreak = createIdleBreakState(getLocalDateKey(new Date(nowMs)));
+    const nextHistoryJson = JSON.stringify(nextHistory);
+    set((cur) => ({
+      activeBreak: nextBreak,
+      breakHistoryByDate: nextHistory,
+      settings: {
+        ...cur.settings,
+        break_log_by_date: nextHistoryJson,
+        active_break_state_json: '',
+      },
+    }));
+    const adapter = getPlatformAdapter();
+    await adapter.setSetting('break_log_by_date', nextHistoryJson);
+    await adapter.setSetting('active_break_state_json', '');
+    void get().syncPresenceMonitoring();
+    return { recordedSeconds: elapsed >= 30 ? elapsed : 0 };
+  },
+
+  dismissFlowmodoroSuggestion() {
+    set({ flowmodoroSuggestion: null });
+  },
+
+  startMicroBreakNow(nowMs: number = Date.now()) {
+    set((state) => ({
+      microBreakRuntime: {
+        ...state.microBreakRuntime,
+        promptPhase: 'resting',
+        promptOpenedAtEpochMs: nowMs,
+        restStartedAtEpochMs: nowMs,
+        postponeUntilEpochMs: null,
+      },
+    }));
+  },
+
+  postponeMicroBreak(minutes: number = 5, nowMs: number = Date.now()) {
+    const mins = Math.min(30, Math.max(1, Math.round(minutes)));
+    set((state) => ({
+      microBreakRuntime: {
+        ...state.microBreakRuntime,
+        promptPhase: 'none',
+        promptOpenedAtEpochMs: null,
+        restStartedAtEpochMs: null,
+        postponeUntilEpochMs: nowMs + mins * 60_000,
+      },
+    }));
+  },
+
+  skipMicroBreak(nowMs: number = Date.now()) {
+    set((state) => ({
+      microBreakRuntime: {
+        ...state.microBreakRuntime,
+        activeRunningMs: 0,
+        pausedOrIdleSinceEpochMs:
+          state.activeTimer.status === 'running' ? null : nowMs,
+        promptPhase: 'none',
+        promptOpenedAtEpochMs: null,
+        restStartedAtEpochMs: null,
+        postponeUntilEpochMs: null,
+        cueIndex: (state.microBreakRuntime.cueIndex + 1) % 3,
+      },
+    }));
+  },
+
+  async tickFocusEngine(nowMs: number = Date.now()) {
+    const state = get();
+    const deltaMs =
+      lastEngineTickAtMs > 0 ? Math.max(0, nowMs - lastEngineTickAtMs) : 250;
+    lastEngineTickAtMs = nowMs;
+
+    const isFocusRunning = state.activeTimer.status === 'running';
+
+    // 1. Advance Guided Micro-Break clock deterministically
+    const nextMicro = advanceMicroBreakRuntime(state.microBreakRuntime, {
+      nowMs,
+      deltaMs,
+      settings: state.microBreakConfig,
+      isFocusRunning,
+      isOnBreak: state.activeBreak.status === 'running',
+    });
+    if (nextMicro !== state.microBreakRuntime) {
+      set({ microBreakRuntime: nextMicro });
+    }
+
+    // 2. Check Pomodoro focus block completion
+    if (
+      state.timerMode === 'pomodoro' &&
+      isFocusRunning &&
+      state.activeTimer.sessionId
+    ) {
+      const targetMs = state.pomodoroConfig.focusMinutes * 60_000;
+      const netMs = computeNetElapsedMs(state.activeTimer, nowMs);
+      if (
+        netMs >= targetMs &&
+        lastNotifiedPomodoroSessionId !== state.activeTimer.sessionId
+      ) {
+        lastNotifiedPomodoroSessionId = state.activeTimer.sessionId;
+        playBlockCompleteChime();
+
+        if (!state.pomodoroConfig.flowOvertimeEnabled) {
+          if (state.pomodoroConfig.autoStartBreak) {
+            set({
+              pomodoroToastNotice: {
+                id: ++voiceToastCounter,
+                message: 'Focus block complete — starting break',
+                tone: 'success',
+              },
+            });
+            await get().saveAndTakeBreak(nowMs);
+            return;
+          }
+          // Gently pause right at targetMs
+          const pausedTimer: ActiveTimerState = {
+            ...state.activeTimer,
+            status: 'paused',
+            startedAtEpochMs: null,
+            accumulatedMs: targetMs,
+            version: state.activeTimer.version + 1,
+            updatedAtEpochMs: nowMs,
+            updatedByDeviceId: state.deviceId,
+          };
+          set({
+            activeTimer: pausedTimer,
+            pomodoroToastNotice: {
+              id: ++voiceToastCounter,
+              message: `${state.pomodoroConfig.focusMinutes}m focus block complete`,
+              tone: 'success',
+            },
+          });
+          await getPlatformAdapter().saveActiveTimerState(pausedTimer);
+          pushTimerIfConnected(pausedTimer);
+        } else {
+          set({
+            pomodoroToastNotice: {
+              id: ++voiceToastCounter,
+              message: `${state.pomodoroConfig.focusMinutes}m block complete — Flow Overtime active`,
+              tone: 'success',
+            },
+          });
+        }
+      }
+    }
+
+    // 3. Check active Break timer completion
+    if (
+      state.activeBreak.status === 'running' &&
+      !breakCompleteInFlight
+    ) {
+      const remaining = computeBreakRemainingSeconds(state.activeBreak, nowMs);
+      if (remaining <= 0) {
+        breakCompleteInFlight = true;
+        try {
+          const curBreak = state.activeBreak;
+          const recordedSec = Math.max(
+            curBreak.targetSeconds,
+            Math.min(curBreak.targetSeconds, computeBreakElapsedSeconds(curBreak, nowMs)),
+          );
+          const nextHistory = appendBreakStatsEntry(
+            state.breakHistoryByDate,
+            curBreak.dateKey || getLocalDateKey(new Date(nowMs)),
+            recordedSec,
+            true,
+            0,
+          );
+          const nextHistoryJson = JSON.stringify(nextHistory);
+          const idleBreak = createIdleBreakState(
+            getLocalDateKey(new Date(nowMs)),
+          );
+          playBreakCompleteChime();
+          set((cur) => ({
+            activeBreak: idleBreak,
+            breakHistoryByDate: nextHistory,
+            pomodoroToastNotice: {
+              id: ++voiceToastCounter,
+              message: 'Break complete — ready for next block',
+              tone: 'success',
+            },
+            settings: {
+              ...cur.settings,
+              break_log_by_date: nextHistoryJson,
+              active_break_state_json: '',
+            },
+          }));
+          const adapter = getPlatformAdapter();
+          await adapter.setSetting('break_log_by_date', nextHistoryJson);
+          await adapter.setSetting('active_break_state_json', '');
+          void get().syncPresenceMonitoring();
+        } finally {
+          breakCompleteInFlight = false;
+        }
+      }
+    }
+  },
+
   async hydrate() {
     clearSheetsSyncDebounce();
     const adapter = getPlatformAdapter();
@@ -775,6 +1355,48 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
         }
       : createIdleTimerState(deviceId, 0);
 
+    const resolvedPomodoro = resolvePomodoroConfig(settings);
+    const resolvedMicro = resolveMicroBreakSettings(settings);
+    let breakHistoryByDate = parseBreakLogByDate(settings.break_log_by_date);
+    const pomodoroRoundsCompleted =
+      settings.pomodoro_rounds_date === todayKey
+        ? Math.max(0, Math.round(Number(settings.pomodoro_rounds_completed) || 0))
+        : 0;
+
+    let restoredBreak = createIdleBreakState(todayKey);
+    if (settings.active_break_state_json) {
+      try {
+        const parsedBreak = JSON.parse(settings.active_break_state_json) as BreakState;
+        if (parsedBreak && (parsedBreak.status === 'running' || parsedBreak.status === 'paused')) {
+          const remaining = computeBreakRemainingSeconds(parsedBreak, Date.now());
+          if (remaining > 0) {
+            restoredBreak = parsedBreak;
+          } else {
+            const cappedElapsed = Math.min(
+              Math.max(0, parsedBreak.targetSeconds || 0),
+              computeBreakElapsedSeconds(parsedBreak, Date.now()),
+            );
+            breakHistoryByDate = appendBreakStatsEntry(
+              breakHistoryByDate,
+              parsedBreak.dateKey || todayKey,
+              cappedElapsed,
+              true,
+              0,
+            );
+            const nextHistJson = JSON.stringify(breakHistoryByDate);
+            settings.break_log_by_date = nextHistJson;
+            settings.active_break_state_json = '';
+            void adapter.setSetting('break_log_by_date', nextHistJson);
+            void adapter.setSetting('active_break_state_json', '');
+          }
+        }
+      } catch {
+        // ignore invalid serialized break state
+      }
+    }
+
+    lastNotifiedPomodoroSessionId = null;
+
     set({
       deviceId,
       activeTimer: hydratedTimer,
@@ -789,6 +1411,14 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       lastSheetsSyncError: null,
       sheetsSyncStatus,
       hybridVoiceState: hybrid.getSnapshot(),
+      timerMode: resolvedPomodoro.timerMode,
+      pomodoroConfig: resolvedPomodoro.config,
+      pomodoroRoundsCompleted,
+      activeBreak: restoredBreak,
+      breakHistoryByDate,
+      microBreakConfig: resolvedMicro,
+      microBreakRuntime: createInitialMicroBreakRuntime(),
+      flowmodoroSuggestion: null,
     });
   },
 
@@ -808,6 +1438,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     set({
       currentDateKey: nextKey,
       todaySessions: expected,
+      ...(sameKey ? {} : { pomodoroRoundsCompleted: 0 }),
     });
     return true;
   },
@@ -1317,6 +1948,9 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     subject?: string,
     nowMs: number = Date.now(),
   ) {
+    if (get().activeBreak.status !== 'idle') {
+      await get().skipBreak(nowMs);
+    }
     const state = get();
     const timer = state.activeTimer;
     const explicitSubject =
@@ -1446,6 +2080,9 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
   },
 
   async resume(nowMs: number = Date.now()) {
+    if (get().activeBreak.status !== 'idle') {
+      await get().skipBreak(nowMs);
+    }
     const state = get();
     const timer = state.activeTimer;
     if (timer.status !== 'paused') return;
@@ -1582,6 +2219,36 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     await adapter.saveSession(session);
     await adapter.saveActiveTimerState(nextIdle);
 
+    lastNotifiedPomodoroSessionId = null;
+    const netSeconds = Math.round(netMs / 1000);
+    let nextRounds = state.pomodoroRoundsCompleted;
+    let nextBreakHistory = state.breakHistoryByDate;
+    let nextFlowSuggestion: StudyStoreState['flowmodoroSuggestion'] = null;
+    const extraSettings: Record<string, string> = {};
+
+    if (state.timerMode === 'pomodoro') {
+      const targetMs = state.pomodoroConfig.focusMinutes * 60_000;
+      if (netMs >= targetMs || Math.round(netMs / 60_000) >= Math.max(1, Math.floor(state.pomodoroConfig.focusMinutes * 0.8))) {
+        nextRounds = state.pomodoroRoundsCompleted + 1;
+        nextBreakHistory = appendBreakStatsEntry(
+          state.breakHistoryByDate,
+          todayKey,
+          0,
+          false,
+          1,
+        );
+        extraSettings.pomodoro_rounds_completed = String(nextRounds);
+        extraSettings.pomodoro_rounds_date = todayKey;
+        extraSettings.break_log_by_date = JSON.stringify(nextBreakHistory);
+      }
+    } else if (netSeconds >= FLOWMODORO_MIN_ELIGIBLE_SECONDS) {
+      nextFlowSuggestion = {
+        studySeconds: netSeconds,
+        breakMinutes: calculateFlowmodoroBreakMinutes(netSeconds),
+        createdAtMs: nowMs,
+      };
+    }
+
     set({
       sessions: nextSessions,
       todaySessions: filterSessionsForDate(nextSessions, todayKey),
@@ -1589,7 +2256,18 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       activeTimer: nextIdle,
       autoPausedNotice: null,
       lastDiscardUndo: saveUndoRecord,
+      pomodoroRoundsCompleted: nextRounds,
+      breakHistoryByDate: nextBreakHistory,
+      flowmodoroSuggestion: nextFlowSuggestion,
+      settings:
+        Object.keys(extraSettings).length > 0
+          ? { ...state.settings, ...extraSettings }
+          : state.settings,
     });
+
+    for (const [k, v] of Object.entries(extraSettings)) {
+      await adapter.setSetting(k, v);
+    }
 
     pushTimerIfConnected(nextIdle);
     pushSessionIfConnected(session);
@@ -1653,15 +2331,46 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     };
 
     await adapter.saveActiveTimerState(nextTimer);
+    lastNotifiedPomodoroSessionId = null;
 
     const todayKey = getLocalDateKey(new Date(nowMs));
+    let nextRounds = state.pomodoroRoundsCompleted;
+    let nextBreakHistory = state.breakHistoryByDate;
+    const extraSettings: Record<string, string> = {};
+    if (savedSession && state.timerMode === 'pomodoro') {
+      const targetMs = state.pomodoroConfig.focusMinutes * 60_000;
+      if (savedSession.totalMs >= targetMs || savedSession.totalMs >= Math.round(targetMs * 0.8)) {
+        nextRounds = state.pomodoroRoundsCompleted + 1;
+        nextBreakHistory = appendBreakStatsEntry(
+          state.breakHistoryByDate,
+          todayKey,
+          0,
+          false,
+          1,
+        );
+        extraSettings.pomodoro_rounds_completed = String(nextRounds);
+        extraSettings.pomodoro_rounds_date = todayKey;
+        extraSettings.break_log_by_date = JSON.stringify(nextBreakHistory);
+      }
+    }
+
     set({
       sessions: nextSessions,
       todaySessions: filterSessionsForDate(nextSessions, todayKey),
       currentDateKey: todayKey,
       activeTimer: nextTimer,
       autoPausedNotice: null,
+      flowmodoroSuggestion: null,
+      pomodoroRoundsCompleted: nextRounds,
+      breakHistoryByDate: nextBreakHistory,
+      settings:
+        Object.keys(extraSettings).length > 0
+          ? { ...state.settings, ...extraSettings }
+          : state.settings,
     });
+    for (const [k, v] of Object.entries(extraSettings)) {
+      await adapter.setSetting(k, v);
+    }
 
     pushTimerIfConnected(nextTimer);
     if (savedSession) {
@@ -1674,6 +2383,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
 
   async resetTimer(nowMs: number = Date.now()) {
     const state = get();
+    lastNotifiedPomodoroSessionId = null;
     const nextIdle = createIdleTimerState(
       state.deviceId,
       state.activeTimer.version + 1,
@@ -1704,6 +2414,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       ...timer,
       accumulatedMs: netAtDiscard,
     };
+    lastNotifiedPomodoroSessionId = null;
     const undoRecord: DiscardUndoSnapshot = {
       snapshot,
       discardedAtMs: nowMs,
@@ -2159,6 +2870,13 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
         ...state.settings,
         [key]: value,
       };
+      const resolvedPom =
+        key === 'timer_mode' || key.startsWith('pomodoro_')
+          ? resolvePomodoroConfig(nextSettings)
+          : null;
+      const resolvedMicro = key.startsWith('micro_break_')
+        ? resolveMicroBreakSettings(nextSettings)
+        : null;
       const nextStatus =
         key === 'sheets_webhook_url'
           ? deriveIdleSheetsStatus(
@@ -2170,6 +2888,13 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       return {
         settings: nextSettings,
         sheetsSyncStatus: nextStatus,
+        ...(resolvedPom
+          ? {
+              timerMode: resolvedPom.timerMode,
+              pomodoroConfig: resolvedPom.config,
+            }
+          : {}),
+        ...(resolvedMicro ? { microBreakConfig: resolvedMicro } : {}),
       };
     });
   },
@@ -2852,20 +3577,37 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
           (get().settings.voice_wake_word || 'timer').trim() || 'timer',
         getCommandContext: () => {
           const cur = get();
+          const nowMs = Date.now();
           const activeSub =
             cur.activeTimer.status === 'idle' &&
             cur.activeTimer.subject === 'General'
               ? cur.settings.last_subject || 'General'
               : cur.activeTimer.subject || 'General';
+          const netMs = computeNetElapsedMs(cur.activeTimer, nowMs);
+          const onBreak = cur.activeBreak.status !== 'idle';
+          const focusPhase =
+            cur.timerMode === 'pomodoro' &&
+            cur.pomodoroConfig.flowOvertimeEnabled &&
+            netMs >= cur.pomodoroConfig.focusMinutes * 60_000
+              ? 'overtime'
+              : 'focus';
+          const breakRemMins = onBreak
+            ? Math.max(
+                0,
+                Math.ceil(computeBreakRemainingSeconds(cur.activeBreak, nowMs) / 60),
+              )
+            : 0;
           return {
             wakeStage: cur.voiceWakeStage,
             activeTimer: {
               status: cur.activeTimer.status,
               lectureName: cur.activeTimer.lectureName,
               subject: activeSub,
-              netMinutes: Math.round(
-                computeNetElapsedMs(cur.activeTimer) / 60_000,
-              ),
+              netMinutes: Math.round(netMs / 60_000),
+              timerMode: cur.timerMode,
+              focusPhase,
+              onBreak,
+              breakRemainingMinutes: breakRemMins,
             },
             tags: getActiveTagsFromSettings(cur.settings.custom_tags_json),
             subjectChapters: getChaptersForSubject(cur.chapters, activeSub)
@@ -3389,7 +4131,8 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     if (!hasDesktopPresence) return;
 
     const enabled = state.settings.presence_auto_pause_enabled === 'true';
-    const isTimerRunning = state.activeTimer.status === 'running';
+    const isOnBreak = state.activeBreak.status === 'running';
+    const isTimerRunning = state.activeTimer.status === 'running' && !isOnBreak;
 
     if (!enabled || !isTimerRunning) {
       lastPresenceConfigSig = '';
@@ -3439,6 +4182,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       const latest = get();
       if (
         latest.activeTimer.status !== 'running' ||
+        latest.activeBreak.status === 'running' ||
         latest.settings.presence_auto_pause_enabled !== 'true'
       ) {
         lastPresenceConfigSig = '';

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { formatClock, formatMinutesRounded } from '../utils/formatTime';
+import { formatMmSs } from '../utils/pomodoro';
 import { getSubjectMeta } from '../utils/subjects';
 import type {
   MiniNudgeStatePayload,
@@ -59,10 +60,30 @@ function MiniStopwatch() {
           data?.voiceWakeStage === 'awake' || data?.voiceWakeStage === 'standby'
             ? data.voiceWakeStage
             : 'off',
+        mode: data?.mode === 'pomodoro' ? 'pomodoro' : 'stopwatch',
+        phase:
+          data?.phase === 'pomodoro' ||
+          data?.phase === 'overtime' ||
+          data?.phase === 'break'
+            ? data.phase
+            : 'stopwatch',
+        targetMs: Number.isFinite(data?.targetMs) ? data.targetMs : 0,
+        round: Number.isFinite(data?.round) ? data.round : 0,
+        roundsBeforeLong: Number.isFinite(data?.roundsBeforeLong)
+          ? data.roundsBeforeLong
+          : 0,
+        breakRemainingSec: Number.isFinite(data?.breakRemainingSec)
+          ? data.breakRemainingSec
+          : 0,
+        onBreak: Boolean(data?.onBreak),
         receivedAt: data?.receivedAt || Date.now(),
       };
       setSnapshot(next);
-      setDisplayMs(next.elapsedMs);
+      setDisplayMs(
+        next.onBreak
+          ? Math.max(0, (next.breakRemainingSec || 0) * 1000)
+          : next.elapsedMs,
+      );
     });
 
     if (api.voiceStatus) {
@@ -110,6 +131,25 @@ function MiniStopwatch() {
 
   // Smooth rAF interpolation between 250ms main-window snapshots
   useEffect(() => {
+    if (snapshot.onBreak) {
+      const baseMs = Math.max(0, (snapshot.breakRemainingSec || 0) * 1000);
+      if (snapshot.status !== 'running') {
+        setDisplayMs(baseMs);
+        return;
+      }
+      let rafId = 0;
+      const tick = () => {
+        const snap = snapshotRef.current;
+        const delta = Math.max(0, Date.now() - (snap.receivedAt || Date.now()));
+        setDisplayMs(
+          Math.max(0, (snap.breakRemainingSec || 0) * 1000 - delta),
+        );
+        rafId = requestAnimationFrame(tick);
+      };
+      rafId = requestAnimationFrame(tick);
+      return () => cancelAnimationFrame(rafId);
+    }
+
     if (snapshot.status !== 'running') {
       setDisplayMs(snapshot.elapsedMs);
       return;
@@ -124,7 +164,13 @@ function MiniStopwatch() {
     };
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [snapshot.status, snapshot.elapsedMs, snapshot.receivedAt]);
+  }, [
+    snapshot.status,
+    snapshot.elapsedMs,
+    snapshot.receivedAt,
+    snapshot.onBreak,
+    snapshot.breakRemainingSec,
+  ]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -156,7 +202,7 @@ function MiniStopwatch() {
 
   const subjectMeta = getSubjectMeta(snapshot.subject);
   const canActOnElapsed =
-    snapshot.status !== 'idle' && displayMs >= 1000;
+    !snapshot.onBreak && snapshot.status !== 'idle' && displayMs >= 1000;
   const isVoiceAwake = snapshot.voiceWakeStage === 'awake';
   const showVoiceDot =
     !isVoiceAwake &&
@@ -337,6 +383,24 @@ function MiniStopwatch() {
     );
   }
 
+  const isPomodoroOvertime =
+    !snapshot.onBreak &&
+    snapshot.phase === 'overtime' &&
+    (snapshot.targetMs || 0) > 0 &&
+    displayMs >= (snapshot.targetMs || 0);
+  const isPomodoroCountdown =
+    !snapshot.onBreak &&
+    snapshot.mode === 'pomodoro' &&
+    (snapshot.targetMs || 0) > 0 &&
+    !isPomodoroOvertime;
+  const formattedMiniClock = snapshot.onBreak
+    ? formatMmSs(Math.ceil(displayMs / 1000))
+    : isPomodoroOvertime
+      ? `+${formatClock(Math.max(0, displayMs - (snapshot.targetMs || 0)))}`
+      : isPomodoroCountdown
+        ? formatMmSs(Math.ceil(Math.max(0, (snapshot.targetMs || 0) - displayMs) / 1000))
+        : formatClock(displayMs);
+
   return (
     <div
       className={`mini-pill state-${snapshot.status} ${
@@ -349,16 +413,22 @@ function MiniStopwatch() {
         <div className="mini-context">
           <span
             className="mini-subject-pill subject-pill"
-            data-subject={subjectMeta.colorToken}
+            data-subject={snapshot.onBreak ? 'subject-general' : subjectMeta.colorToken}
           >
             <span className="subject-dot" />
-            {subjectMeta.code}
+            {snapshot.onBreak ? 'Break' : subjectMeta.code}
           </span>
           <span
             className="mini-lecture-title"
-            title={snapshot.lectureName || 'Ready to focus'}
+            title={
+              snapshot.onBreak
+                ? 'Break in progress'
+                : snapshot.lectureName || 'Ready to focus'
+            }
           >
-            {snapshot.lectureName || 'Ready to focus'}
+            {snapshot.onBreak
+              ? 'Rest & Recharge'
+              : snapshot.lectureName || 'Ready to focus'}
           </span>
         </div>
 
@@ -412,7 +482,12 @@ function MiniStopwatch() {
               aria-label="Voice standby"
             />
           )}
-          <span className="mini-clock mono">{formatClock(displayMs)}</span>
+          <span className="mini-clock mono">{formattedMiniClock}</span>
+          {!snapshot.onBreak && isPomodoroOvertime && (
+            <span className="mini-adj-tag mono" title="Flow-State Overtime">
+              OT
+            </span>
+          )}
           {isVoiceAwake && (
             <span className="mini-awake-pill" title="Awake — speak command">
               Listening...

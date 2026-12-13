@@ -45,6 +45,10 @@ export interface GeminiInterpretRequest {
     lectureName: string;
     subject: string;
     netMinutes: number;
+    timerMode?: "stopwatch" | "pomodoro";
+    focusPhase?: "focus" | "overtime";
+    onBreak?: boolean;
+    breakRemainingMinutes?: number;
   };
   tags: Array<{ code: string; label: string }>;
   subjectChapters?: string[];
@@ -469,7 +473,7 @@ function buildGeminiVoicePrompt(req: GeminiInterpretRequest): string {
     "You are the strict, app-wide voice intent router for Lapwork, a desktop & mobile focus studio.",
     "The user may speak English, Hindi, or Hinglish naturally (including phonetic slips like 'स्टार्टस' -> analytics, 'टॉपिक' -> topic/tag, 'लेक्चर' -> Lecture, 'लीनियर अलजेब्रा' -> Linear Algebra).",
     `Wake word: "${req.wakeWord}". Current voice stage: "${req.wakeStage}".`,
-    `Current timer state: status="${req.activeTimer.status}", currentTitle="${req.activeTimer.lectureName}", currentTag="${req.activeTimer.subject}", netMinutes=${req.activeTimer.netMinutes}.`,
+    `Current timer state: status="${req.activeTimer.status}", timerMode="${req.activeTimer.timerMode || "stopwatch"}", focusPhase="${req.activeTimer.focusPhase || "focus"}", onBreak=${Boolean(req.activeTimer.onBreak)}${req.activeTimer.onBreak && req.activeTimer.breakRemainingMinutes !== undefined ? ` (${req.activeTimer.breakRemainingMinutes}m left)` : ""}, currentTitle="${req.activeTimer.lectureName}", currentTag="${req.activeTimer.subject}", netMinutes=${req.activeTimer.netMinutes}.`,
     `Available tag codes: ${tagList || "General (General)"}.`,
     chaptersLine,
     undoLine,
@@ -517,6 +521,9 @@ function buildGeminiVoicePrompt(req: GeminiInterpretRequest): string {
     '- "set_theme": switch appearance (`theme`: "dark"|"light"|"toggle"). E.g. "डार्क मोड से लाइट मोड कर दो" -> theme:"light".',
     '- "app_action": global action (`action`: "sync_now"|"open_mini_window"|"close_mini_window"|"toggle_mini_window"|"camera_guard_on"|"camera_guard_off"|"mute_tts"|"unmute_tts"). E.g. "mini window kholo" / "मिनी विंडो खोलो" -> "open_mini_window"; "mini window band karo" / "main window kholo" / "बड़ी विंडो खोलो" -> "close_mini_window".',
     '- "query_stats": speak live stats without leaving screen (`scope`: "today"|"week"|"streak"|"active"|"chapter", optional `chapter`: string | null). E.g. "आज कितनी पढ़ाई हुई?" -> scope:"today"; "मेरी स्ट्रीक कितनी है?" -> scope:"streak"; "अभी कितना टाइम हो गया?" -> scope:"active"; "लीनियर अलजेब्रा में कितने घंटे लगे?" -> `{"intent":"query_stats","scope":"chapter","chapter":"Linear Algebra"}`; "इस चैप्टर में कितना टाइम हो गया?" -> `{"intent":"query_stats","scope":"chapter","chapter":null}`.',
+    '- "set_timer_mode": switch focus pacing (`timerMode`: "stopwatch"|"pomodoro", optional `preset`: "classic"|"deep"|"ultradian"|"custom", optional integers `focusMinutes` 5..180, `shortBreakMinutes` 1..45, `longBreakMinutes` 5..60, `roundsBeforeLong` 1..8, optional booleans `autoStartBreak`, `flowOvertimeEnabled`). Presets: 25/5="classic", 50/10="deep", 90/20="ultradian". Examples: "50 10 पोमोडोरो लगाओ" -> `{"intent":"set_timer_mode","timerMode":"pomodoro","preset":"deep"}`; "90 20 अल्ट्राडियन शुरू करो" -> chain set_timer_mode(ultradian) + start; "कस्टम 45 15 लगाओ" -> preset:"custom", focusMinutes:45, shortBreakMinutes:15; "स्टॉपवॉच मोड लगाओ" -> timerMode:"stopwatch"; "फ्लो ओवरटाइम बंद कर दो" -> timerMode:"pomodoro", flowOvertimeEnabled:false.',
+    '- "break_control": manage dedicated study breaks (`action`: "save_and_take_break"|"start_break"|"pause_break"|"resume_break"|"extend_break"|"skip_break"|"break_status", optional `minutes`: integer 1..60). Examples: "सेव करके ब्रेक ले लो" / "save and take a break" -> action:"save_and_take_break"; "10 मिनट का ब्रेक लो" -> action:"start_break", minutes:10; "ब्रेक पाज़ करो" -> action:"pause_break"; "ब्रेक फिर से शुरू करो" -> action:"resume_break"; "ब्रेक 5 मिनट बढ़ाओ" -> action:"extend_break", minutes:5; "ब्रेक खत्म करो" / "back to study" -> action:"skip_break"; "ब्रेक में कितना टाइम बचा है?" -> action:"break_status".',
+    '- "micro_break_control": manage Guided Micro-Breaks (`action`: "enable"|"disable"|"start_now"|"postpone"|"skip", optional `intervalMinutes`: 20|25|30|45, optional `durationSeconds`: 20|30|60, optional `postponeMinutes`: integer). Examples: "माइक्रो ब्रेक ऑन करो" -> action:"enable"; "हर 30 मिनट में माइक्रो ब्रेक लगाओ" -> action:"enable", intervalMinutes:30; "माइक्रो ब्रेक 5 मिनट टाल दो" -> action:"postpone", postponeMinutes:5; "माइक्रो ब्रेक अभी शुरू करो" -> action:"start_now"; "माइक्रो ब्रेक स्किप करो" -> action:"skip".',
     '- "open_window": restore/maximize main desktop window.',
     '- "hide_window": hide/minimize app to System Tray.',
     '- "sleep_voice": return voice assistant to Standby.',

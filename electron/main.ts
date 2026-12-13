@@ -119,6 +119,7 @@ let db: any = null;
 let SQL: any = null;
 let isRunning = false;
 let currentTimerStatus: "idle" | "running" | "paused" = "idle";
+let currentOnBreak = false;
 let isMinimizingFromMini = false;
 let wasMainWindowMaximized = false;
 let suppressMiniOnMinimize = false;
@@ -1275,6 +1276,33 @@ function setupIpcHandlers() {
                 snapshotOrRunning.voiceWakeStage === "awake"
                   ? snapshotOrRunning.voiceWakeStage
                   : "off",
+              mode:
+                snapshotOrRunning.mode === "pomodoro"
+                  ? "pomodoro"
+                  : "stopwatch",
+              phase:
+                snapshotOrRunning.phase === "pomodoro" ||
+                snapshotOrRunning.phase === "overtime" ||
+                snapshotOrRunning.phase === "break"
+                  ? snapshotOrRunning.phase
+                  : "stopwatch",
+              targetMs: Number.isFinite(snapshotOrRunning.targetMs)
+                ? snapshotOrRunning.targetMs
+                : 0,
+              round: Number.isFinite(snapshotOrRunning.round)
+                ? snapshotOrRunning.round
+                : 0,
+              roundsBeforeLong: Number.isFinite(
+                snapshotOrRunning.roundsBeforeLong,
+              )
+                ? snapshotOrRunning.roundsBeforeLong
+                : 0,
+              breakRemainingSec: Number.isFinite(
+                snapshotOrRunning.breakRemainingSec,
+              )
+                ? snapshotOrRunning.breakRemainingSec
+                : 0,
+              onBreak: Boolean(snapshotOrRunning.onBreak),
               receivedAt: Date.now(),
             }
           : {
@@ -1286,6 +1314,13 @@ function setupIpcHandlers() {
               subject: "General",
               subtractedMs: 0,
               voiceWakeStage: "off",
+              mode: "stopwatch",
+              phase: "stopwatch",
+              targetMs: 0,
+              round: 0,
+              roundsBeforeLong: 0,
+              breakRemainingSec: 0,
+              onBreak: false,
               receivedAt: Date.now(),
             };
 
@@ -1293,6 +1328,10 @@ function setupIpcHandlers() {
       if (payload.status !== currentTimerStatus) {
         currentTimerStatus = payload.status;
         idleNudgeManager.onTimerStatusChanged(payload.status);
+      }
+      if (payload.onBreak !== currentOnBreak) {
+        currentOnBreak = payload.onBreak;
+        idleNudgeManager.onBreakStateChanged(payload.onBreak);
       }
       if (newRunning !== isRunning) {
         isRunning = newRunning;

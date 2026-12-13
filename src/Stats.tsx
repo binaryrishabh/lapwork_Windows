@@ -47,6 +47,7 @@ function Stats() {
   const sessions = useStudyStore((s) => s.sessions);
   const chapters = useStudyStore((s) => s.chapters);
   const settings = useStudyStore((s) => s.settings);
+  const breakHistoryByDate = useStudyStore((s) => s.breakHistoryByDate);
   const toggleChapterDone = useStudyStore((s) => s.toggleChapterDone);
   const addChapter = useStudyStore((s) => s.addChapter);
   const renameChapter = useStudyStore((s) => s.renameChapter);
@@ -325,6 +326,38 @@ function Stats() {
       </header>
 
       <StatsCards summary={summary} />
+
+      {(() => {
+        const todayRest = breakHistoryByDate[getLocalDateKey()] ?? {
+          totalSeconds: 0,
+          breakCount: 0,
+          focusBlocksCompleted: 0,
+        };
+        const restMins = Math.round(todayRest.totalSeconds / 60);
+        if (
+          todayRest.breakCount === 0 &&
+          todayRest.focusBlocksCompleted === 0
+        ) {
+          return null;
+        }
+        return (
+          <div className="rest-summary-line mono">
+            <span>
+              Today&apos;s Rest: <strong>{restMins}m</strong> ({todayRest.breakCount}{' '}
+              {todayRest.breakCount === 1 ? 'break' : 'breaks'})
+            </span>
+            {todayRest.focusBlocksCompleted > 0 && (
+              <span>
+                · <strong>{todayRest.focusBlocksCompleted}</strong> focus{' '}
+                {todayRest.focusBlocksCompleted === 1 ? 'block' : 'blocks'} completed
+              </span>
+            )}
+            <span className="rest-summary-note">
+              · Separate from study totals
+            </span>
+          </div>
+        );
+      })()}
 
       {videoCoverage.count > 0 && (
         <section className="surface-card video-coverage-banner">

@@ -61,6 +61,36 @@ export type VoiceCommand =
   | { type: 'set_theme'; theme: 'dark' | 'light' | 'toggle' }
   | { type: 'app_action'; action: VoiceAppActionKind }
   | { type: 'query_stats'; scope: VoiceStatsScope; chapter?: string | null }
+  | {
+      type: 'set_timer_mode';
+      timerMode: 'stopwatch' | 'pomodoro';
+      preset?: 'classic' | 'deep' | 'ultradian' | 'custom';
+      focusMinutes?: number;
+      shortBreakMinutes?: number;
+      longBreakMinutes?: number;
+      roundsBeforeLong?: number;
+      autoStartBreak?: boolean;
+      flowOvertimeEnabled?: boolean;
+    }
+  | {
+      type: 'break_control';
+      action:
+        | 'save_and_take_break'
+        | 'start_break'
+        | 'pause_break'
+        | 'resume_break'
+        | 'extend_break'
+        | 'skip_break'
+        | 'break_status';
+      minutes?: number;
+    }
+  | {
+      type: 'micro_break_control';
+      action: 'enable' | 'disable' | 'start_now' | 'postpone' | 'skip';
+      intervalMinutes?: number;
+      durationSeconds?: number;
+      postponeMinutes?: number;
+    }
   | { type: 'open_window' }
   | { type: 'hide_window' }
   | { type: 'sleep_voice' }
@@ -1071,12 +1101,209 @@ export function parseVoiceTranscript(
     }
   }
 
+  // Adaptive Pomodoro / Ultradian / Stopwatch Mode Switching & Guided Micro-Break / Break Controls
+  if (
+    matchesRelaxedCommand(
+      remainder,
+      [
+        'stopwatch mode',
+        'flowtime mode',
+        'switch to stopwatch',
+        'use stopwatch',
+        'stopwatch lagao',
+        'stopwatch wapas lagao',
+      ],
+      [],
+    )
+  ) {
+    return { type: 'set_timer_mode', timerMode: 'stopwatch' };
+  }
+
+  if (/\b(?:flow\s*overtime|overtime)\b/i.test(remainder)) {
+    if (/\b(?:off|disable|band|stop)\b/i.test(remainder)) {
+      return {
+        type: 'set_timer_mode',
+        timerMode: 'pomodoro',
+        flowOvertimeEnabled: false,
+      };
+    }
+    if (/\b(?:on|enable|chalu|start)\b/i.test(remainder)) {
+      return {
+        type: 'set_timer_mode',
+        timerMode: 'pomodoro',
+        flowOvertimeEnabled: true,
+      };
+    }
+  }
+
+  if (/\bauto\s*start\s*break\b/i.test(remainder)) {
+    if (/\b(?:off|disable|band)\b/i.test(remainder)) {
+      return {
+        type: 'set_timer_mode',
+        timerMode: 'pomodoro',
+        autoStartBreak: false,
+      };
+    }
+    if (/\b(?:on|enable|chalu)\b/i.test(remainder)) {
+      return {
+        type: 'set_timer_mode',
+        timerMode: 'pomodoro',
+        autoStartBreak: true,
+      };
+    }
+  }
+
+  if (
+    /\b(?:pomodoro|ultradian|25\s*(?:by|\/|\s+)\s*5|50\s*(?:by|\/|\s+)\s*10|90\s*(?:by|\/|\s+)\s*20)\b/i.test(
+      remainder,
+    )
+  ) {
+    if (/\b90\b.*\b20\b|\bultradian\b/i.test(remainder)) {
+      return { type: 'set_timer_mode', timerMode: 'pomodoro', preset: 'ultradian' };
+    }
+    if (/\b50\b.*\b10\b/i.test(remainder)) {
+      return { type: 'set_timer_mode', timerMode: 'pomodoro', preset: 'deep' };
+    }
+    if (/\b25\b.*\b5\b|\bclassic\b/i.test(remainder)) {
+      return { type: 'set_timer_mode', timerMode: 'pomodoro', preset: 'classic' };
+    }
+    const nums = remainder.match(/\b(\d{1,3})\b/g)?.map(Number) ?? [];
+    if (nums.length >= 2 && nums[0] >= 5 && nums[0] <= 180 && nums[1] >= 1 && nums[1] <= 45) {
+      return {
+        type: 'set_timer_mode',
+        timerMode: 'pomodoro',
+        preset: 'custom',
+        focusMinutes: nums[0],
+        shortBreakMinutes: nums[1],
+      };
+    }
+    return { type: 'set_timer_mode', timerMode: 'pomodoro' };
+  }
+
+  // Guided Micro-Break controls
+  if (/\bmicro[\s-]*breaks?\b/i.test(remainder)) {
+    const durationMatch = remainder.match(
+      /\b(\d+|one|two|three|five|ten|fifteen|twenty|twenty five|thirty|forty five)\s*(?:min|mins|minute|minutes)\b/i,
+    );
+    const parsedMins = durationMatch
+      ? parseSpokenMinutes(durationMatch[0])
+      : null;
+    if (/\b(?:off|disable|stop|band)\b/i.test(remainder)) {
+      return { type: 'micro_break_control', action: 'disable' };
+    }
+    if (/\b(?:postpone|snooze|later|baad)\b/i.test(remainder)) {
+      return {
+        type: 'micro_break_control',
+        action: 'postpone',
+        postponeMinutes: parsedMins ?? 5,
+      };
+    }
+    if (/\b(?:skip|dismiss|done|hata)\b/i.test(remainder)) {
+      return { type: 'micro_break_control', action: 'skip' };
+    }
+    if (/\b(?:start|do|take|begin)\b/i.test(remainder) && !/\bevery\b/i.test(remainder)) {
+      return { type: 'micro_break_control', action: 'start_now' };
+    }
+    return {
+      type: 'micro_break_control',
+      action: 'enable',
+      ...(parsedMins && [20, 25, 30, 45].includes(parsedMins)
+        ? { intervalMinutes: parsedMins }
+        : {}),
+    };
+  }
+
+  // Dedicated Break controls (BEFORE pause/resume/save catch-alls)
+  if (
+    /\b(?:save\s+and\s+(?:take|start)\s+(?:a\s+)?break|save\s+karke\s+break)\b/i.test(
+      remainder,
+    )
+  ) {
+    return { type: 'break_control', action: 'save_and_take_break' };
+  }
+  if (
+    matchesRelaxedCommand(
+      remainder,
+      ['pause break', 'pause the break', 'break pause', 'break pause karo'],
+      [],
+    )
+  ) {
+    return { type: 'break_control', action: 'pause_break' };
+  }
+  if (
+    matchesRelaxedCommand(
+      remainder,
+      ['resume break', 'resume the break', 'continue break', 'break resume', 'break resume karo'],
+      [],
+    )
+  ) {
+    return { type: 'break_control', action: 'resume_break' };
+  }
+  if (
+    matchesRelaxedCommand(
+      remainder,
+      [
+        'skip break',
+        'end break',
+        'stop break',
+        'finish break',
+        'back to study',
+        'break khatam',
+        'break khatam karo',
+        'break band karo',
+      ],
+      [],
+    )
+  ) {
+    return { type: 'break_control', action: 'skip_break' };
+  }
+  if (
+    matchesRelaxedCommand(
+      remainder,
+      ['break status', 'break time', 'break left', 'how much break'],
+      ['how much break is left'],
+    )
+  ) {
+    return { type: 'break_control', action: 'break_status' };
+  }
+  if (
+    /\b(?:extend|add)\b.*\bbreak\b|\bbreak\b.*\b(?:extend|add|badha|badhao)\b/i.test(
+      remainder,
+    )
+  ) {
+    const durMatch = remainder.match(
+      /\b(\d+|one|two|three|five|ten|fifteen|twenty|twenty five|thirty|forty five|sixty)\s*(?:min|mins|minute|minutes|hr|hour|hours)?\b/i,
+    );
+    const mins = (durMatch ? parseSpokenMinutes(durMatch[0]) : null) ?? 5;
+    return { type: 'break_control', action: 'extend_break', minutes: mins };
+  }
+  if (
+    matchesRelaxedCommand(
+      remainder,
+      ['take break', 'take a break', 'start break', 'start a break', 'break lo', 'break shuru karo'],
+      [],
+    ) ||
+    /^(?:take|start)\s+(?:a\s+)?(?:short\s+|long\s+)?(?:\d+|one|two|three|five|ten|fifteen|twenty|twenty five|thirty)\s*(?:min|mins|minute|minutes)?\s+break$/i.test(
+      remainder,
+    )
+  ) {
+    const durMatch = remainder.match(
+      /\b(\d+|one|two|three|five|ten|fifteen|twenty|twenty five|thirty|forty five|sixty)\s*(?:min|mins|minute|minutes|hr|hour|hours)?\b/i,
+    );
+    const mins = durMatch ? parseSpokenMinutes(durMatch[0]) : null;
+    return {
+      type: 'break_control',
+      action: 'start_break',
+      ...(mins !== null ? { minutes: mins } : {}),
+    };
+  }
+
   // Pause / Hold / Break
   if (
     matchesRelaxedCommand(
       remainder,
       ['pause', 'pause timer', 'pause session', 'pause the session', 'hold', 'break', 'rok do', 'ruko'],
-      ['take a break'],
+      [],
     )
   ) {
     return { type: 'pause' };

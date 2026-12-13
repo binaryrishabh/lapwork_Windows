@@ -7,6 +7,10 @@ import {
 import { getLocalDateKey, type StudyTag } from '../types/study';
 import { formatMs } from '../utils/formatTime';
 import {
+  computeBreakRemainingSeconds,
+  POMODORO_PRESETS,
+} from '../utils/pomodoro';
+import {
   computeSingleChapterStats,
   computeStudyStreaks,
   extractDateKey,
@@ -79,6 +83,10 @@ export interface VoiceController {
           lectureName: string;
           subject: string;
           netMinutes: number;
+          timerMode?: 'stopwatch' | 'pomodoro';
+          focusPhase?: 'focus' | 'overtime';
+          onBreak?: boolean;
+          breakRemainingMinutes?: number;
         };
         tags: StudyTag[];
         subjectChapters?: string[];
@@ -109,6 +117,21 @@ export type VoiceCommandStoreSlice = Pick<
   | 'sessions'
   | 'chapters'
   | 'settings'
+  | 'timerMode'
+  | 'pomodoroConfig'
+  | 'activeBreak'
+  | 'microBreakConfig'
+  | 'setTimerModeConfig'
+  | 'setMicroBreakConfig'
+  | 'saveAndTakeBreak'
+  | 'startBreak'
+  | 'pauseBreak'
+  | 'resumeBreak'
+  | 'extendBreak'
+  | 'skipBreak'
+  | 'startMicroBreakNow'
+  | 'postponeMicroBreak'
+  | 'skipMicroBreak'
   | 'start'
   | 'pause'
   | 'resume'
@@ -1041,6 +1064,243 @@ export async function executeVoiceCommand(
       }
       break;
     }
+
+    case 'set_timer_mode': {
+      await store.setTimerModeConfig({
+        timerMode: command.timerMode,
+        preset: command.preset,
+        focusMinutes: command.focusMinutes,
+        shortBreakMinutes: command.shortBreakMinutes,
+        longBreakMinutes: command.longBreakMinutes,
+        roundsBeforeLong: command.roundsBeforeLong,
+        autoStartBreak: command.autoStartBreak,
+        flowOvertimeEnabled: command.flowOvertimeEnabled,
+      });
+      if (command.timerMode === 'stopwatch') {
+        result = {
+          executed: true,
+          feedbackText: 'Switched to Stopwatch mode',
+          toastMessage: 'Mode: Stopwatch',
+          tone: 'success',
+        };
+      } else {
+        const presetId = command.preset ?? store.pomodoroConfig.preset;
+        const focusM =
+          command.focusMinutes ??
+          (presetId !== 'custom'
+            ? POMODORO_PRESETS[presetId].focusMinutes
+            : store.pomodoroConfig.focusMinutes);
+        const breakM =
+          command.shortBreakMinutes ??
+          (presetId !== 'custom'
+            ? POMODORO_PRESETS[presetId].shortBreakMinutes
+            : store.pomodoroConfig.shortBreakMinutes);
+        const detail =
+          command.flowOvertimeEnabled === false
+            ? 'Pomodoro flow overtime off'
+            : command.flowOvertimeEnabled === true
+              ? 'Pomodoro flow overtime enabled'
+              : command.autoStartBreak !== undefined
+                ? `Auto break ${command.autoStartBreak ? 'enabled' : 'disabled'}`
+                : `${focusM} ${breakM} Pomodoro mode`;
+        result = {
+          executed: true,
+          feedbackText: detail,
+          toastMessage: detail,
+          tone: 'success',
+        };
+      }
+      break;
+    }
+
+    case 'break_control': {
+      switch (command.action) {
+        case 'save_and_take_break': {
+          const out = await store.saveAndTakeBreak(nowMs);
+          result = {
+            executed: true,
+            feedbackText: out.session
+              ? `Saved session and started a ${out.breakMinutes} minute break`
+              : `Started a ${out.breakMinutes} minute break`,
+            toastMessage: out.session
+              ? `Saved "${out.session.name}" · ${out.breakMinutes}m break started`
+              : `${out.breakMinutes}m break started`,
+            tone: 'success',
+          };
+          break;
+        }
+        case 'start_break': {
+          const started = await store.startBreak(command.minutes, undefined, nowMs);
+          result = {
+            executed: true,
+            feedbackText: `Started a ${started.breakMinutes} minute break`,
+            toastMessage: `${started.breakMinutes}m break started`,
+            tone: 'success',
+          };
+          break;
+        }
+        case 'pause_break': {
+          if (store.activeBreak.status !== 'running') {
+            result = {
+              executed: false,
+              feedbackText: 'No active break running',
+              toastMessage: 'No active break running',
+              tone: 'warning',
+            };
+            break;
+          }
+          await store.pauseBreak(nowMs);
+          result = {
+            executed: true,
+            feedbackText: 'Break paused',
+            toastMessage: 'Break paused',
+            tone: 'info',
+          };
+          break;
+        }
+        case 'resume_break': {
+          if (store.activeBreak.status !== 'paused') {
+            result = {
+              executed: false,
+              feedbackText: 'No paused break to resume',
+              toastMessage: 'No paused break to resume',
+              tone: 'warning',
+            };
+            break;
+          }
+          await store.resumeBreak(nowMs);
+          result = {
+            executed: true,
+            feedbackText: 'Break resumed',
+            toastMessage: 'Break resumed',
+            tone: 'success',
+          };
+          break;
+        }
+        case 'extend_break': {
+          const mins = command.minutes ?? 5;
+          const out = await store.extendBreak(mins, nowMs);
+          result = {
+            executed: true,
+            feedbackText: `Added ${mins} minutes to break`,
+            toastMessage: `Break extended +${mins}m (${Math.round(out.targetSeconds / 60)}m total)`,
+            tone: 'success',
+          };
+          break;
+        }
+        case 'skip_break': {
+          if (store.activeBreak.status === 'idle') {
+            result = {
+              executed: false,
+              feedbackText: 'No break active',
+              toastMessage: 'No break active',
+              tone: 'info',
+            };
+            break;
+          }
+          const skipped = await store.skipBreak(nowMs);
+          const mins = Math.round(skipped.recordedSeconds / 60);
+          result = {
+            executed: true,
+            feedbackText: 'Break ended, ready to study',
+            toastMessage:
+              mins > 0
+                ? `Break ended (${mins}m logged separately)`
+                : 'Break ended',
+            tone: 'info',
+          };
+          break;
+        }
+        case 'break_status': {
+          if (store.activeBreak.status === 'idle') {
+            result = {
+              executed: true,
+              feedbackText: 'No break active right now',
+              toastMessage: 'No active break',
+              tone: 'info',
+            };
+            break;
+          }
+          const remSec = computeBreakRemainingSeconds(store.activeBreak, nowMs);
+          const remMins = Math.max(1, Math.ceil(remSec / 60));
+          result = {
+            executed: true,
+            feedbackText: `${remMins} minute${remMins === 1 ? '' : 's'} left in break`,
+            toastMessage: `Break remaining: ${Math.floor(remSec / 60)}m ${remSec % 60}s`,
+            tone: 'info',
+          };
+          break;
+        }
+      }
+      break;
+    }
+
+    case 'micro_break_control': {
+      switch (command.action) {
+        case 'enable': {
+          await store.setMicroBreakConfig({
+            enabled: true,
+            ...(command.intervalMinutes !== undefined
+              ? { intervalMinutes: command.intervalMinutes }
+              : {}),
+            ...(command.durationSeconds !== undefined
+              ? { durationSeconds: command.durationSeconds }
+              : {}),
+          });
+          const mins =
+            command.intervalMinutes ?? store.microBreakConfig.intervalMinutes;
+          result = {
+            executed: true,
+            feedbackText: `Guided micro-breaks enabled every ${mins} minutes`,
+            toastMessage: `Micro-breaks on (every ${mins}m)`,
+            tone: 'success',
+          };
+          break;
+        }
+        case 'disable': {
+          await store.setMicroBreakConfig({ enabled: false });
+          result = {
+            executed: true,
+            feedbackText: 'Guided micro-breaks disabled',
+            toastMessage: 'Micro-breaks off',
+            tone: 'info',
+          };
+          break;
+        }
+        case 'start_now': {
+          store.startMicroBreakNow(nowMs);
+          result = {
+            executed: true,
+            feedbackText: 'Starting quick micro-break',
+            toastMessage: 'Micro-break started',
+            tone: 'success',
+          };
+          break;
+        }
+        case 'postpone': {
+          const mins = command.postponeMinutes ?? 5;
+          store.postponeMicroBreak(mins, nowMs);
+          result = {
+            executed: true,
+            feedbackText: `Micro-break postponed ${mins} minutes`,
+            toastMessage: `Micro-break +${mins}m`,
+            tone: 'info',
+          };
+          break;
+        }
+        case 'skip': {
+          store.skipMicroBreak(nowMs);
+          result = {
+            executed: true,
+            feedbackText: 'Micro-break skipped',
+            toastMessage: 'Micro-break skipped',
+            tone: 'info',
+          };
+          break;
+        }
+      }
+      break;
+    }
   }
 
   const effectiveTtsEnabled =
@@ -1089,6 +1349,8 @@ export async function executeVoiceCommand(
       command.type === 'discard' ||
       command.type === 'undo_discard' ||
       command.type === 'query_stats' ||
+      command.type === 'set_timer_mode' ||
+      command.type === 'break_control' ||
       command.type === 'set_theme') &&
     typeof window !== 'undefined' &&
     typeof window.electronAPI?.appRevealFromVoice === 'function'
@@ -1208,6 +1470,10 @@ class ElectronHybridSpeechController implements VoiceController {
           lectureName: string;
           subject: string;
           netMinutes: number;
+          timerMode?: 'stopwatch' | 'pomodoro';
+          focusPhase?: 'focus' | 'overtime';
+          onBreak?: boolean;
+          breakRemainingMinutes?: number;
         };
         tags: StudyTag[];
         subjectChapters?: string[];
