@@ -16,6 +16,7 @@ export interface VoiceWakeActivationDecision {
 export function decideVoiceWakeWindowAction(state: {
   isMainVisible: boolean;
   isMiniVisible: boolean;
+  isMainMinimized?: boolean;
 }): VoiceWakeActivationDecision {
   if (state.isMiniVisible) {
     return {
@@ -25,7 +26,7 @@ export function decideVoiceWakeWindowAction(state: {
       revealedMain: false,
     };
   }
-  if (!state.isMainVisible) {
+  if (!state.isMainVisible || state.isMainMinimized) {
     return {
       action: 'reveal_main',
       mode: 'main',

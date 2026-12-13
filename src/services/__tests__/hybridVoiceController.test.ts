@@ -38,7 +38,13 @@ import {
   isGenuineConnectivityError,
 } from '../hybridVoiceController';
 import {
+  buildStandbyWakeGrammar,
   classifyStandbyWakeUtterance,
+  getStandbyWakeRecognizerDebugInfo,
+  releaseStandbyWakeRecognizer,
+  setStandbyWakeModelLoaderForTest,
+  STANDBY_WAKE_GATE_TIMEOUT_MS,
+  transcribeStandbyWakeGateWithVosk,
 } from '../voskVoiceEngine';
 import {
   beginPlaybackMute,
@@ -2777,5 +2783,314 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
       { type: 'discard' },
       { type: 'hide_window' },
     ]);
+  });
+
+  test('v3.7.5 features: 3-token Vosk wake grammar, persistent recognizer reuse, minimize_window separation, taskbar wake & ensureAudioAlive recovery', async () => {
+    // 1. Constrained 3-token standby wake grammar
+    expect(STANDBY_WAKE_GATE_TIMEOUT_MS).toBe(1500);
+    const defaultGrammar = JSON.parse(buildStandbyWakeGrammar('timer')) as string[];
+    expect(defaultGrammar).toEqual(['timer', 'undo', '[unk]']);
+    const customGrammarJson = buildStandbyWakeGrammar('  Jarvis ');
+    const customGrammar = JSON.parse(customGrammarJson) as string[];
+    expect(customGrammar).toEqual(['jarvis', 'undo', '[unk]']);
+
+    // 2. Persistent single KaldiRecognizer reuse, busy drop & 2-strike timeout recovery
+    let createdCount = 0;
+    let removedCount = 0;
+    let acceptCalls = 0;
+    let mode: 'immediate' | 'hang' | 'hang_once' = 'immediate';
+    let lastCreatedRecognizer: (EventTarget & {
+      setWords: (v: boolean) => void;
+      acceptWaveformFloat: (pcm: Float32Array, sr: number) => void;
+      retrieveFinalResult: () => void;
+      remove: () => void;
+    }) | null = null;
+
+    class MockWakeRecognizer extends EventTarget {
+      setWords(_v: boolean) {}
+      acceptWaveformFloat(_pcm: Float32Array, _sr: number) {
+        acceptCalls += 1;
+      }
+      retrieveFinalResult() {
+        if (mode === 'hang' || mode === 'hang_once') {
+          if (mode === 'hang_once') mode = 'immediate';
+          return;
+        }
+        queueMicrotask(() => {
+          this.dispatchEvent(
+            new CustomEvent('result', {
+              detail: {
+                result: {
+                  text: 'timer [unk]',
+                  result: [
+                    { word: 'timer', start: 0.1, end: 0.45 },
+                    { word: '[unk]', start: 0.6, end: 1.05 },
+                  ],
+                },
+              },
+            }),
+          );
+        });
+      }
+      remove() {
+        removedCount += 1;
+      }
+    }
+
+    const mockModel = {
+      KaldiRecognizer: function (_sr: number, _grammar?: string) {
+        createdCount += 1;
+        lastCreatedRecognizer = new MockWakeRecognizer();
+        return lastCreatedRecognizer;
+      } as any,
+    } as any;
+
+    setStandbyWakeModelLoaderForTest(async () => mockModel);
+
+    try {
+      const grammarJson = buildStandbyWakeGrammar('timer');
+      const pcm = new Float32Array(8000);
+
+      // Call 1 + Call 2 reuse exact same single KaldiRecognizer instance
+      const r1 = await transcribeStandbyWakeGateWithVosk(
+        'http://127.0.0.1/mock.tar.gz',
+        pcm,
+        grammarJson,
+        1500,
+      );
+      expect(r1.text).toBe('timer');
+      expect(r1.rawText).toBe('timer [unk]');
+      expect(createdCount).toBe(1);
+      expect(removedCount).toBe(0);
+
+      const r2 = await transcribeStandbyWakeGateWithVosk(
+        'http://127.0.0.1/mock.tar.gz',
+        pcm,
+        grammarJson,
+        1500,
+      );
+      expect(r2.text).toBe('timer');
+      expect(createdCount).toBe(1);
+      expect(removedCount).toBe(0);
+      expect(getStandbyWakeRecognizerDebugInfo().hasCachedRecognizer).toBe(true);
+
+      // Changing wake grammar removes previous recognizer cleanly (zero leak) and creates 1 new one
+      const r3 = await transcribeStandbyWakeGateWithVosk(
+        'http://127.0.0.1/mock.tar.gz',
+        pcm,
+        customGrammarJson,
+        1500,
+      );
+      expect(r3.text).toBe('timer');
+      expect(createdCount).toBe(2);
+      expect(removedCount).toBe(1);
+
+      // Concurrent call while first is pending drops immediately with skippedBusy
+      mode = 'hang_once';
+      const firstHanging = transcribeStandbyWakeGateWithVosk(
+        'http://127.0.0.1/mock.tar.gz',
+        pcm,
+        customGrammarJson,
+        50,
+      );
+      // Let microtask acquire model & set wakeGateInFlight before firing 2nd call
+      await new Promise((r) => setTimeout(r, 5));
+      const busyDropped = await transcribeStandbyWakeGateWithVosk(
+        'http://127.0.0.1/mock.tar.gz',
+        pcm,
+        customGrammarJson,
+        50,
+      );
+      expect(busyDropped.skippedBusy).toBe(true);
+      expect(acceptCalls).toBe(4);
+
+      // First timeout resolves timedOut without destroying recognizer
+      const timedOut1 = await firstHanging;
+      expect(timedOut1.timedOut).toBe(true);
+      expect(removedCount).toBe(1);
+
+      // Consecutive second timeout on a stuck worker frees recognizer & rejects so standby reloads cleanly
+      mode = 'hang';
+      let timeoutRejectedMsg = '';
+      try {
+        await transcribeStandbyWakeGateWithVosk(
+          'http://127.0.0.1/mock.tar.gz',
+          pcm,
+          customGrammarJson,
+          40,
+        );
+      } catch (err) {
+        timeoutRejectedMsg = err instanceof Error ? err.message : String(err);
+      }
+      expect(timeoutRejectedMsg).toMatch(/timed out twice/i);
+      expect(removedCount).toBe(2);
+      expect(getStandbyWakeRecognizerDebugInfo().hasCachedRecognizer).toBe(false);
+    } finally {
+      releaseStandbyWakeRecognizer();
+      setStandbyWakeModelLoaderForTest(null);
+    }
+
+    // 3. One-shot "timer [unk]" word timing vs bare "timer"
+    const quietPcm = new Float32Array(16000);
+    expect(
+      classifyStandbyWakeUtterance({
+        rawText: 'timer',
+        wakeWord: 'timer',
+        words: [{ word: 'timer', start: 0.1, end: 0.5 }],
+        pcm16k: quietPcm,
+      }),
+    ).toEqual({ action: 'wake_only', wakeTranscript: 'timer' });
+    expect(
+      classifyStandbyWakeUtterance({
+        rawText: 'timer [unk]',
+        wakeWord: 'timer',
+        words: [
+          { word: 'timer', start: 0.1, end: 0.5 },
+          { word: '[unk]', start: 0.6, end: 1.0 },
+        ],
+        pcm16k: quietPcm,
+      }),
+    ).toEqual({ action: 'wake_and_forward', wakeTranscript: 'timer' });
+
+    // 4. Separate minimize_window vs hide_window in local parser, Gemini parser & executor
+    expect(parseVoiceCommands('Timer minimize', 'timer')).toEqual([
+      { type: 'minimize_window' },
+    ]);
+    expect(
+      parseVoiceTranscript('minimize kar do', 'timer', [], { allowWithoutWakeWord: true }),
+    ).toEqual({ type: 'minimize_window' });
+    expect(
+      parseVoiceTranscript('मिनिमाइज़ कर दो', 'timer', [], { allowWithoutWakeWord: true }),
+    ).toEqual({ type: 'minimize_window' });
+    expect(
+      parseVoiceTranscript('window minimize karo', 'timer', [], { allowWithoutWakeWord: true }),
+    ).toEqual({ type: 'minimize_window' });
+    expect(
+      parseVoiceTranscript('chota kar do', 'timer', [], { allowWithoutWakeWord: true }),
+    ).toEqual({ type: 'minimize_window' });
+    expect(parseVoiceCommands('Timer tray mein chhupa do', 'timer')).toEqual([
+      { type: 'hide_window' },
+    ]);
+    expect(
+      parseGeminiVoiceActions(
+        '{"transcript":"minimize kar do","actions":[{"intent":"minimize_window"}]}',
+        [],
+      ).actions,
+    ).toEqual([{ type: 'minimize_window', transcript: 'minimize kar do' }]);
+    expect(
+      parseGeminiVoiceActions(
+        '{"transcript":"minimize","actions":[{"intent":"hide_window"}]}',
+        [],
+      ).actions,
+    ).toEqual([{ type: 'minimize_window', transcript: 'minimize' }]);
+    expect(
+      parseGeminiVoiceActions(
+        '{"transcript":"minimize to tray","actions":[{"intent":"hide_window"}]}',
+        [],
+      ).actions,
+    ).toEqual([{ type: 'hide_window', transcript: 'minimize to tray' }]);
+
+    let minimizeCalls = 0;
+    let hideCalls = 0;
+    const prevWinMin = (globalThis as any).window;
+    (globalThis as any).window = {
+      electronAPI: {
+        appMinimizeFromVoice: async () => {
+          minimizeCalls += 1;
+          return { ok: true, mode: 'mini' };
+        },
+        appHideToTrayFromVoice: async () => {
+          hideCalls += 1;
+          return { ok: true };
+        },
+      },
+    };
+    try {
+      const execMin = await executeVoiceCommand(
+        { type: 'minimize_window' },
+        useStudyStore.getState(),
+        { ttsEnabled: false, ignoreEchoSuppression: true, sourceTranscript: 'minimize' },
+      );
+      expect(execMin.executed).toBe(true);
+      expect(minimizeCalls).toBe(1);
+      expect(hideCalls).toBe(0);
+    } finally {
+      if (prevWinMin === undefined) {
+        delete (globalThis as any).window;
+      } else {
+        (globalThis as any).window = prevWinMin;
+      }
+    }
+
+    // 5. decideVoiceWakeWindowAction restores minimized main window cleanly
+    expect(
+      decideVoiceWakeWindowAction({
+        isMainVisible: false,
+        isMiniVisible: false,
+        isMainMinimized: true,
+      }),
+    ).toEqual({
+      action: 'reveal_main',
+      mode: 'main',
+      revealedMini: false,
+      revealedMain: true,
+    });
+    expect(
+      decideVoiceWakeWindowAction({
+        isMainVisible: true,
+        isMiniVisible: false,
+        isMainMinimized: true,
+      }),
+    ).toEqual({
+      action: 'reveal_main',
+      mode: 'main',
+      revealedMini: false,
+      revealedMain: true,
+    });
+    expect(
+      decideVoiceWakeWindowAction({
+        isMainVisible: false,
+        isMiniVisible: true,
+        isMainMinimized: true,
+      }),
+    ).toEqual({
+      action: 'keep_mini',
+      mode: 'mini',
+      revealedMini: false,
+      revealedMain: false,
+    });
+
+    // 6. Status emit dedup + ensureAudioAlive() unstuck playbackMuted & resumes VAD
+    const ctrl = new ElectronHybridVoiceController();
+    let emitCount = 0;
+    const unsub = ctrl.subscribeStatus(() => {
+      emitCount += 1;
+    });
+    expect(emitCount).toBe(1);
+    (ctrl as any).sm.updateConfig({ mode: 'offline' });
+    const afterChange = emitCount;
+    expect(afterChange).toBeGreaterThanOrEqual(2);
+    (ctrl as any).sm.updateConfig({ mode: 'offline' });
+    expect(emitCount).toBe(afterChange);
+    unsub();
+
+    let muteCleared = false;
+    let aliveCalled = false;
+    (ctrl as any).active = true;
+    (ctrl as any).vad = {
+      isPlaybackMuted: () => true,
+      setPlaybackMuted: (muted: boolean) => {
+        if (!muted) muteCleared = true;
+      },
+      ensureAudioAlive: async () => {
+        aliveCalled = true;
+        return { resumedAudio: true, needsRestart: false };
+      },
+    };
+    resetTtsSuppression();
+    const aliveRes = await ctrl.ensureAudioAlive();
+    expect(muteCleared).toBe(true);
+    expect(aliveCalled).toBe(true);
+    expect(aliveRes.resumedAudio).toBe(true);
   });
 });

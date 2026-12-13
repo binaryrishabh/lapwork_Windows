@@ -4378,6 +4378,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     const handledWindowExplicitly = actions.some(
       (c) =>
         c.type === 'open_window' ||
+        c.type === 'minimize_window' ||
         c.type === 'send_to_back' ||
         c.type === 'hide_window' ||
         (c.type === 'app_action' &&

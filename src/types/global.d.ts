@@ -418,6 +418,15 @@ export interface ElectronAPI {
     enabled: boolean,
   ) => Promise<{ ok: boolean; active: boolean }>;
   appOpenMainFromVoice: () => Promise<{ ok: boolean }>;
+  appMinimizeFromVoice?: () => Promise<{
+    ok: boolean;
+    mode?: 'mini' | 'taskbar';
+  }>;
+  onWindowVisibilityChanged?: (
+    callback: (payload: {
+      mode: 'full' | 'mini' | 'taskbar' | 'tray';
+    }) => void,
+  ) => () => void;
   appSendWindowToBack?: () => Promise<{
     ok: boolean;
     target?: 'main' | 'mini' | 'none';

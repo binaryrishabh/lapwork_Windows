@@ -725,6 +725,9 @@ function parseSingleActionObject(
     }
     case 'open_window':
       return attachTranscript({ type: 'open_window' });
+    case 'minimize_window':
+    case 'minimize':
+      return attachTranscript({ type: 'minimize_window' });
     case 'send_to_back':
     case 'send_back':
     case 'send_window_to_back':
@@ -818,11 +821,23 @@ export function parseGeminiVoiceActions(
       );
     let executable = parsed.filter((cmd) => cmd.type !== 'ignored');
     const cleanTx = transcript.toLowerCase();
-    const looksLikeQuitHide =
-      /\b(?:quit|exit|band\s*karo|hide|minimize)\b/i.test(cleanTx) &&
+    const looksLikeExplicitMinimizeOnly =
+      /\bminimize\b/i.test(cleanTx) &&
+      !/\b(?:to\s+tray|tray|quit|exit|band\s*karo|hide)\b/i.test(cleanTx) &&
       !/\b(?:mic|microphone|listening|mute|voice\s*off)\b/i.test(cleanTx) &&
       !/\bmini\s*window\b/i.test(cleanTx);
-    if (looksLikeQuitHide && executable.length > 0) {
+    const looksLikeQuitHide =
+      (/\b(?:quit|exit|band\s*karo|hide)\b/i.test(cleanTx) ||
+        /\bminimize\s+to\s+tray\b/i.test(cleanTx)) &&
+      !/\b(?:mic|microphone|listening|mute|voice\s*off)\b/i.test(cleanTx) &&
+      !/\bmini\s*window\b/i.test(cleanTx);
+    if (looksLikeExplicitMinimizeOnly && executable.length > 0) {
+      executable = executable.map((cmd) =>
+        cmd.type === 'mic_off' || cmd.type === 'hide_window'
+          ? { type: 'minimize_window', ...(transcript ? { transcript } : {}) }
+          : cmd,
+      );
+    } else if (looksLikeQuitHide && executable.length > 0) {
       executable = executable.map((cmd) =>
         cmd.type === 'mic_off'
           ? { type: 'hide_window', ...(transcript ? { transcript } : {}) }
@@ -853,8 +868,17 @@ export function parseGeminiVoiceActions(
   let single = parseSingleActionObject(obj, transcript, availableTags, rawJson);
   const cleanSingleTx = transcript.toLowerCase();
   if (
+    (single.type === 'mic_off' || single.type === 'hide_window') &&
+    /\bminimize\b/i.test(cleanSingleTx) &&
+    !/\b(?:to\s+tray|tray|quit|exit|band\s*karo|hide)\b/i.test(cleanSingleTx) &&
+    !/\b(?:mic|microphone|listening|mute|voice\s*off)\b/i.test(cleanSingleTx) &&
+    !/\bmini\s*window\b/i.test(cleanSingleTx)
+  ) {
+    single = { type: 'minimize_window', ...(transcript ? { transcript } : {}) };
+  } else if (
     single.type === 'mic_off' &&
-    /\b(?:quit|exit|band\s*karo|hide|minimize)\b/i.test(cleanSingleTx) &&
+    (/\b(?:quit|exit|band\s*karo|hide)\b/i.test(cleanSingleTx) ||
+      /\bminimize\s+to\s+tray\b/i.test(cleanSingleTx)) &&
     !/\b(?:mic|microphone|listening|mute|voice\s*off)\b/i.test(cleanSingleTx)
   ) {
     single = { type: 'hide_window', ...(transcript ? { transcript } : {}) };

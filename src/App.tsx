@@ -25,6 +25,7 @@ import {
   updateAndroidTimerNotification,
 } from './services/androidBridge';
 import { getPresenceMonitorService } from './services/presenceService';
+import { getHybridVoiceController } from './services/hybridVoiceController';
 import {
   checkForUpdates,
   installReadyUpdate,
@@ -379,6 +380,39 @@ function App() {
     };
   }, []);
 
+  // Keep voice pipeline alive across Full / Mini / Taskbar / Tray window transitions
+  useEffect(() => {
+    const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
+    if (!api?.onWindowVisibilityChanged) return;
+
+    let delayedCheckTimer: number | null = null;
+    const unsub = api.onWindowVisibilityChanged((ev) => {
+      if (delayedCheckTimer !== null) {
+        window.clearTimeout(delayedCheckTimer);
+        delayedCheckTimer = null;
+      }
+      void getHybridVoiceController().ensureAudioAlive();
+      if (
+        ev?.mode === 'mini' ||
+        ev?.mode === 'taskbar' ||
+        ev?.mode === 'tray'
+      ) {
+        delayedCheckTimer = window.setTimeout(() => {
+          delayedCheckTimer = null;
+          void getHybridVoiceController().ensureAudioAlive();
+        }, 400);
+      }
+    });
+
+    return () => {
+      if (delayedCheckTimer !== null) {
+        window.clearTimeout(delayedCheckTimer);
+        delayedCheckTimer = null;
+      }
+      unsub?.();
+    };
+  }, []);
+
   // Surface executed voice action & voice errors cleanly as toasts
   useEffect(() => {
     if (!lastVoiceToast) return;
@@ -584,10 +618,23 @@ function App() {
       };
     };
 
+let lastIdleMiniPayloadSig = '';
+
+    // Push live elapsed/paused snapshot to Electron Mini-Window overlay + dedup identical non-running pushes
     const pushSnapshot = () => {
       const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
       if (!api?.updateRunningState) return;
-      api.updateRunningState(buildPayload());
+      const payload = buildPayload();
+      if (activeTimer.status !== 'running' && activeBreak.status !== 'running') {
+        const sig = JSON.stringify(payload);
+        if (lastIdleMiniPayloadSig === sig) {
+          return;
+        }
+        lastIdleMiniPayloadSig = sig;
+      } else {
+        lastIdleMiniPayloadSig = '';
+      }
+      api.updateRunningState(payload);
     };
 
     pushSnapshot();

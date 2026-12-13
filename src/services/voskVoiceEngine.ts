@@ -495,7 +495,50 @@ async function loadVoskModel(modelUrl: string): Promise<Model> {
   }
 }
 
+export const STANDBY_WAKE_GATE_TIMEOUT_MS = 1500;
+
+let cachedStandbyWakeRecognizer: {
+  model: Model;
+  modelUrl: string;
+  grammarJson: string;
+  recognizer: KaldiRecognizer;
+  consecutiveTimeouts: number;
+} | null = null;
+let wakeGateInFlight = false;
+let wakeModelLoaderOverride: ((modelUrl: string) => Promise<Model>) | null = null;
+
+export function setStandbyWakeModelLoaderForTest(
+  loader: ((modelUrl: string) => Promise<Model>) | null,
+): void {
+  wakeModelLoaderOverride = loader;
+}
+
+export function getStandbyWakeRecognizerDebugInfo(): {
+  hasCachedRecognizer: boolean;
+  grammarJson: string | null;
+  consecutiveTimeouts: number;
+  inFlight: boolean;
+} {
+  return {
+    hasCachedRecognizer: Boolean(cachedStandbyWakeRecognizer),
+    grammarJson: cachedStandbyWakeRecognizer?.grammarJson ?? null,
+    consecutiveTimeouts: cachedStandbyWakeRecognizer?.consecutiveTimeouts ?? 0,
+    inFlight: wakeGateInFlight,
+  };
+}
+
+export function releaseStandbyWakeRecognizer(): void {
+  if (cachedStandbyWakeRecognizer) {
+    try {
+      cachedStandbyWakeRecognizer.recognizer.remove();
+    } catch {}
+    cachedStandbyWakeRecognizer = null;
+  }
+  wakeGateInFlight = false;
+}
+
 export function releaseCachedVoskModel(): void {
+  releaseStandbyWakeRecognizer();
   if (cachedModel) {
     try {
       cachedModel.terminate();
@@ -975,6 +1018,24 @@ export interface VoskWakeGateTranscript {
   rawText: string;
   text: string;
   words: VoskWakeWordTiming[];
+  skippedBusy?: boolean;
+  timedOut?: boolean;
+}
+
+/**
+ * Constrained 3-token Standby wake grammar: strictly [wakeWord, "undo", "[unk]"]
+ * (e.g. '["timer","undo","[unk]"]') so WASM FST decode completes in ~10-30ms
+ * while trailing speech registers cleanly as "[unk]" tokens with word timings.
+ */
+export function buildStandbyWakeGrammar(wakeWord = 'timer'): string {
+  const cleanWake =
+    (wakeWord || 'timer')
+      .toLowerCase()
+      .replace(/[^a-z\s]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim() || 'timer';
+  const tokens = Array.from(new Set([cleanWake, 'undo', '[unk]']));
+  return JSON.stringify(tokens);
 }
 
 export type StandbyWakeClassification =
@@ -1081,13 +1142,32 @@ export function classifyStandbyWakeUtterance(params: {
   }
 
   let wakeEndSec: number | undefined;
+  let lastTrailingUnkEndSec: number | undefined;
+  let passedWakeWord = false;
   if (Array.isArray(params.words) && params.words.length > 0) {
     for (let i = 0; i < params.words.length; i++) {
-      const w = (params.words[i]?.word || '').toLowerCase();
+      const wObj = params.words[i];
+      const w = (wObj?.word || '').toLowerCase();
       if (wakeForms.includes(w)) {
-        wakeEndSec = params.words[i].end;
+        wakeEndSec = wObj.end;
+        passedWakeWord = true;
+      } else if (passedWakeWord && (w === '[unk]' || w === '<unk>' || w.length > 0)) {
+        lastTrailingUnkEndSec = wObj.end;
       }
     }
+  }
+
+  // With tiny ["timer","undo","[unk]"] grammar + setWords(true), any spoken command words
+  // following "timer" appear as trailing [unk] word timings (>= 220ms after wakeEndSec)
+  if (
+    wakeEndSec !== undefined &&
+    lastTrailingUnkEndSec !== undefined &&
+    lastTrailingUnkEndSec - wakeEndSec >= 0.22
+  ) {
+    return {
+      action: 'wake_and_forward',
+      wakeTranscript: stripped || wakeWord,
+    };
   }
 
   if (
@@ -1108,7 +1188,18 @@ export function classifyStandbyWakeUtterance(params: {
   if (
     trailingRawTokens.length > 0 &&
     typeof params.speechDurationMs === 'number' &&
-    params.speechDurationMs >= 900
+    params.speechDurationMs >= 750
+  ) {
+    return {
+      action: 'wake_and_forward',
+      wakeTranscript: stripped || wakeWord,
+    };
+  }
+
+  if (
+    trailingRawTokens.length > 0 &&
+    (!Array.isArray(params.words) || params.words.length === 0) &&
+    typeof params.speechDurationMs !== 'number'
   ) {
     return {
       action: 'wake_and_forward',
@@ -1132,19 +1223,30 @@ export function classifyStandbyWakeUtterance(params: {
   };
 }
 
-/**
- * Transcribes a 16kHz Float32 speech segment locally via Vosk with word timings
- * so Standby wake detection burns zero Gemini API calls on background speech.
- */
-export async function transcribeStandbyWakeGateWithVosk(
+async function getOrCreateStandbyWakeRecognizer(
   modelUrl: string,
-  pcm16k: Float32Array,
-  grammarJson?: string,
-): Promise<VoskWakeGateTranscript> {
-  if (!modelUrl || pcm16k.length === 0) {
-    return { rawText: '', text: '', words: [] };
+  grammarJson: string,
+): Promise<{
+  recognizer: KaldiRecognizer;
+  cacheEntry: NonNullable<typeof cachedStandbyWakeRecognizer>;
+}> {
+  const model = wakeModelLoaderOverride
+    ? await wakeModelLoaderOverride(modelUrl)
+    : await loadVoskModel(modelUrl);
+
+  if (
+    cachedStandbyWakeRecognizer &&
+    cachedStandbyWakeRecognizer.model === model &&
+    cachedStandbyWakeRecognizer.modelUrl === modelUrl &&
+    cachedStandbyWakeRecognizer.grammarJson === grammarJson
+  ) {
+    return {
+      recognizer: cachedStandbyWakeRecognizer.recognizer,
+      cacheEntry: cachedStandbyWakeRecognizer,
+    };
   }
-  const model = await loadVoskModel(modelUrl);
+
+  releaseStandbyWakeRecognizer();
 
   let recognizer: KaldiRecognizer;
   if (grammarJson) {
@@ -1158,24 +1260,90 @@ export async function transcribeStandbyWakeGateWithVosk(
   }
   recognizer.setWords(true);
 
+  cachedStandbyWakeRecognizer = {
+    model,
+    modelUrl,
+    grammarJson,
+    recognizer,
+    consecutiveTimeouts: 0,
+  };
+
+  return { recognizer, cacheEntry: cachedStandbyWakeRecognizer };
+}
+
+/**
+ * Reuses a SINGLE persistent KaldiRecognizer with the tiny constrained wake grammar
+ * (strict 1500ms timeout + in-flight drop guard) so Standby never freezes the renderer.
+ */
+export async function transcribeStandbyWakeGateWithVosk(
+  modelUrl: string,
+  pcm16k: Float32Array,
+  grammarJson: string = buildStandbyWakeGrammar('timer'),
+  timeoutMs: number = STANDBY_WAKE_GATE_TIMEOUT_MS,
+): Promise<VoskWakeGateTranscript> {
+  if (!modelUrl || pcm16k.length === 0) {
+    return { rawText: '', text: '', words: [] };
+  }
+  if (wakeGateInFlight) {
+    return { rawText: '', text: '', words: [], skippedBusy: true };
+  }
+
+  wakeGateInFlight = true;
+  let recognizerRef: KaldiRecognizer | null = null;
+  let onResultListener: ((ev: Event) => void) | null = null;
+  let onErrorListener: ((ev: Event) => void) | null = null;
+
   try {
+    const { recognizer, cacheEntry } = await getOrCreateStandbyWakeRecognizer(
+      modelUrl,
+      grammarJson,
+    );
+    recognizerRef = recognizer;
+
     return await new Promise<VoskWakeGateTranscript>((resolve, reject) => {
       let settled = false;
-      const done = (val: VoskWakeGateTranscript) => {
+      const cleanupListeners = () => {
+        if (onResultListener) {
+          recognizer.removeEventListener('result', onResultListener);
+          onResultListener = null;
+        }
+        if (onErrorListener) {
+          recognizer.removeEventListener('error', onErrorListener);
+          onErrorListener = null;
+        }
+      };
+
+      const finish = (val: VoskWakeGateTranscript) => {
         if (settled) return;
         settled = true;
-        window.clearTimeout(timer);
+        clearTimeout(timer);
+        cleanupListeners();
         resolve(val);
       };
 
-      const timer = window.setTimeout(
-        () => done({ rawText: '', text: '', words: [] }),
-        3000,
-      );
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        cacheEntry.consecutiveTimeouts += 1;
+        const timedOutCount = cacheEntry.consecutiveTimeouts;
+        if (timedOutCount >= 2) {
+          releaseStandbyWakeRecognizer();
+          reject(
+            new Error(
+              `Wake gate timed out twice consecutively (${timeoutMs}ms).`,
+            ),
+          );
+          return;
+        }
+        resolve({ rawText: '', text: '', words: [], timedOut: true });
+      }, Math.max(20, timeoutMs));
 
-      recognizer.on('result', (msg) => {
+      onResultListener = (ev: Event) => {
+        const msg = (ev as CustomEvent)?.detail;
+        cacheEntry.consecutiveTimeouts = 0;
         const resObj =
-          'result' in msg && msg.result ? (msg.result as any) : null;
+          msg && 'result' in msg && msg.result ? (msg.result as any) : null;
         const rawText =
           resObj && typeof resObj.text === 'string' ? resObj.text.trim() : '';
         const words: VoskWakeWordTiming[] = Array.isArray(resObj?.result)
@@ -1194,29 +1362,36 @@ export async function transcribeStandbyWakeGateWithVosk(
                 conf: Number.isFinite(w.conf) ? Number(w.conf) : undefined,
               }))
           : [];
-        done({
+        finish({
           rawText,
           text: stripVoskUnknownTokens(rawText),
           words,
         });
-      });
+      };
 
-      recognizer.on('error', (err: any) => {
+      onErrorListener = (ev: Event) => {
         if (settled) return;
         settled = true;
-        window.clearTimeout(timer);
-        reject(new Error(err?.error || 'Vosk wake recognizer error'));
-      });
+        clearTimeout(timer);
+        cleanupListeners();
+        const msg = (ev as CustomEvent)?.detail;
+        reject(new Error(msg?.error || 'Vosk wake recognizer error'));
+      };
+
+      recognizer.addEventListener('result', onResultListener);
+      recognizer.addEventListener('error', onErrorListener);
 
       recognizer.acceptWaveformFloat(pcm16k, 16000);
       recognizer.retrieveFinalResult();
     });
   } finally {
-    try {
-      recognizer.remove();
-    } catch {
-      // ignore
+    if (recognizerRef && onResultListener) {
+      recognizerRef.removeEventListener('result', onResultListener);
     }
+    if (recognizerRef && onErrorListener) {
+      recognizerRef.removeEventListener('error', onErrorListener);
+    }
+    wakeGateInFlight = false;
   }
 }
 

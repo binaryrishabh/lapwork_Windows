@@ -187,6 +187,9 @@ contextBridge.exposeInMainWorld("electronAPI", {
   voiceSetPowerSaveBlocker: (enabled) =>
     ipcRenderer.invoke("voice:set-power-save-blocker", enabled),
   appOpenMainFromVoice: () => ipcRenderer.invoke("app:open-main-from-voice"),
+  appMinimizeFromVoice: () => ipcRenderer.invoke("app:minimize-from-voice"),
+  onWindowVisibilityChanged: (callback) =>
+    subscribeChannel("app:window-visibility-changed", callback),
   appSendWindowToBack: () => ipcRenderer.invoke("app:send-window-to-back"),
   appHideToTrayFromVoice: () =>
     ipcRenderer.invoke("app:hide-to-tray-from-voice"),

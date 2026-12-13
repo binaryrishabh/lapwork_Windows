@@ -108,6 +108,7 @@ export type VoiceCommand =
       language?: 'auto' | 'hindi' | 'english';
     }
   | { type: 'open_window' }
+  | { type: 'minimize_window' }
   | { type: 'send_to_back' }
   | { type: 'hide_window' }
   | { type: 'push_staging_log'; dateIst?: string }
@@ -759,6 +760,31 @@ export function parseVoiceTranscript(
     return { type: 'send_to_back' };
   }
 
+  // Minimize currently active window following locked flow (Full -> Mini -> Taskbar)
+  if (
+    matchesRelaxedCommand(
+      remainder,
+      [
+        'minimize',
+        'minimize window',
+        'minimize the window',
+        'minimize app',
+        'minimize kar do',
+        'minimize karo',
+        'window minimize karo',
+        'window minimize kar do',
+        'chota kar do',
+        'chhota kar do',
+        'छोटा कर दो',
+        'मिनिमाइज़',
+        'मिनिमाइज़ कर दो',
+      ],
+      [],
+    )
+  ) {
+    return { type: 'minimize_window' };
+  }
+
   // Hide / minimize / voice "quit" -> Tray Standby (NEVER stops mic or terminates process)
   if (
     matchesRelaxedCommand(
@@ -766,7 +792,6 @@ export function parseVoiceTranscript(
       [
         'hide window',
         'hide',
-        'minimize',
         'close window',
         'close app',
         'close',
@@ -777,6 +802,8 @@ export function parseVoiceTranscript(
         'band karo',
         'app band karo',
         'isko band karo',
+        'tray mein chhupa do',
+        'tray mein chupa do',
         'hide to tray',
         'minimize to tray',
       ],

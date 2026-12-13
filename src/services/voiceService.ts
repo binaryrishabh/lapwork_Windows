@@ -242,6 +242,22 @@ export async function executeVoiceCommand(
       break;
     }
 
+    case 'minimize_window': {
+      if (
+        typeof window !== 'undefined' &&
+        typeof window.electronAPI?.appMinimizeFromVoice === 'function'
+      ) {
+        void window.electronAPI.appMinimizeFromVoice().catch(() => {});
+      }
+      result = {
+        executed: true,
+        feedbackText: replyLang === 'hindi' ? 'मिनिमाइज़ कर दिया।' : 'Minimized',
+        toastMessage: 'Minimized window',
+        tone: 'info',
+      };
+      break;
+    }
+
     case 'send_to_back': {
       if (
         typeof window !== 'undefined' &&

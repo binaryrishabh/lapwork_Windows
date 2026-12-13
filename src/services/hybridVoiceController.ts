@@ -9,10 +9,12 @@ import {
   type VoiceCommand,
 } from './voiceCommandParser';
 import {
+  buildStandbyWakeGrammar,
   buildVoskGrammar,
   classifyStandbyWakeUtterance,
   getVoskVoiceEngine,
   releaseCachedVoskModel,
+  releaseStandbyWakeRecognizer,
   transcribePcm16kWithVosk,
   transcribeStandbyWakeGateWithVosk,
   type VoiceMicSensitivity,
@@ -168,8 +170,14 @@ export class HybridVoiceStateMachine {
     }
   }
 
+  private lastEmittedSig = '';
+
   private emit(): void {
-    this.onStatusChange?.(this.getStatus());
+    const next = this.getStatus();
+    const sig = JSON.stringify(next);
+    if (sig === this.lastEmittedSig) return;
+    this.lastEmittedSig = sig;
+    this.onStatusChange?.(next);
   }
 
   private cancelStabilityTimer(): void {
@@ -549,6 +557,8 @@ export class ElectronHybridVoiceController {
   private localWakeGateNote: string | null = null;
   private voskWakeGateFailed = false;
   private voskBackgroundPrepInFlight = false;
+  private standbyWakeCheckInFlight = false;
+  private lastEmittedControllerStatusSig = '';
 
   public static readonly PLAYBACK_MUTE_FAILSAFE_MS = 6000;
   public static readonly AUDIO_HEALTH_INTERVAL_MS = 3000;
@@ -612,6 +622,9 @@ export class ElectronHybridVoiceController {
 
   private emitCurrentSnapshot(): void {
     const snap = this.getSnapshot();
+    const sig = JSON.stringify(snap);
+    if (sig === this.lastEmittedControllerStatusSig) return;
+    this.lastEmittedControllerStatusSig = sig;
     for (const listener of this.statusListeners) {
       listener(snap);
     }
@@ -621,7 +634,7 @@ export class ElectronHybridVoiceController {
     cb: (status: HybridEngineStatus) => void,
   ): () => void {
     this.statusListeners.add(cb);
-    cb(this.sm.getStatus());
+    cb(this.getSnapshot());
     return () => {
       this.statusListeners.delete(cb);
     };
@@ -669,6 +682,13 @@ export class ElectronHybridVoiceController {
     if (!this.active || !this.vad) {
       return { resumedAudio: false, restarted: false };
     }
+    if (
+      !isSpeaking() &&
+      this.playbackMuteFailsafeTimer === null &&
+      this.vad.isPlaybackMuted()
+    ) {
+      this.setPlaybackMuted(false);
+    }
     const health = await this.vad.ensureAudioAlive(nowMs);
     if (
       health.needsRestart &&
@@ -710,7 +730,7 @@ export class ElectronHybridVoiceController {
     ]);
 
     this.applyElectronMetadata(statuses, gemini);
-    return this.sm.getStatus();
+    return this.getSnapshot();
   }
 
   private applyElectronMetadata(
@@ -953,6 +973,14 @@ export class ElectronHybridVoiceController {
     onEvent: HybridEventCallback,
     seq: number,
   ): void {
+    const wakeStage = context.getCommandContext().wakeStage;
+    // Drop/coalesce overlapping Standby clips if wake gate is already decoding so WASM never queues a backlog
+    if (
+      wakeStage !== 'awake' &&
+      (this.standbyWakeCheckInFlight || this.isProcessingUtteranceQueue)
+    ) {
+      return;
+    }
     // Queue up to MAX_PENDING_UTTERANCES pending clips in FIFO order (drop oldest pending only on overflow)
     if (this.utteranceQueue.length >= MAX_PENDING_UTTERANCES) {
       this.utteranceQueue.shift();
@@ -1068,8 +1096,13 @@ export class ElectronHybridVoiceController {
         effectiveVoskUrl &&
         !this.voskWakeGateFailed
       ) {
+        if (this.standbyWakeCheckInFlight) {
+          onEvent({ type: 'partial', text: '' });
+          return;
+        }
+        this.standbyWakeCheckInFlight = true;
         try {
-          const grammarJson = buildVoskGrammar(activeWakeWord, cmdCtx.tags);
+          const grammarJson = buildStandbyWakeGrammar(activeWakeWord);
           const wakeTransFn =
             context.transcribeWakeGateFn ?? transcribeStandbyWakeGateWithVosk;
           const localRes = await wakeTransFn(
@@ -1081,6 +1114,11 @@ export class ElectronHybridVoiceController {
             !options?.bypassActiveCheck &&
             (seq !== this.startSequence || !this.active)
           ) {
+            return;
+          }
+
+          if (localRes.skippedBusy || localRes.timedOut) {
+            onEvent({ type: 'partial', text: '' });
             return;
           }
 
@@ -1141,6 +1179,8 @@ export class ElectronHybridVoiceController {
             'fallback',
             err?.message || 'Local Vosk wake gate failed — using Gemini Standby gate',
           );
+        } finally {
+          this.standbyWakeCheckInFlight = false;
         }
       }
 
@@ -1528,8 +1568,11 @@ export class ElectronHybridVoiceController {
     this.utteranceQueue = [];
     this.voskWakeGateFailed = false;
     this.voskBackgroundPrepInFlight = false;
+    this.standbyWakeCheckInFlight = false;
     this.localWakeGateState = 'off';
     this.localWakeGateNote = null;
+    this.lastEmittedControllerStatusSig = '';
+    releaseStandbyWakeRecognizer();
     this.clearPlaybackMuteFailsafe();
 
     const api = typeof window !== 'undefined' ? window.electronAPI : undefined;

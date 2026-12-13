@@ -354,6 +354,10 @@ export class SileroVadEngine {
     return this.running;
   }
 
+  public isPlaybackMuted(): boolean {
+    return this.playbackMuted;
+  }
+
   public setStage(stage: 'off' | 'standby' | 'awake'): void {
     this.stage = stage;
   }
