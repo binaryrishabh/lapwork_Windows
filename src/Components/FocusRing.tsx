@@ -9,7 +9,6 @@ import type {
 import {
   formatClock,
   formatGoalHours,
-  formatMinutesRounded,
 } from '../utils/formatTime';
 import {
   computeBreakRemainingSeconds,
@@ -282,14 +281,6 @@ const FocusRing: React.FC<FocusRingProps> = React.memo(
               <span className="dial-goal-meta mono">
                 Rest · Excluded from study total
               </span>
-            </div>
-          ) : subtractedMs !== 0 ? (
-            <div
-              className={`adjusted-pill mono${subtractedMs < 0 ? ' added' : ''}`}
-            >
-              {subtractedMs > 0
-                ? `Adjusted −${formatMinutesRounded(subtractedMs)} (Raw ${formatClock(rawElapsedMs)})`
-                : `Added +${formatMinutesRounded(Math.abs(subtractedMs))} (Raw ${formatClock(rawElapsedMs)})`}
             </div>
           ) : (
             <div className="dial-meta-footer">

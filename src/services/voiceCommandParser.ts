@@ -742,7 +742,7 @@ export function parseVoiceTranscript(
     return { type: 'hide_window' };
   }
 
-  // Undo recent discard or accidental save
+  // Undo recent discard, accidental save, or recover from Undo Vault
   if (
     matchesRelaxedCommand(
       remainder,
@@ -751,8 +751,19 @@ export function parseVoiceTranscript(
         'undo discard',
         'undo delete',
         'undo save',
+        'undo last',
+        'undo last session',
+        'undo the last session',
+        'last undo kar do',
+        'last undo karo',
+        'pichla undo kar do',
+        'pichla undo karo',
+        'pichla discard wapas lao',
+        'discarded session wapas lao',
         'restore',
         'restore session',
+        'restore last session',
+        'restore last discarded',
         'wapas lao',
         'galti se ho gaya',
       ],
@@ -1138,7 +1149,7 @@ export function parseVoiceTranscript(
     }
   }
 
-  // Discard / Delete current unsaved session (kept strict to prevent accidental loss)
+  // Discard / Delete current unsaved session (strict anti-accidental-loss guard)
   if (
     matchesRelaxedCommand(
       remainder,
@@ -1148,14 +1159,15 @@ export function parseVoiceTranscript(
         'discard the session',
         'discard this session',
         'discard timer',
-        'delete',
         'delete session',
         'delete the session',
         'delete this session',
         'cancel session',
         'drop session',
+        'session delete kar do',
+        'session hata do',
+        'session hatao',
         'isko delete kar do',
-        'hata do',
       ],
       [],
     )

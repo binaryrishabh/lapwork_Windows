@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import {
   computeDueStagingDates,
+  computeNextScheduledPushIst,
   isValidAppsScriptWebhookUrl,
   sendStagingRequest,
   StagingSyncScheduler,
@@ -44,6 +45,7 @@ describe('GATE CSE Auto-Log (Raw) staging payload & 23:55 IST scheduler', () => 
       isHydrated: false,
       pendingSheetDates: [],
       lastDiscardUndo: null,
+      undoVault: [],
       autoPausedNotice: null,
       voiceStatus: 'off',
       voiceWakeStage: 'off',
@@ -439,5 +441,91 @@ describe('GATE CSE Auto-Log (Raw) staging payload & 23:55 IST scheduler', () => 
     expect(useStudyStore.getState().activeTimer.notesDone).toBe(true);
 
     await useStudyStore.getState().resetTimer();
+  });
+
+  test('manual mid-day push before 23:55 IST records manual_partial and keeps tonight 23:55 IST auto-push active', async () => {
+    const validUrl =
+      'https://script.google.com/macros/s/AKfycbxTestDeployment123/exec';
+    const settingsMap = new Map<string, string>([
+      ['staging_sync_enabled', 'true'],
+      ['staging_webhook_url', validUrl],
+      ['staging_push_time_ist', '23:55'],
+    ]);
+    const logsMap = new Map<string, StagingPushLogRow>();
+    const sessionsList: any[] = [];
+
+    const scheduler = new StagingSyncScheduler({
+      getSetting: (k) => settingsMap.get(k) ?? null,
+      setSetting: (k, v) => {
+        settingsMap.set(k, v);
+      },
+      deleteSetting: (k) => {
+        settingsMap.delete(k);
+      },
+      getAllSessions: () => sessionsList,
+      getActiveSessionRunning: () => false,
+      getPushLogs: () => Array.from(logsMap.values()),
+      upsertPushLog: (entry) => {
+        logsMap.set(entry.date, entry);
+      },
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    });
+
+    // 1. User manually clicks "Push Today Now" at 16:33 IST (11:03Z) with 0 saved sessions
+    const midDayMs = Date.parse('2026-12-13T11:03:00Z');
+    const manualRes = await scheduler.pushDate('2026-12-13', {
+      isAuto: false,
+      nowMs: midDayMs,
+    });
+    expect(manualRes.ok).toBe(true);
+    expect(logsMap.get('2026-12-13')?.status).toBe('manual_partial');
+
+    const midDayStatus = scheduler.getStatus(midDayMs);
+    expect(midDayStatus.lastPushedDate).toBe('2026-12-13');
+    expect(midDayStatus.nextScheduledPushIst).toBe('2026-12-13 23:55 IST');
+
+    // Pure helpers also agree: still due at 23:55 IST
+    expect(
+      computeNextScheduledPushIst({
+        enabled: true,
+        webhookUrl: validUrl,
+        pushTimeIst: '23:55',
+        nowMs: midDayMs,
+        logsByDate: { '2026-12-13': logsMap.get('2026-12-13') },
+      }),
+    ).toBe('2026-12-13 23:55 IST');
+
+    // 2. Evening sessions are logged, and at 23:55 IST (18:25Z) auto-push MUST still fire & finalize to 'success'
+    sessionsList.push({
+      id: 'evening-1',
+      name: 'Lec 15 Synchronization',
+      subject: 'OS',
+      startedAt: '2026-12-13T12:00:00Z',
+      endedAt: '2026-12-13T14:00:00Z',
+      totalMs: 120 * 60_000,
+      subtractedSeconds: 0,
+    });
+    const nightMs = Date.parse('2026-12-13T18:25:00Z');
+    const due = computeDueStagingDates({
+      enabled: true,
+      webhookUrl: validUrl,
+      pushTimeIst: '23:55',
+      pushEmptyDays: false,
+      nowMs: nightMs,
+      logsByDate: { '2026-12-13': logsMap.get('2026-12-13') },
+      sessionCountsByDate: { '2026-12-13': 1 },
+    });
+    expect(due).toEqual(['2026-12-13']);
+
+    const pushed = await scheduler.runTick('interval', nightMs);
+    expect(pushed).toEqual(['2026-12-13']);
+    expect(logsMap.get('2026-12-13')?.status).toBe('success');
+    expect(scheduler.getStatus(nightMs).nextScheduledPushIst).toBe(
+      '2026-12-14 23:55 IST',
+    );
   });
 });

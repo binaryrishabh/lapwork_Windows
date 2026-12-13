@@ -45,6 +45,7 @@ describe('Adaptive Pomodoro, Flow-State Overtime, Separate Breaks & Guided Micro
       deviceId: '',
       isHydrated: false,
       lastDiscardUndo: null,
+      undoVault: [],
     });
   };
 

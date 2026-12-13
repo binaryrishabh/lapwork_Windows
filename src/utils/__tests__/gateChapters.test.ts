@@ -35,6 +35,7 @@ describe('Step 18 — Subject -> Chapter Catalog, Metrics & Store Lifecycle', ()
       deviceId: '',
       isHydrated: false,
       lastDiscardUndo: null,
+      undoVault: [],
     });
   };
 

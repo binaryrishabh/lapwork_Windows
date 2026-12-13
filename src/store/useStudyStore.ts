@@ -71,6 +71,7 @@ import {
   type StudyTag,
   type TagPresetPack,
   type TimerMode,
+  type UndoSnapshot,
 } from '../types/study';
 import {
   appendBreakStatsEntry,
@@ -145,7 +146,19 @@ export interface DiscardUndoSnapshot {
   expiresAtMs: number;
   kind?: 'discard' | 'save';
   savedSessionId?: string;
+  vaultId?: string;
 }
+
+export type RestoreUndoVaultResult =
+  | { ok: true; snapshot: UndoSnapshot; message: string }
+  | {
+      ok: false;
+      reason: 'active_session_exists' | 'empty';
+      message: string;
+    };
+
+export const UNDO_VAULT_SETTING_KEY = 'undo_vault_v1';
+export const MAX_UNDO_VAULT_ENTRIES = 2;
 
 export type VoiceWakeStage = 'off' | 'standby' | 'awake';
 
@@ -390,6 +403,94 @@ function normalizeSubtractedSecondsValue(raw: unknown): number {
   return Math.round(n);
 }
 
+export function parseUndoVaultJson(raw?: string | null): UndoSnapshot[] {
+  if (!raw || typeof raw !== 'string') return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const out: UndoSnapshot[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const r = item as Record<string, any>;
+      const elapsedSeconds = Math.max(0, Math.round(Number(r.elapsedSeconds ?? 0) || 0));
+      if (elapsedSeconds <= 0) continue;
+      out.push({
+        id: typeof r.id === 'string' && r.id.trim() ? r.id.trim() : uuidv4(),
+        kind: r.kind === 'save' ? 'save' : 'discard',
+        title: typeof r.title === 'string' ? r.title : 'Untitled Session',
+        subject:
+          typeof r.subject === 'string' && r.subject.trim()
+            ? r.subject.trim()
+            : 'General',
+        chapter:
+          typeof r.chapter === 'string' && r.chapter.trim()
+            ? r.chapter.trim()
+            : null,
+        elapsedSeconds,
+        videoDurationSeconds: normalizeVideoDurationSeconds(r.videoDurationSeconds),
+        subtractedSeconds: normalizeSubtractedSecondsValue(r.subtractedSeconds),
+        subtractedMs:
+          typeof r.subtractedMs === 'number' && Number.isFinite(r.subtractedMs)
+            ? Math.round(r.subtractedMs)
+            : normalizeSubtractedSecondsValue(r.subtractedSeconds) * 1000,
+        rawMs:
+          typeof r.rawMs === 'number' && Number.isFinite(r.rawMs)
+            ? Math.max(0, Math.round(r.rawMs))
+            : undefined,
+        itemType: normalizeItemTypeValue(r.itemType),
+        notesDone: normalizeNotesDoneValue(r.notesDone),
+        notes: typeof r.notes === 'string' ? r.notes : '',
+        startedAt: typeof r.startedAt === 'string' && r.startedAt ? r.startedAt : null,
+        savedSessionId:
+          typeof r.savedSessionId === 'string' && r.savedSessionId
+            ? r.savedSessionId
+            : null,
+        createdAt:
+          typeof r.createdAt === 'number' && Number.isFinite(r.createdAt)
+            ? r.createdAt
+            : Date.now(),
+      });
+      if (out.length >= MAX_UNDO_VAULT_ENTRIES) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function buildUndoSnapshotFromTimer(
+  timer: ActiveTimerState,
+  netMs: number,
+  rawMs: number,
+  kind: 'discard' | 'save',
+  nowMs: number,
+  savedSessionId?: string,
+): UndoSnapshot {
+  const elapsedSeconds = Math.max(1, Math.round(netMs / 1000));
+  const subSec = normalizeSubtractedSecondsValue(timer.subtractedSeconds);
+  return {
+    id: uuidv4(),
+    kind,
+    title: timer.lectureName.trim() || 'Untitled Session',
+    subject: timer.subject || 'General',
+    chapter:
+      typeof timer.chapter === 'string' && timer.chapter.trim()
+        ? timer.chapter.trim()
+        : null,
+    elapsedSeconds,
+    videoDurationSeconds: normalizeVideoDurationSeconds(timer.videoDurationSeconds),
+    subtractedSeconds: subSec,
+    subtractedMs: Math.round(timer.subtractedMs || 0),
+    rawMs: Math.round(rawMs),
+    itemType: normalizeItemTypeValue(timer.itemType),
+    notesDone: normalizeNotesDoneValue(timer.notesDone),
+    notes: timer.note || '',
+    startedAt: timer.sessionStartedAtIso || new Date(nowMs).toISOString(),
+    savedSessionId: savedSessionId ?? null,
+    createdAt: nowMs,
+  };
+}
+
 export function createIdleTimerState(
   deviceId: string = '',
   version: number = 0,
@@ -470,6 +571,7 @@ export interface StudyStoreState {
   voiceError: string | null;
   lastVoiceToast: VoiceToastNotice | null;
   lastDiscardUndo: DiscardUndoSnapshot | null;
+  undoVault: UndoSnapshot[];
   hybridVoiceState: HybridEngineStatus;
   activeNavTab: AppTabId;
   setActiveNavTab: (tab: AppTabId) => void;
@@ -582,6 +684,11 @@ export interface StudyStoreState {
   resetTimer: (nowMs?: number) => Promise<void>;
   discardWithUndo: (nowMs?: number) => Promise<DiscardUndoSnapshot | null>;
   undoLastDiscard: (nowMs?: number) => Promise<boolean>;
+  restoreFromUndoVault: (
+    snapshotId?: string,
+    nowMs?: number,
+  ) => Promise<RestoreUndoVaultResult>;
+  clearUndoVault: () => Promise<void>;
   refreshUndoWindowAfterSpeech: (nowMs?: number) => void;
   clearDiscardUndo: () => void;
   resumeSavedSession: (
@@ -741,6 +848,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
   voiceError: null,
   lastVoiceToast: null,
   lastDiscardUndo: null,
+  undoVault: [],
   hybridVoiceState: getHybridVoiceController().getSnapshot(),
   activeNavTab: 'focus',
   setActiveNavTab(tab) {
@@ -1468,6 +1576,8 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     lastNotifiedPomodoroSessionId = null;
     setTtsConfig(resolveTtsConfigFromSettings(settings));
 
+    const undoVault = parseUndoVaultJson(settings[UNDO_VAULT_SETTING_KEY]);
+
     set({
       deviceId,
       activeTimer: hydratedTimer,
@@ -1481,6 +1591,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       lastSheetsSyncAt,
       lastSheetsSyncError: null,
       sheetsSyncStatus,
+      undoVault,
       hybridVoiceState: hybrid.getSnapshot(),
       timerMode: resolvedPomodoro.timerMode,
       pomodoroConfig: resolvedPomodoro.config,
@@ -2288,12 +2399,25 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       ...timer,
       accumulatedMs: netMs,
     };
+    const saveVaultEntry = buildUndoSnapshotFromTimer(
+      timer,
+      netMs,
+      rawMs,
+      'save',
+      nowMs,
+      session.id,
+    );
+    const nextUndoVault = [saveVaultEntry, ...state.undoVault].slice(
+      0,
+      MAX_UNDO_VAULT_ENTRIES,
+    );
     const saveUndoRecord: DiscardUndoSnapshot = {
       snapshot: undoSnapshot,
       discardedAtMs: nowMs,
       expiresAtMs: nowMs + DISCARD_UNDO_WINDOW_MS,
       kind: 'save',
       savedSessionId: session.id,
+      vaultId: saveVaultEntry.id,
     };
 
     clearDiscardUndoTimer();
@@ -2312,7 +2436,9 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     let nextRounds = state.pomodoroRoundsCompleted;
     let nextBreakHistory = state.breakHistoryByDate;
     let nextFlowSuggestion: StudyStoreState['flowmodoroSuggestion'] = null;
-    const extraSettings: Record<string, string> = {};
+    const extraSettings: Record<string, string> = {
+      [UNDO_VAULT_SETTING_KEY]: JSON.stringify(nextUndoVault),
+    };
 
     if (state.timerMode === 'pomodoro') {
       const targetMs = state.pomodoroConfig.focusMinutes * 60_000;
@@ -2344,6 +2470,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       activeTimer: nextIdle,
       autoPausedNotice: null,
       lastDiscardUndo: saveUndoRecord,
+      undoVault: nextUndoVault,
       pomodoroRoundsCompleted: nextRounds,
       breakHistoryByDate: nextBreakHistory,
       flowmodoroSuggestion: nextFlowSuggestion,
@@ -2427,7 +2554,23 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     const todayKey = getLocalDateKey(new Date(nowMs));
     let nextRounds = state.pomodoroRoundsCompleted;
     let nextBreakHistory = state.breakHistoryByDate;
+    let nextUndoVault = state.undoVault;
     const extraSettings: Record<string, string> = {};
+    if (savedSession) {
+      const saveVaultEntry = buildUndoSnapshotFromTimer(
+        timer,
+        netMs,
+        rawMs,
+        'save',
+        nowMs,
+        savedSession.id,
+      );
+      nextUndoVault = [saveVaultEntry, ...state.undoVault].slice(
+        0,
+        MAX_UNDO_VAULT_ENTRIES,
+      );
+      extraSettings[UNDO_VAULT_SETTING_KEY] = JSON.stringify(nextUndoVault);
+    }
     if (savedSession && state.timerMode === 'pomodoro') {
       const targetMs = state.pomodoroConfig.focusMinutes * 60_000;
       if (savedSession.totalMs >= targetMs || savedSession.totalMs >= Math.round(targetMs * 0.8)) {
@@ -2451,6 +2594,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       currentDateKey: todayKey,
       activeTimer: nextTimer,
       autoPausedNotice: null,
+      undoVault: nextUndoVault,
       flowmodoroSuggestion: null,
       pomodoroRoundsCompleted: nextRounds,
       breakHistoryByDate: nextBreakHistory,
@@ -2501,16 +2645,36 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       return null;
     }
 
+    const rawAtDiscard = computeRawElapsedMs(timer, nowMs);
     const snapshot: ActiveTimerState = {
       ...timer,
       accumulatedMs: netAtDiscard,
     };
     lastNotifiedPomodoroSessionId = null;
+
+    let nextUndoVault = state.undoVault;
+    let vaultId: string | undefined;
+    if (netAtDiscard >= 1000) {
+      const vaultEntry = buildUndoSnapshotFromTimer(
+        timer,
+        netAtDiscard,
+        rawAtDiscard,
+        'discard',
+        nowMs,
+      );
+      vaultId = vaultEntry.id;
+      nextUndoVault = [vaultEntry, ...state.undoVault].slice(
+        0,
+        MAX_UNDO_VAULT_ENTRIES,
+      );
+    }
+
     const undoRecord: DiscardUndoSnapshot = {
       snapshot,
       discardedAtMs: nowMs,
       expiresAtMs: nowMs + DISCARD_UNDO_WINDOW_MS,
       kind: 'discard',
+      ...(vaultId ? { vaultId } : {}),
     };
 
     clearDiscardUndoTimer();
@@ -2527,12 +2691,22 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       nowMs,
     );
 
+    const nextVaultJson = JSON.stringify(nextUndoVault);
     set({
       activeTimer: nextIdle,
       autoPausedNotice: null,
       lastDiscardUndo: undoRecord,
+      undoVault: nextUndoVault,
+      settings:
+        vaultId !== undefined
+          ? { ...state.settings, [UNDO_VAULT_SETTING_KEY]: nextVaultJson }
+          : state.settings,
     });
-    await getPlatformAdapter().saveActiveTimerState(nextIdle);
+    const adapter = getPlatformAdapter();
+    await adapter.saveActiveTimerState(nextIdle);
+    if (vaultId !== undefined) {
+      await adapter.setSetting(UNDO_VAULT_SETTING_KEY, nextVaultJson);
+    }
     pushTimerIfConnected(nextIdle);
     return undoRecord;
   },
@@ -2579,14 +2753,142 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       updatedByDeviceId: latestState.deviceId,
     };
 
+    const nextVault = undo.vaultId
+      ? latestState.undoVault.filter((u) => u.id !== undo.vaultId)
+      : latestState.undoVault;
+    const nextVaultJson = JSON.stringify(nextVault);
+    const vaultChanged = nextVault.length !== latestState.undoVault.length;
+
     set({
       activeTimer: restored,
       lastDiscardUndo: null,
       autoPausedNotice: null,
+      ...(vaultChanged
+        ? {
+            undoVault: nextVault,
+            settings: {
+              ...latestState.settings,
+              [UNDO_VAULT_SETTING_KEY]: nextVaultJson,
+            },
+          }
+        : {}),
     });
-    await getPlatformAdapter().saveActiveTimerState(restored);
+    const adapter = getPlatformAdapter();
+    await adapter.saveActiveTimerState(restored);
+    if (vaultChanged) {
+      await adapter.setSetting(UNDO_VAULT_SETTING_KEY, nextVaultJson);
+    }
     pushTimerIfConnected(restored);
     return true;
+  },
+
+  async restoreFromUndoVault(snapshotId?: string, nowMs: number = Date.now()) {
+    const state = get();
+    const timer = state.activeTimer;
+    const activeElapsedSec = Math.round(computeNetElapsedMs(timer, nowMs) / 1000);
+    if (
+      timer.status === 'running' ||
+      (timer.status === 'paused' && activeElapsedSec > 0)
+    ) {
+      return {
+        ok: false as const,
+        reason: 'active_session_exists' as const,
+        message: 'Save or discard the current session first.',
+      };
+    }
+
+    const target = snapshotId
+      ? state.undoVault.find((u) => u.id === snapshotId)
+      : state.undoVault[0];
+    if (!target) {
+      return {
+        ok: false as const,
+        reason: 'empty' as const,
+        message: 'Nothing in Undo Vault.',
+      };
+    }
+
+    if (
+      target.kind === 'save' &&
+      target.savedSessionId &&
+      state.sessions.some((s) => s.id === target.savedSessionId)
+    ) {
+      await get().deleteSavedSession(target.savedSessionId);
+    }
+
+    const latestState = get();
+    const nextVault = latestState.undoVault.filter((u) => u.id !== target.id);
+    const nextVaultJson = JSON.stringify(nextVault);
+    const clearTransient = latestState.lastDiscardUndo?.vaultId === target.id;
+    if (clearTransient) {
+      clearDiscardUndoTimer();
+    }
+
+    const subSec = normalizeSubtractedSecondsValue(target.subtractedSeconds);
+    const restoredAccumulatedMs = Math.max(
+      0,
+      Math.round(target.elapsedSeconds * 1000),
+    );
+    const restored: ActiveTimerState = {
+      status: 'paused',
+      sessionId: uuidv4(),
+      lectureName: target.title === 'Untitled Session' ? '' : target.title,
+      subject: target.subject || 'General',
+      chapter:
+        typeof target.chapter === 'string' && target.chapter.trim()
+          ? target.chapter.trim()
+          : null,
+      note: target.notes || '',
+      videoDurationSeconds: normalizeVideoDurationSeconds(
+        target.videoDurationSeconds,
+      ),
+      startedAtEpochMs: null,
+      sessionStartedAtIso: target.startedAt || new Date(nowMs).toISOString(),
+      accumulatedMs: restoredAccumulatedMs,
+      subtractedMs:
+        typeof target.subtractedMs === 'number' &&
+        Number.isFinite(target.subtractedMs)
+          ? Math.round(target.subtractedMs)
+          : subSec * 1000,
+      subtractedSeconds: subSec,
+      itemType: normalizeItemTypeValue(target.itemType),
+      notesDone: normalizeNotesDoneValue(target.notesDone),
+      version: latestState.activeTimer.version + 1,
+      updatedAtEpochMs: nowMs,
+      updatedByDeviceId: latestState.deviceId,
+    };
+
+    const adapter = getPlatformAdapter();
+    set({
+      activeTimer: restored,
+      undoVault: nextVault,
+      autoPausedNotice: null,
+      ...(clearTransient ? { lastDiscardUndo: null } : {}),
+      settings: {
+        ...latestState.settings,
+        [UNDO_VAULT_SETTING_KEY]: nextVaultJson,
+      },
+    });
+    await adapter.saveActiveTimerState(restored);
+    await adapter.setSetting(UNDO_VAULT_SETTING_KEY, nextVaultJson);
+    pushTimerIfConnected(restored);
+    return {
+      ok: true as const,
+      snapshot: target,
+      message: `Restored ${target.title}`,
+    };
+  },
+
+  async clearUndoVault() {
+    const state = get();
+    set({
+      undoVault: [],
+      settings: {
+        ...state.settings,
+        [UNDO_VAULT_SETTING_KEY]: '[]',
+      },
+    });
+    await getPlatformAdapter().setSetting(UNDO_VAULT_SETTING_KEY, '[]');
   },
 
   clearDiscardUndo() {

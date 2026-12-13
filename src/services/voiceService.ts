@@ -5,7 +5,7 @@ import {
   type StudyStoreState,
 } from '../store/useStudyStore';
 import { getLocalDateKey, type StudyTag } from '../types/study';
-import { formatMs } from '../utils/formatTime';
+import { formatMinutesRounded, formatMs } from '../utils/formatTime';
 import {
   computeBreakRemainingSeconds,
   POMODORO_PRESETS,
@@ -156,6 +156,8 @@ export type VoiceCommandStoreSlice = Pick<
   | 'saveAndStartNext'
   | 'discardWithUndo'
   | 'undoLastDiscard'
+  | 'undoVault'
+  | 'restoreFromUndoVault'
   | 'refreshUndoWindowAfterSpeech'
   | 'resumeLastSession'
   | 'navigateToTab'
@@ -802,12 +804,54 @@ export async function executeVoiceCommand(
     case 'undo_discard': {
       const restored = await store.undoLastDiscard(nowMs);
       if (restored) {
+        const active = store.activeTimer;
+        const label = active.lectureName?.trim() || active.subject || 'session';
+        const durLabel =
+          active.accumulatedMs > 0
+            ? ` (${formatMinutesRounded(active.accumulatedMs)})`
+            : '';
         result = {
           executed: true,
-          feedbackText: 'Restored session',
-          toastMessage: 'Restored session',
+          feedbackText:
+            replyLang === 'hindi'
+              ? `${label}${durLabel} वापस आ गया।`
+              : `Restored ${label}${durLabel}`,
+          toastMessage: `Restored ${label}${durLabel}`,
           tone: 'success',
         };
+      } else if (typeof store.restoreFromUndoVault === 'function') {
+        const vaultRes = await store.restoreFromUndoVault(undefined, nowMs);
+        if (vaultRes.ok) {
+          const snap = vaultRes.snapshot;
+          const label = snap.title?.trim() || snap.subject || 'session';
+          const durLabel =
+            snap.elapsedSeconds > 0
+              ? ` (${formatMinutesRounded(snap.elapsedSeconds * 1000)})`
+              : '';
+          result = {
+            executed: true,
+            feedbackText:
+              replyLang === 'hindi'
+                ? `${label}${durLabel} वापस आ गया।`
+                : `Restored ${label}${durLabel}`,
+            toastMessage: `Restored ${label}${durLabel}`,
+            tone: 'success',
+          };
+        } else if ('reason' in vaultRes && vaultRes.reason === 'active_session_exists') {
+          result = {
+            executed: false,
+            feedbackText: vaultRes.message,
+            toastMessage: vaultRes.message,
+            tone: 'warning',
+          };
+        } else {
+          result = {
+            executed: false,
+            feedbackText: 'Nothing recent to undo',
+            toastMessage: 'Undo Vault is empty',
+            tone: 'warning',
+          };
+        }
       } else {
         result = {
           executed: false,

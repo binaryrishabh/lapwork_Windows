@@ -1,14 +1,16 @@
 import React, { useMemo, useState } from 'react';
 import { getDailyGoalMs, useStudyStore } from './store/useStudyStore';
 import type { StudySession } from './types/study';
-import { formatFullDate, formatMs } from './utils/formatTime';
+import { formatFullDate, formatMinutesRounded, formatMs } from './utils/formatTime';
 import { computeStudyStreaks, extractDateKey } from './utils/studyMetrics';
 import { getActiveTagsFromSettings, getSubjectMeta } from './utils/subjects';
 import ContributionGraph from './Components/ContributionGraph';
 import SessionRowCard from './Components/SessionRowCard';
+import { showToast } from './Components/Toast';
 import {
   IconCalendar,
   IconFlame,
+  IconPlay,
   IconSearch,
   IconX,
 } from './Components/icons';
@@ -24,7 +26,11 @@ function History() {
     (s) => s.subtractFromSavedSession,
   );
   const deleteSavedSession = useStudyStore((s) => s.deleteSavedSession);
+  const undoVault = useStudyStore((s) => s.undoVault);
+  const restoreFromUndoVault = useStudyStore((s) => s.restoreFromUndoVault);
+  const clearUndoVault = useStudyStore((s) => s.clearUndoVault);
 
+  const [undoOpen, setUndoOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedSubject, setSelectedSubject] = useState<string>('ALL');
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
@@ -100,7 +106,108 @@ function History() {
             Your daily focus consistency log and editable session archive
           </p>
         </div>
+        {undoVault.length > 0 && (
+          <button
+            type="button"
+            className="btn btn-sm btn-surface"
+            onClick={() => setUndoOpen((v) => !v)}
+            title="Recover up to 2 recently discarded or saved sessions"
+          >
+            Recoverable Undo ({undoVault.length})
+          </button>
+        )}
       </header>
+
+      {undoOpen && undoVault.length > 0 && (
+        <section
+          className="surface-card"
+          style={{
+            padding: '14px 16px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 10,
+          }}
+          aria-label="Recoverable Undo Vault"
+        >
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+            }}
+          >
+            <span style={{ fontSize: 13, fontWeight: 500 }}>
+              Last {undoVault.length} recoverable session
+              {undoVault.length === 1 ? '' : 's'} (never expires)
+            </span>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={() => {
+                void clearUndoVault();
+                setUndoOpen(false);
+                showToast('Cleared Undo Vault', 'info');
+              }}
+            >
+              Clear
+            </button>
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {undoVault.map((snap) => (
+              <div
+                key={snap.id}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  border: '1px solid var(--border-subtle)',
+                  background: 'var(--bg-canvas)',
+                }}
+              >
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+                  <span style={{ fontSize: 13, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {snap.title || 'Untitled Session'}
+                  </span>
+                  <span className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                    {snap.subject} · {formatMs(snap.elapsedSeconds * 1000, true)} ·{' '}
+                    {snap.kind === 'discard' ? 'Discarded' : 'Saved'} ·{' '}
+                    {new Date(snap.createdAt).toLocaleTimeString('en-IN', {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-running"
+                  onClick={() => {
+                    void restoreFromUndoVault(snap.id).then((res) => {
+                      if (res.ok) {
+                        showToast(
+                          `Restored ${res.snapshot.title} (${formatMinutesRounded(res.snapshot.elapsedSeconds * 1000)})`,
+                          'success',
+                        );
+                        if (useStudyStore.getState().undoVault.length === 0) {
+                          setUndoOpen(false);
+                        }
+                      } else {
+                        showToast(res.message, 'error');
+                      }
+                    });
+                  }}
+                >
+                  <IconPlay size={12} /> Restore
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Streak & Heatmap Card */}
       <section className="surface-card heatmap-section">

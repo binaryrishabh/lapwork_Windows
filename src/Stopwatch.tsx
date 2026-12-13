@@ -45,7 +45,6 @@ import {
   IconMic,
   IconMinimize,
   IconPause,
-  IconPictureInPicture,
   IconPlay,
   IconSave,
   IconSkipForward,
@@ -75,6 +74,8 @@ function Stopwatch() {
   const voiceStatus = useStudyStore((s) => s.voiceStatus);
   const voiceWakeStage = useStudyStore((s) => s.voiceWakeStage);
   const hybridVoiceState = useStudyStore((s) => s.hybridVoiceState);
+  const undoVault = useStudyStore((s) => s.undoVault);
+  const restoreFromUndoVault = useStudyStore((s) => s.restoreFromUndoVault);
   const voicePartialTranscript = useStudyStore((s) => s.voicePartialTranscript);
   const voiceModelProgress = useStudyStore((s) => s.voiceModelProgress);
   const lastVoiceTranscript = useStudyStore((s) => s.lastVoiceTranscript);
@@ -934,20 +935,6 @@ function Stopwatch() {
               </span>
             )}
 
-            {typeof window !== 'undefined' &&
-              typeof window.electronAPI?.appToggleMiniWindow === 'function' && (
-                <button
-                  type="button"
-                  className="meta-pill meta-pill-btn"
-                  onClick={() => void window.electronAPI.appToggleMiniWindow()}
-                  title="Switch to floating Mini Timer (hides main window)"
-                  aria-label="Open Mini Timer"
-                >
-                  <IconPictureInPicture size={14} />
-                  <span>Mini</span>
-                </button>
-              )}
-
             <button
               type="button"
               className={`meta-pill meta-pill-btn zen-toggle-btn ${
@@ -1520,6 +1507,37 @@ function Stopwatch() {
                   ? 'No saved sessions yet'
                   : `${todaySessions.length} session${todaySessions.length === 1 ? '' : 's'} logged`}
               </p>
+              {activeTimer.status === 'idle' &&
+                netElapsedMs < 1000 &&
+                undoVault.length > 0 &&
+                undoVault[0].kind === 'discard' && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    style={{
+                      marginTop: 4,
+                      padding: '2px 8px',
+                      height: 24,
+                      fontSize: 12,
+                      color: 'var(--accent-primary)',
+                    }}
+                    onClick={() => {
+                      void restoreFromUndoVault(undoVault[0].id).then((res) => {
+                        if (res.ok) {
+                          showToast(
+                            `Restored ${res.snapshot.title} (${formatMinutesRounded(res.snapshot.elapsedSeconds * 1000)})`,
+                            'success',
+                          );
+                        } else {
+                          showToast(res.message, 'error');
+                        }
+                      });
+                    }}
+                  >
+                    Undo discard: {undoVault[0].title} (
+                    {formatMinutesRounded(undoVault[0].elapsedSeconds * 1000)})
+                  </button>
+                )}
             </div>
 
             <div className="today-total-block">

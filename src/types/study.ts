@@ -189,6 +189,25 @@ export interface SessionUpdatePatch {
   notesDone?: boolean | null;
 }
 
+export interface UndoSnapshot {
+  id: string;
+  kind: 'discard' | 'save';
+  title: string;
+  subject: string;
+  chapter?: string | null;
+  elapsedSeconds: number;
+  videoDurationSeconds?: number | null;
+  subtractedSeconds: number;
+  subtractedMs?: number;
+  rawMs?: number;
+  itemType?: SessionItemType | null;
+  notesDone?: boolean | null;
+  notes: string;
+  startedAt: string | null;
+  savedSessionId?: string | null;
+  createdAt: number;
+}
+
 /**
  * Returns local calendar date as YYYY-MM-DD without UTC conversion,
  * keeping late-night study sessions on the correct local calendar day.

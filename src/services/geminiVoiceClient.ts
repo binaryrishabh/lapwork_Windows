@@ -199,6 +199,27 @@ function clampMinutes(val: unknown): number | null {
 
 const MAX_CHAINED_ACTIONS = 4;
 
+function isAllowedGeminiDiscardTranscript(transcript?: string): boolean {
+  const clean = (transcript || '')
+    .toLowerCase()
+    .replace(/[.,!?;:"'()[\]{}]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) return true;
+  if (
+    /\b(?:theek hai|thik hai|chhod do|chodo|rehne do|rahne do)\b/i.test(clean)
+  ) {
+    return false;
+  }
+  if (/\b(?:discard|delete|cancel)\b/i.test(clean)) {
+    return true;
+  }
+  if (/(?:session|isko|timer).*(?:hata|hat[aeo]|khatam)/i.test(clean)) {
+    return true;
+  }
+  return false;
+}
+
 function parseSingleActionObject(
   obj: any,
   transcript: string,
@@ -400,8 +421,17 @@ function parseSingleActionObject(
     }
     case 'discard':
     case 'delete':
-    case 'delete_session':
+    case 'delete_session': {
+      if (!isAllowedGeminiDiscardTranscript(transcript)) {
+        return {
+          type: 'ignored',
+          reason: 'unrecognized',
+          raw: transcript || rawJson,
+          ...(transcript ? { transcript } : {}),
+        };
+      }
       return attachTranscript({ type: 'discard' });
+    }
     case 'undo_discard':
     case 'undo':
       return attachTranscript({ type: 'undo_discard' });

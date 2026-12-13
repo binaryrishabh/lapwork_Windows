@@ -232,6 +232,52 @@ let latestNudgePayload: IdleNudgePayload = {
   idleMinutes: 0,
 };
 
+let miniTopmostWatchdog: ReturnType<typeof setInterval> | null = null;
+
+function stopMiniTopmostWatchdog(): void {
+  if (miniTopmostWatchdog !== null) {
+    clearInterval(miniTopmostWatchdog);
+    miniTopmostWatchdog = null;
+  }
+}
+
+function enforceMiniAlwaysOnTop(win: BrowserWindow | null = miniWindow): void {
+  if (!win || win.isDestroyed() || !win.isVisible() || win.isMinimized()) {
+    return;
+  }
+  try {
+    win.setAlwaysOnTop(true, "screen-saver", 1);
+    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    win.moveTop();
+  } catch {
+    // ignore transient window disposal errors
+  }
+}
+
+function startMiniTopmostWatchdog(win: BrowserWindow | null = miniWindow): void {
+  stopMiniTopmostWatchdog();
+  if (!win || win.isDestroyed() || !win.isVisible() || win.isMinimized()) {
+    return;
+  }
+  miniTopmostWatchdog = setInterval(() => {
+    if (
+      !miniWindow ||
+      miniWindow.isDestroyed() ||
+      !miniWindow.isVisible() ||
+      miniWindow.isMinimized()
+    ) {
+      stopMiniTopmostWatchdog();
+      return;
+    }
+    try {
+      miniWindow.setAlwaysOnTop(true, "screen-saver", 1);
+      miniWindow.moveTop();
+    } catch {
+      stopMiniTopmostWatchdog();
+    }
+  }, 1500);
+}
+
 const idleNudgeManager = new IdleNudgeManager({
   getTimerStatus: () => currentTimerStatus,
   isMainWindowFocused: () =>
@@ -271,10 +317,12 @@ const idleNudgeManager = new IdleNudgeManager({
     if (!miniWindow || miniWindow.isDestroyed()) {
       await createMiniWindow({ focus: false });
     } else if (!miniWindow.isVisible()) {
-      miniWindow.setAlwaysOnTop(true, "floating");
       miniWindow.showInactive();
+      enforceMiniAlwaysOnTop(miniWindow);
+      startMiniTopmostWatchdog(miniWindow);
     } else {
-      miniWindow.setAlwaysOnTop(true, "floating");
+      enforceMiniAlwaysOnTop(miniWindow);
+      startMiniTopmostWatchdog(miniWindow);
     }
     safeSend(miniWindow, "mini-nudge-state", payload);
   },
@@ -622,6 +670,11 @@ async function enterMiniWindowMode(options?: {
     } else {
       miniWindow.showInactive();
     }
+    enforceMiniAlwaysOnTop(miniWindow);
+    startMiniTopmostWatchdog(miniWindow);
+  } else {
+    enforceMiniAlwaysOnTop(miniWindow);
+    startMiniTopmostWatchdog(miniWindow);
   }
   return true;
 }
@@ -2134,10 +2187,12 @@ function setupIpcHandlers() {
 
     if (!isMainVisible) {
       if (!miniWindow || miniWindow.isDestroyed()) {
-        await createMiniWindow();
+        await createMiniWindow({ focus: false });
       } else if (!miniWindow.isVisible()) {
         miniWindow.showInactive();
       }
+      enforceMiniAlwaysOnTop(miniWindow);
+      startMiniTopmostWatchdog(miniWindow);
     }
     return { revealedMini: !isMainVisible };
   });
@@ -2383,14 +2438,14 @@ async function createMiniWindow(options?: { focus?: boolean }) {
     );
     const { x, y, width, height } = display.workArea;
     win.setPosition(x + width - 392, y + height - 148);
-    win.setAlwaysOnTop(true, "floating");
     if (focusOnShow) {
       win.show();
       win.focus();
     } else {
       win.showInactive();
-      win.setAlwaysOnTop(true, "floating");
     }
+    enforceMiniAlwaysOnTop(win);
+    startMiniTopmostWatchdog(win);
     safeSend(mainWindow, "get-stopwatch-state");
     if (latestNudgePayload.active) {
       safeSend(win, "mini-nudge-state", latestNudgePayload);
@@ -2403,9 +2458,30 @@ async function createMiniWindow(options?: { focus?: boolean }) {
     }
   });
 
-  win.on("blur", () => safeSend(win, "window-blur"));
+  win.on("show", () => {
+    enforceMiniAlwaysOnTop(win);
+    startMiniTopmostWatchdog(win);
+  });
+  win.on("restore", () => {
+    enforceMiniAlwaysOnTop(win);
+    startMiniTopmostWatchdog(win);
+  });
+  win.on("moved", () => {
+    enforceMiniAlwaysOnTop(win);
+  });
+  win.on("blur", () => {
+    safeSend(win, "window-blur");
+    enforceMiniAlwaysOnTop(win);
+  });
   win.on("focus", () => safeSend(win, "window-focus"));
+  win.on("hide", () => {
+    stopMiniTopmostWatchdog();
+  });
+  win.on("minimize", () => {
+    stopMiniTopmostWatchdog();
+  });
   win.on("closed", () => {
+    stopMiniTopmostWatchdog();
     idleNudgeManager.markOpenedByNudge(false);
     miniWindow = null;
   });
@@ -2732,6 +2808,7 @@ app.on("before-quit", () => {
     clearInterval(updateInterval);
     updateInterval = null;
   }
+  stopMiniTopmostWatchdog();
   try {
     if (miniWindow && !miniWindow.isDestroyed()) {
       miniWindow.destroy();

@@ -358,6 +358,9 @@ function Settings() {
     'test' | 'today' | 'week' | null
   >(null);
   const [sheetsDrawerOpen, setSheetsDrawerOpen] = useState(false);
+  const [legacySheetsExpanded, setLegacySheetsExpanded] = useState(() =>
+    Boolean((settings.sheets_webhook_url ?? '').trim()),
+  );
 
   // Nightly GATE CSE Auto-Log (Raw) Staging Push
   const [stagingEnabled, setStagingEnabled] = useState(
@@ -464,6 +467,9 @@ function Settings() {
     setSheetsUrl(settings.sheets_webhook_url ?? '');
     setSheetsSecret(settings.sheets_webhook_secret ?? '');
     setSheetsAutoSync(settings.sheets_auto_sync !== 'false');
+    if ((settings.sheets_webhook_url ?? '').trim()) {
+      setLegacySheetsExpanded(true);
+    }
     setStagingEnabled(settings.staging_sync_enabled === 'true');
     setStagingUrl(settings.staging_webhook_url ?? '');
     setStagingPushTime(settings.staging_push_time_ist || '23:55');
@@ -3203,149 +3209,176 @@ function Settings() {
                 )}
               </form>
 
-              <form
-                className="surface-card settings-card"
-                onSubmit={handleSaveSheetsConfig}
-              >
-                <div className="settings-card-header">
-                  <div>
-                    <h2 className="card-heading">Google Sheets Backup</h2>
-                    <p className="card-subheading">
-                      Daily summary & session log webhook · Local SQLite remains primary
-                    </p>
-                  </div>
-                  <span
-                    className={`status-tag ${
-                      sheetsSyncStatus === 'synced'
-                        ? 'configured'
-                        : sheetsSyncStatus === 'error'
-                          ? 'error'
-                          : sheetsUrl.trim()
-                            ? 'configured'
-                            : ''
-                    }`}
-                  >
-                    {sheetsSyncStatus === 'unconfigured'
-                      ? 'Not Configured'
-                      : sheetsSyncStatus === 'syncing'
-                        ? 'Syncing…'
-                        : sheetsSyncStatus === 'synced'
-                          ? 'Synced'
-                          : sheetsSyncStatus === 'error'
-                            ? 'Retry Queued'
-                            : 'Ready'}
-                  </span>
-                </div>
-
-                <label className="settings-toggle-row">
-                  <div>
-                    <strong>Auto-sync on session save or edit</strong>
-                    <span>Queues offline edits and pushes automatically</span>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={sheetsAutoSync}
-                    onChange={(e) => {
-                      const checked = e.target.checked;
-                      setSheetsAutoSync(checked);
-                      void setSetting('sheets_auto_sync', String(checked));
-                    }}
-                  />
-                </label>
-
-                <div className="sheets-status-meta mono">
-                  <span>Pending queue: {pendingSheetDates.length} day(s)</span>
-                  <span>
-                    Last synced:{' '}
-                    {lastSheetsSyncAt
-                      ? new Date(lastSheetsSyncAt).toLocaleString('en-IN')
-                      : 'Never'}
-                  </span>
-                </div>
-
-                {lastSheetsSyncError && (
-                  <div className="sheets-error-inline">{lastSheetsSyncError}</div>
-                )}
-
-                <div className="settings-actions sheets-btn-row">
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-surface"
-                    disabled={isSheetsBusy || !sheetsUrl.trim()}
-                    onClick={() => void handleTestSheets()}
-                  >
-                    {sheetsBusyAction === 'test' ? 'Testing…' : 'Test Connection'}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-surface"
-                    disabled={isSheetsBusy || !sheetsUrl.trim()}
-                    onClick={() => void handleSyncToday()}
-                  >
-                    {sheetsBusyAction === 'today' ? 'Syncing…' : 'Sync Today'}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-surface"
-                    disabled={isSheetsBusy || !sheetsUrl.trim()}
-                    onClick={() => void handleSyncWeek()}
-                  >
-                    {sheetsBusyAction === 'week' ? 'Syncing…' : 'Sync 7 Days'}
-                  </button>
-                </div>
-
-                <div className={`settings-drawer ${sheetsDrawerOpen ? 'open' : ''}`}>
+              <div className="surface-card settings-card">
+                <div
+                  className={`settings-drawer ${legacySheetsExpanded ? 'open' : ''}`}
+                  style={{ marginTop: 0, borderTop: 'none', paddingTop: 0 }}
+                >
                   <button
                     type="button"
                     className="settings-drawer-trigger"
-                    onClick={() => setSheetsDrawerOpen((v) => !v)}
+                    onClick={() => setLegacySheetsExpanded((v) => !v)}
                   >
-                    <span>Configure Apps Script Webhook</span>
+                    <span>
+                      Legacy Webhook Backup (Optional — superseded by GATE CSE Auto-Log)
+                    </span>
                     <IconChevronDown size={14} className="settings-drawer-chevron" />
                   </button>
 
-                  {sheetsDrawerOpen && (
-                    <div className="settings-drawer-body">
-                      <label className="settings-field">
-                        <span>Apps Script Webhook URL</span>
+                  {legacySheetsExpanded && (
+                    <form
+                      onSubmit={handleSaveSheetsConfig}
+                      style={{
+                        marginTop: 14,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 14,
+                      }}
+                    >
+                      <div className="settings-card-header">
+                        <div>
+                          <h2 className="card-heading">Google Sheets Backup</h2>
+                          <p className="card-subheading">
+                            Daily summary & session log webhook · Local SQLite remains primary
+                          </p>
+                        </div>
+                        <span
+                          className={`status-tag ${
+                            sheetsSyncStatus === 'synced'
+                              ? 'configured'
+                              : sheetsSyncStatus === 'error'
+                                ? 'error'
+                                : sheetsUrl.trim()
+                                  ? 'configured'
+                                  : ''
+                          }`}
+                        >
+                          {sheetsSyncStatus === 'unconfigured'
+                            ? 'Not Configured'
+                            : sheetsSyncStatus === 'syncing'
+                              ? 'Syncing…'
+                              : sheetsSyncStatus === 'synced'
+                                ? 'Synced'
+                                : sheetsSyncStatus === 'error'
+                                  ? 'Retry Queued'
+                                  : 'Ready'}
+                        </span>
+                      </div>
+
+                      <label className="settings-toggle-row">
+                        <div>
+                          <strong>Auto-sync on session save or edit</strong>
+                          <span>Queues offline edits and pushes automatically</span>
+                        </div>
                         <input
-                          type="url"
-                          className="input-field mono"
-                          value={sheetsUrl}
-                          onChange={(e) => setSheetsUrl(e.target.value)}
-                          placeholder="https://script.google.com/macros/s/.../exec"
+                          type="checkbox"
+                          checked={sheetsAutoSync}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setSheetsAutoSync(checked);
+                            void setSetting('sheets_auto_sync', String(checked));
+                          }}
                         />
                       </label>
 
-                      <label className="settings-field">
-                        <span>Shared Secret (Optional)</span>
-                        <div className="secret-input-wrap">
-                          <input
-                            type={showSecret ? 'text' : 'password'}
-                            className="input-field mono"
-                            value={sheetsSecret}
-                            onChange={(e) => setSheetsSecret(e.target.value)}
-                            placeholder="Matches SHARED_SECRET in Apps Script"
-                          />
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-ghost"
-                            onClick={() => setShowSecret((v) => !v)}
-                          >
-                            {showSecret ? 'Hide' : 'Show'}
-                          </button>
-                        </div>
-                      </label>
+                      <div className="sheets-status-meta mono">
+                        <span>Pending queue: {pendingSheetDates.length} day(s)</span>
+                        <span>
+                          Last synced:{' '}
+                          {lastSheetsSyncAt
+                            ? new Date(lastSheetsSyncAt).toLocaleString('en-IN')
+                            : 'Never'}
+                        </span>
+                      </div>
 
-                      <div className="settings-actions">
-                        <button type="submit" className="btn btn-sm btn-running">
-                          Save Webhook Settings
+                      {lastSheetsSyncError && (
+                        <div className="sheets-error-inline">
+                          {lastSheetsSyncError}
+                        </div>
+                      )}
+
+                      <div className="settings-actions sheets-btn-row">
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-surface"
+                          disabled={isSheetsBusy || !sheetsUrl.trim()}
+                          onClick={() => void handleTestSheets()}
+                        >
+                          {sheetsBusyAction === 'test' ? 'Testing…' : 'Test Connection'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-surface"
+                          disabled={isSheetsBusy || !sheetsUrl.trim()}
+                          onClick={() => void handleSyncToday()}
+                        >
+                          {sheetsBusyAction === 'today' ? 'Syncing…' : 'Sync Today'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-surface"
+                          disabled={isSheetsBusy || !sheetsUrl.trim()}
+                          onClick={() => void handleSyncWeek()}
+                        >
+                          {sheetsBusyAction === 'week' ? 'Syncing…' : 'Sync 7 Days'}
                         </button>
                       </div>
-                    </div>
+
+                      <div className={`settings-drawer ${sheetsDrawerOpen ? 'open' : ''}`}>
+                        <button
+                          type="button"
+                          className="settings-drawer-trigger"
+                          onClick={() => setSheetsDrawerOpen((v) => !v)}
+                        >
+                          <span>Configure Apps Script Webhook</span>
+                          <IconChevronDown size={14} className="settings-drawer-chevron" />
+                        </button>
+
+                        {sheetsDrawerOpen && (
+                          <div className="settings-drawer-body">
+                            <label className="settings-field">
+                              <span>Apps Script Webhook URL</span>
+                              <input
+                                type="url"
+                                className="input-field mono"
+                                value={sheetsUrl}
+                                onChange={(e) => setSheetsUrl(e.target.value)}
+                                placeholder="https://script.google.com/macros/s/.../exec"
+                              />
+                            </label>
+
+                            <label className="settings-field">
+                              <span>Shared Secret (Optional)</span>
+                              <div className="secret-input-wrap">
+                                <input
+                                  type={showSecret ? 'text' : 'password'}
+                                  className="input-field mono"
+                                  value={sheetsSecret}
+                                  onChange={(e) => setSheetsSecret(e.target.value)}
+                                  placeholder="Matches SHARED_SECRET in Apps Script"
+                                />
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost"
+                                  onClick={() => setShowSecret((v) => !v)}
+                                >
+                                  {showSecret ? 'Hide' : 'Show'}
+                                </button>
+                              </div>
+                            </label>
+
+                            <div className="settings-actions">
+                              <button type="submit" className="btn btn-sm btn-running">
+                                Save Webhook Settings
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </form>
                   )}
                 </div>
-              </form>
+              </div>
 
               <form
                 className="surface-card settings-card"

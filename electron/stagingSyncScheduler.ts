@@ -21,7 +21,7 @@ const REQUEST_TIMEOUT_MS = 20_000;
 
 export interface StagingPushLogRow {
   date: string;
-  status: "success" | "failed" | string;
+  status: "success" | "manual_partial" | "failed" | string;
   pushedAt: string | null;
   sessionsPushed: number;
   lastError: string | null;
@@ -154,6 +154,33 @@ export function computeDueStagingDates(
   }
 
   return due;
+}
+
+export function computeNextScheduledPushIst(input: {
+  enabled: boolean;
+  webhookUrl: string;
+  pushTimeIst: string;
+  nowMs: number;
+  logsByDate:
+    | Map<string, StagingPushLogRow>
+    | Record<string, StagingPushLogRow | undefined>;
+}): string | null {
+  if (!input.enabled || !isValidAppsScriptWebhookUrl(input.webhookUrl)) {
+    return null;
+  }
+  const todayIst = formatDateIST(input.nowMs);
+  const nowHHMM = formatTimeHHMMIST(input.nowMs);
+  const targetHHMM = normalizePushTimeIst(input.pushTimeIst);
+  if (!todayIst || !nowHHMM) return null;
+
+  const todayLog =
+    input.logsByDate instanceof Map
+      ? input.logsByDate.get(todayIst)
+      : input.logsByDate[todayIst];
+  const todayFinalized = todayLog?.status === "success";
+  return nowHHMM < targetHHMM && !todayFinalized
+    ? `${todayIst} ${targetHHMM} IST`
+    : `${addDaysToDateKeyIST(todayIst, 1)} ${targetHHMM} IST`;
 }
 
 function isDpapiAvailable(safeStorage?: SafeStorageLike | null): boolean {
@@ -349,17 +376,18 @@ export class StagingSyncScheduler {
     const recentLogs = this.hooks.getPushLogs(14);
     const logsByDate = new Map(recentLogs.map((l) => [l.date, l]));
 
-    const todayIst = formatDateIST(nowMs);
-    const nowHHMM = formatTimeHHMMIST(nowMs);
-    const todayDone = logsByDate.get(todayIst)?.status === "success";
-    const nextScheduledPushIst =
-      enabled && isValidAppsScriptWebhookUrl(webhookUrl)
-        ? nowHHMM < pushTimeIst && !todayDone
-          ? `${todayIst} ${pushTimeIst} IST`
-          : `${addDaysToDateKeyIST(todayIst, 1)} ${pushTimeIst} IST`
-        : null;
+    const nextScheduledPushIst = computeNextScheduledPushIst({
+      enabled,
+      webhookUrl,
+      pushTimeIst,
+      nowMs,
+      logsByDate,
+    });
 
-    const latestSuccess = recentLogs.find((l) => l.status === "success") ?? null;
+    const latestCompleted =
+      recentLogs.find(
+        (l) => l.status === "success" || l.status === "manual_partial",
+      ) ?? null;
     const latestWithError =
       recentLogs[0]?.status === "failed" ? recentLogs[0].lastError ?? null : null;
 
@@ -370,9 +398,9 @@ export class StagingSyncScheduler {
       pushEmptyDays,
       hasSecret: this.hasSecret(),
       nextScheduledPushIst,
-      lastPushedDate: latestSuccess?.date ?? null,
-      lastPushedAt: latestSuccess?.pushedAt ?? null,
-      lastSessionsPushed: latestSuccess?.sessionsPushed ?? 0,
+      lastPushedDate: latestCompleted?.date ?? null,
+      lastPushedAt: latestCompleted?.pushedAt ?? null,
+      lastSessionsPushed: latestCompleted?.sessionsPushed ?? 0,
       lastError: latestWithError,
       recentLogs,
     };
@@ -480,10 +508,17 @@ export class StagingSyncScheduler {
 
     this.failureCountByDate.delete(targetDateIst);
     this.backoffUntilByDate.delete(targetDateIst);
+    const nowDateIst = formatDateIST(nowMs);
+    const nowHHMM = formatTimeHHMMIST(nowMs);
+    const isFinalizedPush =
+      isAuto || targetDateIst < nowDateIst || nowHHMM >= pushTimeIst;
+    const finalStatus: StagingPushLogRow["status"] = isFinalizedPush
+      ? "success"
+      : "manual_partial";
     const pushedAtIso = new Date(nowMs).toISOString();
     this.hooks.upsertPushLog({
       date: targetDateIst,
-      status: "success",
+      status: finalStatus,
       pushedAt: pushedAtIso,
       sessionsPushed: payload.sessions.length,
       lastError: null,

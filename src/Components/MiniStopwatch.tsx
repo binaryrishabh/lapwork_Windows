@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { formatClock, formatMinutesRounded } from '../utils/formatTime';
+import { formatClock } from '../utils/formatTime';
 import { formatMmSs } from '../utils/pomodoro';
 import { getSubjectMeta } from '../utils/subjects';
 import type {
@@ -526,15 +526,6 @@ function MiniStopwatch() {
           {isVoiceAwake && (
             <span className="mini-awake-pill" title="Awake — speak command">
               Awake
-            </span>
-          )}
-          {snapshot.subtractedMs !== 0 && (
-            <span
-              className={`mini-adj-tag mono${snapshot.subtractedMs < 0 ? ' added' : ''}`}
-            >
-              {snapshot.subtractedMs > 0
-                ? `−${formatMinutesRounded(snapshot.subtractedMs)}`
-                : `+${formatMinutesRounded(Math.abs(snapshot.subtractedMs))}`}
             </span>
           )}
         </div>

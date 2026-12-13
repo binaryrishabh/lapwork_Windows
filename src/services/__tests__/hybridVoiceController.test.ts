@@ -69,6 +69,7 @@ function resetIsolatedTestStoreState(): void {
     lastSheetsSyncAt: null,
     lastSheetsSyncError: null,
     lastDiscardUndo: null,
+    undoVault: [],
     autoPausedNotice: null,
     zenMode: false,
     voiceStatus: 'off',
@@ -1975,5 +1976,126 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
         delete (globalThis as Record<string, unknown>).window;
       }
     }
+  });
+
+  test('v3.7.2: persistent 2-slot undoVault, voice undo_discard fallback, and strict discard guard', async () => {
+    // 1. Strict anti-accidental-discard guard (offline parser + Gemini client guard)
+    expect(parseVoiceTranscript('timer theek hai jo ho rahi hai')).toEqual({
+      type: 'ignored',
+      reason: 'unrecognized',
+      raw: 'timer theek hai jo ho rahi hai',
+    });
+    expect(parseVoiceTranscript('timer rehne do')).toEqual({
+      type: 'ignored',
+      reason: 'unrecognized',
+      raw: 'timer rehne do',
+    });
+    expect(parseVoiceTranscript('timer chhod do')).toEqual({
+      type: 'ignored',
+      reason: 'unrecognized',
+      raw: 'timer chhod do',
+    });
+    expect(parseVoiceTranscript('timer delete the session')).toEqual({
+      type: 'discard',
+    });
+    expect(parseVoiceTranscript('timer last undo kar do')).toEqual({
+      type: 'undo_discard',
+    });
+    expect(parseVoiceTranscript('timer discarded session wapas lao')).toEqual({
+      type: 'undo_discard',
+    });
+
+    // Even if Gemini hallucinates discard on casual Hindi filler, hard code guard rejects it
+    expect(
+      parseGeminiVoiceActions(
+        '{"transcript":"theek hai jo ho rahi hai","actions":[{"intent":"discard"}]}',
+        [],
+      ).actions[0].type,
+    ).toBe('ignored');
+    expect(
+      parseGeminiVoiceActions(
+        '{"transcript":"rehne do","actions":[{"intent":"discard"}]}',
+        [],
+      ).actions[0].type,
+    ).toBe('ignored');
+
+    // 2. Persistent 2-slot undoVault: holds max 2, evicts oldest, survives >15s window & re-hydration
+    setPlatformAdapter(webFallbackAdapter);
+    await useStudyStore.getState().hydrate();
+    await useStudyStore.getState().resetTimer();
+    await useStudyStore.getState().setSetting('voice_tts_enabled', 'false');
+
+    const t0 = 1_760_000_000_000;
+
+    // Session 1 -> discarded (10m)
+    await useStudyStore.getState().start('Oldest Session', 'EM', t0);
+    await useStudyStore.getState().discardWithUndo(t0 + 600_000);
+
+    // Session 2 -> discarded (20m, with chapter + video length + 90s subtracted)
+    await useStudyStore.getState().start('Lecture 4C', 'OS', t0 + 700_000);
+    await useStudyStore.getState().setActiveChapter('Deadlocks', t0 + 701_000);
+    await useStudyStore.getState().setActiveVideoDuration(3600, t0 + 702_000);
+    await useStudyStore.getState().adjustActiveTimerByMs(-90_000, t0 + 1_900_000);
+    await useStudyStore.getState().discardWithUndo(t0 + 1_990_000);
+
+    // Session 3 -> discarded (40m) => pushes Session 1 out (max length = 2)
+    await useStudyStore.getState().start('Lecture 5D', 'DBMS', t0 + 2_000_000);
+    await useStudyStore.getState().discardWithUndo(t0 + 4_400_000);
+
+    expect(useStudyStore.getState().undoVault).toHaveLength(2);
+    expect(useStudyStore.getState().undoVault.map((u) => u.title)).toEqual([
+      'Lecture 5D',
+      'Lecture 4C',
+    ]);
+
+    // Simulated app restart (fresh hydrate) + transient 15s toast expired -> undoVault MUST remain intact!
+    await useStudyStore.getState().hydrate();
+    useStudyStore.getState().clearDiscardUndo();
+    expect(useStudyStore.getState().undoVault).toHaveLength(2);
+
+    // Refuse overwriting an active running session with elapsed > 0
+    await useStudyStore.getState().start('Live Focus', 'C', t0 + 5_000_000);
+    const blocked = await useStudyStore
+      .getState()
+      .restoreFromUndoVault(undefined, t0 + 5_060_000);
+    expect(blocked).toEqual({
+      ok: false,
+      reason: 'active_session_exists',
+      message: 'Save or discard the current session first.',
+    });
+
+    // Clear active timer cleanly, then voice undo_discard well after 15s recovers Slot 1 ('Lecture 5D') paused
+    await useStudyStore.getState().resetTimer(t0 + 5_070_000);
+    const voiceRestore1 = await executeVoiceCommand(
+      { type: 'undo_discard' },
+      useStudyStore.getState(),
+      {
+        ttsEnabled: false,
+        ignoreEchoSuppression: true,
+        nowMs: t0 + 5_200_000,
+        sourceTranscript: 'last undo kar do',
+      },
+    );
+    expect(voiceRestore1.executed).toBe(true);
+    expect(voiceRestore1.feedbackText).toContain('Lecture 5D');
+    expect(voiceRestore1.feedbackText).toContain('40m');
+    expect(useStudyStore.getState().activeTimer.status).toBe('paused');
+    expect(useStudyStore.getState().activeTimer.lectureName).toBe('Lecture 5D');
+    expect(useStudyStore.getState().activeTimer.accumulatedMs).toBe(2_400_000);
+    expect(useStudyStore.getState().undoVault).toHaveLength(1);
+
+    // Clear again, then recover Slot 2 ('Lecture 4C') with all metadata + subtractedSeconds intact
+    await useStudyStore.getState().resetTimer(t0 + 5_210_000);
+    const restore2 = await useStudyStore
+      .getState()
+      .restoreFromUndoVault(undefined, t0 + 5_220_000);
+    expect(restore2.ok).toBe(true);
+    expect(useStudyStore.getState().activeTimer.status).toBe('paused');
+    expect(useStudyStore.getState().activeTimer.lectureName).toBe('Lecture 4C');
+    expect(useStudyStore.getState().activeTimer.subject).toBe('OS');
+    expect(useStudyStore.getState().activeTimer.chapter).toBe('Deadlocks');
+    expect(useStudyStore.getState().activeTimer.videoDurationSeconds).toBe(3600);
+    expect(useStudyStore.getState().activeTimer.subtractedSeconds).toBe(90);
+    expect(useStudyStore.getState().undoVault).toHaveLength(0);
   });
 });
