@@ -335,6 +335,35 @@ function App() {
     };
   }, [toggleVoiceListening]);
 
+  // Desktop window send-to-back manual shortcut (Alt+B outside inputs)
+  useEffect(() => {
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        (e.code === 'KeyB' || e.key.toLowerCase() === 'b')
+      ) {
+        const target = e.target as HTMLElement | null;
+        const tag = target?.tagName?.toUpperCase();
+        if (
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT' ||
+          target?.isContentEditable
+        ) {
+          return;
+        }
+        e.preventDefault();
+        void window.electronAPI?.appSendWindowToBack?.();
+      }
+    };
+    window.addEventListener('keydown', onGlobalKeyDown);
+    return () => window.removeEventListener('keydown', onGlobalKeyDown);
+  }, []);
+
   // Subtle non-interrupting toast when nightly 23:55 IST / catch-up staging push completes
   useEffect(() => {
     const unsub = window.electronAPI?.onStagingStatusUpdated?.((ev) => {

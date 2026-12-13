@@ -32,12 +32,16 @@ import {
   MICRO_BREAK_INTERVAL_OPTIONS,
 } from './utils/microBreaks';
 import type {
+  GeminiApiKeyPoolEntryPayload,
   GeminiConfigPayload,
   IdleNudgeLiveStatusPayload,
   StagingStatusSnapshot,
 } from './types/global';
 import { formatDateIST } from './utils/gateStagingPayload';
-import type { VoiceEngineMode } from './services/hybridVoiceController';
+import {
+  getHybridVoiceController,
+  type VoiceEngineMode,
+} from './services/hybridVoiceController';
 import {
   NEURAL_TTS_VOICE_OPTIONS,
   resolveTtsConfigFromSettings,
@@ -80,6 +84,20 @@ const SETTINGS_TABS: Array<{ id: SettingsTab; label: string }> = [
   { id: 'sync', label: 'Sync & Data' },
   { id: 'updates', label: 'Updates' },
 ];
+
+function formatCooldownRemaining(untilMs: number | null): string {
+  if (!untilMs) return '';
+  const diffSec = Math.max(1, Math.round((untilMs - Date.now()) / 1000));
+  if (diffSec >= 3600) {
+    const hrs = Math.floor(diffSec / 3600);
+    const mins = Math.floor((diffSec % 3600) / 60);
+    return mins > 0 ? `${hrs}h ${mins}m left` : `${hrs}h left`;
+  }
+  if (diffSec >= 60) {
+    return `${Math.ceil(diffSec / 60)}m left`;
+  }
+  return `${diffSec}s left`;
+}
 
 function escapeCsvCell(value: string | number): string {
   const str = String(value ?? '');
@@ -296,6 +314,12 @@ function Settings() {
     model: DEFAULT_GEMINI_MODEL_ID,
     encryptionAvailable: true,
   });
+  const [geminiKeyPool, setGeminiKeyPool] = useState<GeminiApiKeyPoolEntryPayload[]>([]);
+  const [newPoolKeyInput, setNewPoolKeyInput] = useState('');
+  const [newPoolKeyLabel, setNewPoolKeyLabel] = useState('');
+  const [localWakeGate, setLocalWakeGate] = useState(
+    settings.voice_local_wake_gate !== 'false',
+  );
   const [geminiEditing, setGeminiEditing] = useState(false);
   const [geminiKeyInput, setGeminiKeyInput] = useState('');
   const [geminiModel, setGeminiModel] = useState(
@@ -549,6 +573,14 @@ function Settings() {
       void refreshVoiceModelStatus();
       if (hasDesktopHybrid) {
         void refreshHybridVoiceState();
+        void window.electronAPI
+          ?.voiceGetApiKeyPool?.()
+          .then((pool) => {
+            if (active && Array.isArray(pool)) {
+              setGeminiKeyPool(pool);
+            }
+          })
+          .catch(() => {});
         void window.electronAPI
           ?.voiceGetGeminiConfig?.()
           .then((cfg) => {
@@ -817,6 +849,10 @@ function Settings() {
       if (nextCfg.configured) {
         setGeminiEditing(false);
       }
+      const nextPool = await api.voiceGetApiKeyPool?.();
+      if (Array.isArray(nextPool)) {
+        setGeminiKeyPool(nextPool);
+      }
       await setSetting('voice_gemini_model', nextCfg.model);
       await refreshHybridVoiceState();
       showToast(
@@ -832,6 +868,79 @@ function Settings() {
     }
   };
 
+  const handleAddPoolKey = async () => {
+    const api = window.electronAPI;
+    const rawKey = newPoolKeyInput.trim();
+    if (!api?.voiceAddApiKey || geminiBusy || !rawKey) return;
+    setGeminiBusy(true);
+    setGeminiTestStatus(null);
+    try {
+      const res = await api.voiceAddApiKey({
+        apiKey: rawKey,
+        ...(newPoolKeyLabel.trim() ? { label: newPoolKeyLabel.trim() } : {}),
+      });
+      if (Array.isArray(res.pool)) {
+        setGeminiKeyPool(res.pool);
+      }
+      if (res.config) {
+        setGeminiConfig(res.config);
+      }
+      if (res.ok) {
+        setNewPoolKeyInput('');
+        setNewPoolKeyLabel('');
+        await refreshHybridVoiceState();
+        showToast('API key added to Gemini rotation pool', 'success');
+      } else {
+        showToast(res.error || 'Could not add API key', 'error');
+      }
+    } finally {
+      setGeminiBusy(false);
+    }
+  };
+
+  const handleRemovePoolKey = async (id: string) => {
+    const api = window.electronAPI;
+    if (!api?.voiceRemoveApiKey || geminiBusy) return;
+    setGeminiBusy(true);
+    setGeminiTestStatus(null);
+    try {
+      const res = await api.voiceRemoveApiKey({ id });
+      if (Array.isArray(res.pool)) {
+        setGeminiKeyPool(res.pool);
+      }
+      if (res.config) {
+        setGeminiConfig(res.config);
+      }
+      await refreshHybridVoiceState();
+      showToast('Removed API key from pool', 'info');
+    } finally {
+      setGeminiBusy(false);
+    }
+  };
+
+  const handleResetKeyCooldowns = async () => {
+    const api = window.electronAPI;
+    if (!api?.voiceResetKeyCooldowns || geminiBusy) return;
+    setGeminiBusy(true);
+    try {
+      const pool = await api.voiceResetKeyCooldowns();
+      if (Array.isArray(pool)) {
+        setGeminiKeyPool(pool);
+      }
+      await refreshHybridVoiceState();
+      showToast('Cleared quota cooldowns for all keys', 'info');
+    } finally {
+      setGeminiBusy(false);
+    }
+  };
+
+  const handleToggleLocalWakeGate = async (checked: boolean) => {
+    setLocalWakeGate(checked);
+    await setSetting('voice_local_wake_gate', String(checked));
+    getHybridVoiceController().setLocalWakeGateEnabled(checked);
+    await refreshHybridVoiceState();
+  };
+
   const handleClearGeminiKey = async () => {
     const api = window.electronAPI;
     if (!api?.voiceClearGeminiKey || geminiBusy) return;
@@ -840,6 +949,7 @@ function Settings() {
     try {
       const nextCfg = await api.voiceClearGeminiKey();
       setGeminiConfig(nextCfg);
+      setGeminiKeyPool([]);
       setGeminiKeyInput('');
       setGeminiEditing(true);
       await refreshHybridVoiceState();
@@ -871,6 +981,10 @@ function Settings() {
         const msg = `${res.errorCode || 'ERROR'}: ${res.error || 'Connection failed'}`;
         setGeminiTestStatus({ ok: false, text: msg });
         showToast(msg, 'error');
+      }
+      const nextPool = await api.voiceGetApiKeyPool?.();
+      if (Array.isArray(nextPool)) {
+        setGeminiKeyPool(nextPool);
       }
     } finally {
       setGeminiBusy(false);
@@ -1713,192 +1827,273 @@ function Settings() {
                   />
                 </label>
 
-                {/* Block 2: Gemini AI Card (Auto-Collapsed 1-Row When Connected) */}
+                {hasDesktopHybrid && (
+                  <label className="settings-toggle-row">
+                    <div>
+                      <strong>Local Wake Gate (Zero API usage in Standby)</strong>
+                      <span>
+                        Detect &ldquo;Timer&rdquo; locally via offline Vosk before calling Gemini
+                        {hybridVoiceState.localWakeGateNote
+                          ? ` · ${hybridVoiceState.localWakeGateNote}`
+                          : ''}
+                      </span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={localWakeGate}
+                      onChange={(e) =>
+                        void handleToggleLocalWakeGate(e.target.checked)
+                      }
+                    />
+                  </label>
+                )}
+
+                {/* Block 2: Gemini AI Key Pool & Model Setup */}
                 {hasDesktopHybrid && (
                   <div className="voice-section-box">
-                    {geminiConfig.configured && !geminiEditing ? (
-                      <div className="voice-gemini-summary">
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                          <strong style={{ fontSize: 13 }}>
-                            Gemini AI · Connected ({geminiConfig.model})
-                          </strong>
-                          <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                            Key {geminiConfig.maskedKey} · Encrypted via Windows DPAPI · Offline RAM{' '}
-                            {hybridVoiceState.offlineRamState === 'unloaded' ? '0 MB' : 'Loaded'}
-                          </span>
-                          {geminiTestStatus && (
-                            <span
-                              className={`mono ${
-                                geminiTestStatus.ok
-                                  ? 'tag-configured-text'
-                                  : 'sheets-error-inline'
-                              }`}
-                              style={{ fontSize: 11.5, marginTop: 2 }}
-                            >
-                              {geminiTestStatus.text}
-                            </span>
-                          )}
-                        </div>
-                        <div className="settings-actions" style={{ marginTop: 0, gap: 6 }}>
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-surface"
-                            disabled={geminiBusy}
-                            onClick={() => void handleTestGeminiConnection()}
-                          >
-                            {geminiBusy ? 'Testing…' : 'Test'}
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-surface"
-                            onClick={() => setGeminiEditing(true)}
-                          >
-                            Edit
-                          </button>
+                    <div className="voice-gemini-card-top">
+                      <div>
+                        <strong style={{ fontSize: 13 }}>
+                          Gemini API Key Pool ({geminiKeyPool.length}/5) · {geminiConfig.model}
+                        </strong>
+                        <div
+                          style={{
+                            fontSize: 11.5,
+                            color: 'var(--text-muted)',
+                            marginTop: 2,
+                          }}
+                        >
+                          Encrypted via Windows DPAPI · Auto-rotates on 429 quota limits
                         </div>
                       </div>
-                    ) : (
-                      <>
-                        <div className="voice-gemini-card-top">
-                          <div>
-                            <strong style={{ fontSize: 13 }}>
-                              Gemini Audio AI Setup
-                            </strong>
-                            <div
-                              style={{
-                                fontSize: 11.5,
-                                color: 'var(--text-muted)',
-                                marginTop: 2,
-                              }}
-                            >
-                              Understands English, Hindi &amp; Hinglish · Encrypted on-device
-                            </div>
-                          </div>
-                          {geminiConfig.configured && (
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-ghost"
-                              onClick={() => setGeminiEditing(false)}
-                            >
-                              Cancel
-                            </button>
-                          )}
-                        </div>
-
-                        <div className="settings-form-row two-col">
-                          <label className="settings-field">
-                            <span>Gemini API Key</span>
-                            <input
-                              type="password"
-                              className="input-field mono"
-                              value={geminiKeyInput}
-                              onChange={(e) => setGeminiKeyInput(e.target.value)}
-                              placeholder={
-                                geminiConfig.configured
-                                  ? `Saved (${geminiConfig.maskedKey}) — enter to replace`
-                                  : 'Paste AI Studio / Gemini key (AQ. or AIza...)'
-                              }
-                            />
-                          </label>
-
-                          <label className="settings-field">
-                            <span>Gemini Model</span>
-                            <select
-                              className="input-field"
-                              value={
-                                isCustomGeminiModel ||
-                                !isGeminiPresetModel(geminiModel)
-                                  ? GEMINI_CUSTOM_MODEL_OPTION
-                                  : geminiModel
-                              }
-                              onChange={(e) => {
-                                const nextM = e.target.value;
-                                if (nextM === GEMINI_CUSTOM_MODEL_OPTION) {
-                                  setIsCustomGeminiModel(true);
-                                  return;
-                                }
-                                setIsCustomGeminiModel(false);
-                                setGeminiModel(nextM);
-                                void window.electronAPI
-                                  ?.voiceSetGeminiConfig?.({ model: nextM })
-                                  .then((cfg) => {
-                                    if (cfg) setGeminiConfig(cfg);
-                                    return setSetting('voice_gemini_model', nextM);
-                                  })
-                                  .then(() => refreshHybridVoiceState());
-                              }}
-                            >
-                              {GEMINI_MODEL_PRESETS.map((preset) => (
-                                <option key={preset.id} value={preset.id}>
-                                  {preset.label}
-                                </option>
-                              ))}
-                              <option value={GEMINI_CUSTOM_MODEL_OPTION}>
-                                Custom model ID...
-                              </option>
-                            </select>
-                            {(isCustomGeminiModel ||
-                              !isGeminiPresetModel(geminiModel)) && (
-                              <input
-                                type="text"
-                                className="input-field mono"
-                                style={{ marginTop: 6 }}
-                                value={geminiModel}
-                                onChange={(e) => setGeminiModel(e.target.value)}
-                                placeholder="e.g. gemini-3.5-flash-lite"
-                              />
-                            )}
-                          </label>
-                        </div>
-
-                        <div className="settings-actions" style={{ marginTop: 0, gap: 8 }}>
+                      <div className="settings-actions" style={{ marginTop: 0, gap: 6 }}>
+                        {geminiKeyPool.some((k) => k.status === 'cooldown') && (
                           <button
                             type="button"
-                            className="btn btn-sm btn-surface"
+                            className="btn btn-sm btn-ghost"
                             disabled={geminiBusy}
-                            onClick={() => void handleSaveGeminiConfig()}
+                            onClick={() => void handleResetKeyCooldowns()}
                           >
-                            {geminiBusy
-                              ? 'Saving…'
-                              : geminiKeyInput.trim()
-                                ? 'Save Key & Model'
-                                : 'Save Model'}
+                            Reset Cooldowns
                           </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-surface"
+                          disabled={
+                            geminiBusy ||
+                            (geminiKeyPool.length === 0 &&
+                              !geminiConfig.configured &&
+                              !newPoolKeyInput.trim())
+                          }
+                          onClick={() => void handleTestGeminiConnection()}
+                        >
+                          {geminiBusy ? 'Testing…' : 'Test Active'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-surface"
+                          onClick={() => setGeminiEditing((v) => !v)}
+                        >
+                          {geminiEditing ? 'Done' : 'Model'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {geminiKeyPool.length > 0 && (
+                      <div
+                        style={{
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 6,
+                        }}
+                      >
+                        {geminiKeyPool.map((entry) => (
+                          <div
+                            key={entry.id}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 10,
+                              padding: '7px 10px',
+                              borderRadius: 8,
+                              border: '1px solid var(--border-subtle)',
+                              background: 'var(--bg-canvas)',
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: 8,
+                                flexWrap: 'wrap',
+                                minWidth: 0,
+                              }}
+                            >
+                              <strong style={{ fontSize: 12.5 }}>{entry.label}</strong>
+                              <span
+                                className="mono"
+                                style={{ fontSize: 11.5, color: 'var(--text-muted)' }}
+                              >
+                                {entry.maskedKey}
+                              </span>
+                              <span
+                                className={`status-tag ${
+                                  entry.status === 'active'
+                                    ? 'configured'
+                                    : entry.status === 'cooldown'
+                                      ? 'pending'
+                                      : ''
+                                }`}
+                              >
+                                {entry.status === 'active'
+                                  ? 'Active'
+                                  : entry.status === 'ready'
+                                    ? 'Ready'
+                                    : `Quota cooldown${
+                                        entry.cooldownUntilMs
+                                          ? ` · ${formatCooldownRemaining(entry.cooldownUntilMs)}`
+                                          : ''
+                                      }`}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-ghost danger-text"
+                              disabled={geminiBusy}
+                              onClick={() => void handleRemovePoolKey(entry.id)}
+                            >
+                              Remove
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="settings-form-row two-col">
+                      <label className="settings-field">
+                        <span>+ Add API Key</span>
+                        <input
+                          type="password"
+                          className="input-field mono"
+                          value={newPoolKeyInput}
+                          onChange={(e) => setNewPoolKeyInput(e.target.value)}
+                          placeholder="Paste Gemini / AI Studio key (AIza... or AQ....)"
+                        />
+                      </label>
+                      <label className="settings-field">
+                        <span>Label (Optional)</span>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <input
+                            type="text"
+                            className="input-field"
+                            value={newPoolKeyLabel}
+                            onChange={(e) => setNewPoolKeyLabel(e.target.value)}
+                            placeholder={`Key ${geminiKeyPool.length + 1}`}
+                          />
                           <button
                             type="button"
                             className="btn btn-sm btn-surface"
                             disabled={
                               geminiBusy ||
-                              (!geminiConfig.configured && !geminiKeyInput.trim())
+                              !newPoolKeyInput.trim() ||
+                              geminiKeyPool.length >= 5
                             }
-                            onClick={() => void handleTestGeminiConnection()}
+                            onClick={() => void handleAddPoolKey()}
                           >
-                            Test Connection
+                            Add Key
                           </button>
-                          {geminiConfig.configured && (
+                        </div>
+                      </label>
+                    </div>
+
+                    {geminiTestStatus && (
+                      <span
+                        className={`mono ${
+                          geminiTestStatus.ok
+                            ? 'tag-configured-text'
+                            : 'sheets-error-inline'
+                        }`}
+                        style={{ fontSize: 11.5 }}
+                      >
+                        {geminiTestStatus.text}
+                      </span>
+                    )}
+
+                    {geminiEditing && (
+                      <div className="settings-form-row two-col" style={{ paddingTop: 4 }}>
+                        <label className="settings-field">
+                          <span>Gemini Model</span>
+                          <select
+                            className="input-field"
+                            value={
+                              isCustomGeminiModel ||
+                              !isGeminiPresetModel(geminiModel)
+                                ? GEMINI_CUSTOM_MODEL_OPTION
+                                : geminiModel
+                            }
+                            onChange={(e) => {
+                              const nextM = e.target.value;
+                              if (nextM === GEMINI_CUSTOM_MODEL_OPTION) {
+                                setIsCustomGeminiModel(true);
+                                return;
+                              }
+                              setIsCustomGeminiModel(false);
+                              setGeminiModel(nextM);
+                              void window.electronAPI
+                                ?.voiceSetGeminiConfig?.({ model: nextM })
+                                .then((cfg) => {
+                                  if (cfg) setGeminiConfig(cfg);
+                                  return setSetting('voice_gemini_model', nextM);
+                                })
+                                .then(() => refreshHybridVoiceState());
+                            }}
+                          >
+                            {GEMINI_MODEL_PRESETS.map((preset) => (
+                              <option key={preset.id} value={preset.id}>
+                                {preset.label}
+                              </option>
+                            ))}
+                            <option value={GEMINI_CUSTOM_MODEL_OPTION}>
+                              Custom model ID...
+                            </option>
+                          </select>
+                          {(isCustomGeminiModel ||
+                            !isGeminiPresetModel(geminiModel)) && (
+                            <input
+                              type="text"
+                              className="input-field mono"
+                              style={{ marginTop: 6 }}
+                              value={geminiModel}
+                              onChange={(e) => setGeminiModel(e.target.value)}
+                              placeholder="e.g. gemini-3.5-flash-lite"
+                            />
+                          )}
+                        </label>
+                        <div className="settings-field" style={{ justifyContent: 'flex-end' }}>
+                          <div className="settings-actions" style={{ marginTop: 0, gap: 8 }}>
                             <button
                               type="button"
-                              className="btn btn-sm btn-ghost danger-text"
+                              className="btn btn-sm btn-surface"
                               disabled={geminiBusy}
-                              onClick={() => void handleClearGeminiKey()}
+                              onClick={() => void handleSaveGeminiConfig()}
                             >
-                              Clear Key
+                              {geminiBusy ? 'Saving…' : 'Save Model'}
                             </button>
-                          )}
-                          {geminiTestStatus && (
-                            <span
-                              className={`mono ${
-                                geminiTestStatus.ok
-                                  ? 'tag-configured-text'
-                                  : 'sheets-error-inline'
-                              }`}
-                              style={{ fontSize: 11.5 }}
-                            >
-                              {geminiTestStatus.text}
-                            </span>
-                          )}
+                            {geminiConfig.configured && (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost danger-text"
+                                disabled={geminiBusy}
+                                onClick={() => void handleClearGeminiKey()}
+                              >
+                                Clear Pool
+                              </button>
+                            )}
+                          </div>
                         </div>
-                      </>
+                      </div>
                     )}
                   </div>
                 )}
@@ -3802,6 +3997,10 @@ function Settings() {
                   <div className="cheatsheet-row">
                     <span>Toggle hands-free mic</span>
                     <kbd>Ctrl+Shift+V</kbd>
+                  </div>
+                  <div className="cheatsheet-row">
+                    <span>Send window to back</span>
+                    <kbd>Alt+B</kbd>
                   </div>
                   <div className="cheatsheet-row">
                     <span>Wake &amp; start session</span>

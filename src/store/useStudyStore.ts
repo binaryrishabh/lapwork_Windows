@@ -4016,6 +4016,8 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
         micSensitivity,
         tags: activeTags,
         voiceEngineMode,
+        getLocalWakeGateEnabled: () =>
+          get().settings.voice_local_wake_gate !== 'false',
         getWakeWord: () =>
           (get().settings.voice_wake_word || 'timer').trim() || 'timer',
         getCommandContext: () => {
@@ -4376,6 +4378,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     const handledWindowExplicitly = actions.some(
       (c) =>
         c.type === 'open_window' ||
+        c.type === 'send_to_back' ||
         c.type === 'hide_window' ||
         (c.type === 'app_action' &&
           (c.action === 'open_mini_window' ||

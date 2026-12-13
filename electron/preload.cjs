@@ -139,6 +139,12 @@ contextBridge.exposeInMainWorld("electronAPI", {
   voiceSetGeminiConfig: (options) =>
     ipcRenderer.invoke("voice:set-gemini-config", options),
   voiceClearGeminiKey: () => ipcRenderer.invoke("voice:clear-gemini-key"),
+  voiceGetApiKeyPool: () => ipcRenderer.invoke("voice:get-api-key-pool"),
+  voiceAddApiKey: (options) => ipcRenderer.invoke("voice:add-api-key", options),
+  voiceRemoveApiKey: (options) =>
+    ipcRenderer.invoke("voice:remove-api-key", options),
+  voiceResetKeyCooldowns: () =>
+    ipcRenderer.invoke("voice:reset-key-cooldowns"),
   voiceTestGeminiKey: (options) =>
     ipcRenderer.invoke("voice:test-gemini-key", options),
   voiceGeminiInterpret: (req) =>
@@ -181,6 +187,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
   voiceSetPowerSaveBlocker: (enabled) =>
     ipcRenderer.invoke("voice:set-power-save-blocker", enabled),
   appOpenMainFromVoice: () => ipcRenderer.invoke("app:open-main-from-voice"),
+  appSendWindowToBack: () => ipcRenderer.invoke("app:send-window-to-back"),
   appHideToTrayFromVoice: () =>
     ipcRenderer.invoke("app:hide-to-tray-from-voice"),
   appToggleMiniWindow: () => ipcRenderer.invoke("app:toggle-mini-window"),

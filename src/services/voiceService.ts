@@ -78,6 +78,8 @@ export interface VoiceController {
       micSensitivity?: VoiceMicSensitivity;
       tags?: StudyTag[];
       voiceEngineMode?: VoiceEngineMode;
+      localWakeGateEnabled?: boolean;
+      getLocalWakeGateEnabled?: () => boolean;
       getWakeWord?: () => string;
       getCommandContext?: () => {
         wakeStage: 'off' | 'standby' | 'awake';
@@ -235,6 +237,22 @@ export async function executeVoiceCommand(
         executed: true,
         feedbackText: 'Opened main window',
         toastMessage: 'Opened main window',
+        tone: 'info',
+      };
+      break;
+    }
+
+    case 'send_to_back': {
+      if (
+        typeof window !== 'undefined' &&
+        typeof window.electronAPI?.appSendWindowToBack === 'function'
+      ) {
+        void window.electronAPI.appSendWindowToBack().catch(() => {});
+      }
+      result = {
+        executed: true,
+        feedbackText: replyLang === 'hindi' ? 'पीछे कर दिया।' : 'Sent to back',
+        toastMessage: 'Sent window to back',
         tone: 'info',
       };
       break;
@@ -1699,6 +1717,8 @@ class ElectronHybridSpeechController implements VoiceController {
       micSensitivity?: VoiceMicSensitivity;
       tags?: StudyTag[];
       voiceEngineMode?: VoiceEngineMode;
+      localWakeGateEnabled?: boolean;
+      getLocalWakeGateEnabled?: () => boolean;
       getWakeWord?: () => string;
       getCommandContext?: () => {
         wakeStage: 'off' | 'standby' | 'awake';
@@ -1730,6 +1750,8 @@ class ElectronHybridSpeechController implements VoiceController {
         wakeWord,
         getWakeWord: options?.getWakeWord,
         voiceEngineMode: options?.voiceEngineMode,
+        localWakeGateEnabled: options?.localWakeGateEnabled,
+        getLocalWakeGateEnabled: options?.getLocalWakeGateEnabled,
         deviceId: options?.deviceId,
         voskMode: options?.voskMode,
         micSensitivity: options?.micSensitivity,

@@ -108,6 +108,7 @@ export type VoiceCommand =
       language?: 'auto' | 'hindi' | 'english';
     }
   | { type: 'open_window' }
+  | { type: 'send_to_back' }
   | { type: 'hide_window' }
   | { type: 'push_staging_log'; dateIst?: string }
   | { type: 'sleep_voice' }
@@ -678,7 +679,7 @@ export function parseVoiceTranscript(
   // mentioning "timer" never false-triggers.
   if (remainder === null) {
     const commandVerbRe =
-      /^(?:start|begin|pause|hold|break|take|resume|continue|unpause|minus|subtract|remove|deduct|plus|add|save|finish|done|stop|end|next|rename|change|title|discard|delete|cancel|drop|undo|restore|total|daily|today|todays|today's|status|check|current|what|show|open|maximize|hide|minimize|close|quit|exit|band|mic|mute|sleep|standby|go\s+to\s+sleep|voice|rok|ruko|isko|hata)\b/;
+      /^(?:start|begin|pause|hold|break|take|resume|continue|unpause|minus|subtract|remove|deduct|plus|add|save|finish|done|stop|end|next|rename|change|title|discard|delete|cancel|drop|undo|restore|total|daily|today|todays|today's|status|check|current|what|show|open|maximize|hide|minimize|close|quit|exit|band|send|back|peeche|background|go|mic|mute|sleep|standby|go\s+to\s+sleep|voice|rok|ruko|isko|hata)\b/;
     for (const w of wakeVariants) {
       const escapedWake = w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const boundaryRe = new RegExp(`(?:^|\\s)${escapedWake}\\s+(.+)$`);
@@ -729,6 +730,33 @@ export function parseVoiceTranscript(
     )
   ) {
     return { type: 'sleep_voice' };
+  }
+
+  // Send window to back (checked AFTER sleep_voice so "go to sleep" stays sleep_voice)
+  if (
+    matchesRelaxedCommand(
+      remainder,
+      [
+        'send to back',
+        'send window to back',
+        'go to back',
+        'go back',
+        'go behind',
+        'back pe chale jao',
+        'peeche chale jao',
+        'peeche jao',
+        'peeche bhej do',
+        'peeche bhejo',
+        'mini window peeche bhejo',
+        'background mein jao',
+        'piche chale jao',
+        'piche jao',
+        'piche bhej do',
+      ],
+      [],
+    )
+  ) {
+    return { type: 'send_to_back' };
   }
 
   // Hide / minimize / voice "quit" -> Tray Standby (NEVER stops mic or terminates process)

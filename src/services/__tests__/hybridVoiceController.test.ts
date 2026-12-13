@@ -1,12 +1,18 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import {
+  addGeminiApiKeyToPool,
   clearGeminiKey,
   DEFAULT_GEMINI_MODEL,
   GEMINI_ENDPOINT_MODE_SETTING,
+  GEMINI_KEY_SETTING,
   GEMINI_MODEL_SETTING,
+  getGeminiApiKeyPool,
   getGeminiConfigStatus,
   interpretAudioWithGemini,
   normalizeGeminiModelId,
+  parseGeminiRetryDelayMs,
+  removeGeminiApiKeyFromPool,
+  resetGeminiKeyCooldowns,
   setGeminiConfig,
   testGeminiKey,
   validateGeminiApiKey,
@@ -26,10 +32,14 @@ import {
 import {
   DEFAULT_RECOVERY_PROBE_MS,
   DEFAULT_STABILITY_COOLDOWN_MS,
+  ElectronHybridVoiceController,
   getHybridVoiceController,
   HybridVoiceStateMachine,
   isGenuineConnectivityError,
 } from '../hybridVoiceController';
+import {
+  classifyStandbyWakeUtterance,
+} from '../voskVoiceEngine';
 import {
   beginPlaybackMute,
   isSpeaking,
@@ -2323,5 +2333,449 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
         delete (globalThis as any).document;
       }
     }
+  });
+
+  test('v3.7.4: Local Wake Gate saves 100% of Standby Gemini calls, Multi-Key pool rotates cleanly on 429, and send_to_back works cleanly', async () => {
+    // 1. Pure classifier: ignore non-wake, bare timer -> wake_only, one-shot/Hindi tail -> wake_and_forward, active 15s undo -> undo_local
+    expect(
+      classifyStandbyWakeUtterance({
+        rawText: 'the derivative of x squared is two x',
+        speechDurationMs: 1800,
+        wakeWord: 'timer',
+        canUndoDiscard: false,
+      }),
+    ).toEqual({ action: 'ignore' });
+
+    expect(
+      classifyStandbyWakeUtterance({
+        rawText: 'timer',
+        words: [{ word: 'timer', start: 0.2, end: 0.65 }],
+        speechDurationMs: 450,
+        wakeWord: 'timer',
+      }),
+    ).toEqual({ action: 'wake_only', wakeTranscript: 'timer' });
+
+    expect(
+      classifyStandbyWakeUtterance({
+        rawText: 'timer pause',
+        speechDurationMs: 900,
+        wakeWord: 'timer',
+      }),
+    ).toEqual({ action: 'wake_and_forward', wakeTranscript: 'timer pause' });
+
+    // Hindi trailing speech after "timer" produces [unk] tokens + speech tail >= 350ms
+    const twoSecSpeech = new Float32Array(32000);
+    twoSecSpeech.fill(0.05, 3000, 26000); // active speech through 1.625s
+    expect(
+      classifyStandbyWakeUtterance({
+        rawText: 'timer [unk] [unk]',
+        words: [{ word: 'timer', start: 0.2, end: 0.6 }],
+        pcm16k: twoSecSpeech,
+        speechDurationMs: 1400,
+        wakeWord: 'timer',
+      }),
+    ).toEqual({ action: 'wake_and_forward', wakeTranscript: 'timer' });
+
+    expect(
+      classifyStandbyWakeUtterance({
+        rawText: 'undo',
+        speechDurationMs: 400,
+        wakeWord: 'timer',
+        canUndoDiscard: true,
+      }),
+    ).toEqual({ action: 'undo_local' });
+
+    // 2. End-to-end HybridVoiceController Standby gate: 0 Gemini calls on non-wake, bare wake, and 15s undo; forwards original WAV on one-shot command
+    const ctrl = new ElectronHybridVoiceController();
+    (ctrl as any).sm.updateConfig({
+      mode: 'auto',
+      geminiConfigured: true,
+      sileroReady: true,
+      voskReady: true,
+      isOnline: true,
+    });
+
+    let geminiCalls = 0;
+    const emittedEvents: any[] = [];
+    const prevWin = (globalThis as any).window;
+    let wakeStageState: 'off' | 'standby' | 'awake' = 'standby';
+    let canUndoFlag = false;
+    let localScriptedResult = { rawText: '', text: '', words: [] as any[] };
+    let localShouldThrow = false;
+
+    try {
+      (globalThis as any).window = {
+        electronAPI: {
+          voiceGeminiInterpret: async (req: any) => {
+            geminiCalls += 1;
+            expect(req.wavBase64).toBe('T1JJR19XQVZfUExBWQ==');
+            return {
+              ok: true,
+              rawText: JSON.stringify({
+                transcript: 'timer lecture 5D set kar do',
+                actions: [
+                  { intent: 'wake' },
+                  { intent: 'rename', title: 'Lecture 5D', tag: null },
+                ],
+              }),
+              latencyMs: 120,
+            };
+          },
+        },
+      };
+
+      const startCtx = {
+        wakeWord: 'timer',
+        localWakeGateEnabled: true,
+        tags: [{ code: 'OS', label: 'Operating Systems', colorToken: 'subject-os' }],
+        transcribeWakeGateFn: async () => {
+          if (localShouldThrow) {
+            throw new Error('Vosk worker unavailable');
+          }
+          return localScriptedResult;
+        },
+        getCommandContext: () => ({
+          wakeStage: wakeStageState,
+          activeTimer: {
+            status: 'running' as const,
+            lectureName: '',
+            subject: 'OS',
+            netMinutes: 5,
+          },
+          tags: [{ code: 'OS', label: 'Operating Systems', colorToken: 'subject-os' }],
+          canUndoDiscard: canUndoFlag,
+        }),
+      };
+
+      // (a) Background lecture audio -> 0 Gemini calls
+      localScriptedResult = {
+        rawText: 'operating system paging concept',
+        text: 'operating system paging concept',
+        words: [],
+      };
+      await ctrl.handleSpeechSegment(
+        {
+          pcm16k: new Float32Array(16000),
+          wavBytes: new Uint8Array([1, 2, 3]),
+          wavBase64: 'T1JJR19XQVZfUExBWQ==',
+          durationMs: 1200,
+          speechDurationMs: 1100,
+        },
+        startCtx,
+        (ev) => emittedEvents.push(ev),
+        0,
+        { localWakeModelUrl: 'http://127.0.0.1:47831/vosk.zip', bypassActiveCheck: true },
+      );
+      expect(geminiCalls).toBe(0);
+
+      // (b) Standalone "timer" -> wakes to awake locally with 0 Gemini calls
+      emittedEvents.length = 0;
+      localScriptedResult = {
+        rawText: 'timer',
+        text: 'timer',
+        words: [{ word: 'timer', start: 0.1, end: 0.5 }],
+      };
+      await ctrl.handleSpeechSegment(
+        {
+          pcm16k: new Float32Array(12000),
+          wavBytes: new Uint8Array([1, 2, 3]),
+          wavBase64: 'T1JJR19XQVZfUExBWQ==',
+          durationMs: 750,
+          speechDurationMs: 420,
+        },
+        startCtx,
+        (ev) => emittedEvents.push(ev),
+        0,
+        { localWakeModelUrl: 'http://127.0.0.1:47831/vosk.zip', bypassActiveCheck: true },
+      );
+      expect(geminiCalls).toBe(0);
+      expect(emittedEvents.some((e) => e.type === 'command' && e.command?.type === 'wake')).toBe(true);
+      expect(ctrl.getSnapshot().wakeStage).toBe('awake');
+      expect(ctrl.getSnapshot().localWakeGateState).toBe('active');
+
+      // Reset to standby cleanly, then test (c) 15s Undo local with 0 Gemini calls
+      ctrl.setStage('standby');
+      canUndoFlag = true;
+      emittedEvents.length = 0;
+      localScriptedResult = { rawText: 'undo', text: 'undo', words: [] };
+      await ctrl.handleSpeechSegment(
+        {
+          pcm16k: new Float32Array(8000),
+          wavBytes: new Uint8Array([1, 2, 3]),
+          wavBase64: 'T1JJR19XQVZfUExBWQ==',
+          durationMs: 500,
+          speechDurationMs: 380,
+        },
+        startCtx,
+        (ev) => emittedEvents.push(ev),
+        0,
+        { localWakeModelUrl: 'http://127.0.0.1:47831/vosk.zip', bypassActiveCheck: true },
+      );
+      expect(geminiCalls).toBe(0);
+      expect(emittedEvents.some((e) => e.type === 'command' && e.command?.type === 'undo_discard')).toBe(true);
+
+      // (d) One-shot "timer lecture 5D set kar do" -> forwards exact WAV to Gemini
+      canUndoFlag = false;
+      emittedEvents.length = 0;
+      localScriptedResult = {
+        rawText: 'timer [unk] five [unk]',
+        text: 'timer five',
+        words: [{ word: 'timer', start: 0.1, end: 0.45 }],
+      };
+      await ctrl.handleSpeechSegment(
+        {
+          pcm16k: twoSecSpeech,
+          wavBytes: new Uint8Array([1, 2, 3]),
+          wavBase64: 'T1JJR19XQVZfUExBWQ==',
+          durationMs: 2000,
+          speechDurationMs: 1500,
+        },
+        startCtx,
+        (ev) => emittedEvents.push(ev),
+        0,
+        { localWakeModelUrl: 'http://127.0.0.1:47831/vosk.zip', bypassActiveCheck: true },
+      );
+      expect(geminiCalls).toBe(1);
+      expect(
+        emittedEvents.some(
+          (e) =>
+            e.type === 'command' &&
+            e.commands?.some((c: any) => c.type === 'rename' && c.lectureName === 'Lecture 5D'),
+        ),
+      ).toBe(true);
+
+      // (e) Vosk failure gracefully falls back to Gemini Standby gate
+      ctrl.setStage('standby');
+      localShouldThrow = true;
+      emittedEvents.length = 0;
+      await ctrl.handleSpeechSegment(
+        {
+          pcm16k: new Float32Array(12000),
+          wavBytes: new Uint8Array([1, 2, 3]),
+          wavBase64: 'T1JJR19XQVZfUExBWQ==',
+          durationMs: 750,
+          speechDurationMs: 420,
+        },
+        startCtx,
+        (ev) => emittedEvents.push(ev),
+        0,
+        { localWakeModelUrl: 'http://127.0.0.1:47831/vosk.zip', bypassActiveCheck: true },
+      );
+      expect(geminiCalls).toBe(2);
+      expect(ctrl.getSnapshot().localWakeGateState).toBe('fallback');
+    } finally {
+      await ctrl.stop();
+      if (prevWin === undefined) {
+        delete (globalThis as any).window;
+      } else {
+        (globalThis as any).window = prevWin;
+      }
+    }
+
+    // 3. Multi-Key Pool migration + 429 retry delay parsing + seamless key/model rotation
+    expect(parseGeminiRetryDelayMs('Quota exceeded. Please retry in 17h19m15.32s')).toEqual({
+      delayMs: 17 * 3_600_000 + 19 * 60_000 + 15_320,
+      isDailyQuota: true,
+    });
+    expect(parseGeminiRetryDelayMs('Rate limit. Please retry in 45s')).toEqual({
+      delayMs: 60_000,
+      isDailyQuota: false,
+    });
+
+    const storeMap = new Map<string, string>();
+    storeMap.set(
+      GEMINI_KEY_SETTING,
+      `b64:${Buffer.from('AIzaLegacyKeyOne111', 'utf8').toString('base64')}`,
+    );
+    const poolHooks: GeminiBridgeDbHooks = {
+      getSetting: (k) => storeMap.get(k) ?? null,
+      setSetting: (k, v) => {
+        storeMap.set(k, v);
+      },
+      deleteSetting: (k) => {
+        storeMap.delete(k);
+      },
+    };
+
+    const tBase = 1_760_200_000_000;
+    const migratedPool = getGeminiApiKeyPool(poolHooks, tBase);
+    expect(migratedPool).toHaveLength(1);
+    expect(migratedPool[0].label).toBe('Key 1');
+    expect(migratedPool[0].maskedKey).toBe('AIza...e111');
+    expect(migratedPool[0].status).toBe('active');
+
+    // Duplicate check rejects exact same key cleanly
+    const dupRes = addGeminiApiKeyToPool(
+      poolHooks,
+      { apiKey: 'AIzaLegacyKeyOne111', label: 'Dup' },
+      tBase,
+    );
+    expect(dupRes.ok).toBe(false);
+    expect(dupRes.duplicate).toBe(true);
+
+    // Add Key 2 cleanly without overwriting Key 1
+    const added2 = addGeminiApiKeyToPool(
+      poolHooks,
+      { apiKey: 'AIzaSecondProject222', label: 'Backup Key' },
+      tBase,
+    );
+    expect(added2.ok).toBe(true);
+    expect(added2.pool).toHaveLength(2);
+    expect(added2.pool.map((p) => p.label)).toEqual(['Key 1', 'Backup Key']);
+
+    // Key 1 returns 429 daily quota ("Please retry in 17h19m15s"); same utterance immediately rotates & succeeds on Key 2!
+    const routeCalls: Array<{ key: string | null; url: string }> = [];
+    const rotateFetch: GeminiFetchLike = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const apiKey = new Headers(init?.headers).get('x-goog-api-key');
+      routeCalls.push({ key: apiKey, url });
+      if (apiKey === 'AIzaLegacyKeyOne111') {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message:
+                'Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests. Please retry in 17h19m15s.',
+            },
+          }),
+          { status: 429 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: '{"transcript":"pause","actions":[{"intent":"pause"}]}' }],
+              },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }) as GeminiFetchLike;
+
+    const rotRes = await interpretAudioWithGemini(
+      poolHooks,
+      {
+        wavBase64: 'UklGRg==',
+        wakeWord: 'timer',
+        wakeStage: 'awake',
+        activeTimer: { status: 'running', lectureName: 'Lec 1', subject: 'OS', netMinutes: 5 },
+        tags: [],
+      },
+      { fetchImpl: rotateFetch, retryDelayMs: 0, nowMs: tBase },
+    );
+    expect(rotRes.ok).toBe(true);
+    expect(routeCalls.map((c) => c.key)).toEqual([
+      'AIzaLegacyKeyOne111',
+      'AIzaSecondProject222',
+    ]);
+
+    const poolAfter429 = getGeminiApiKeyPool(poolHooks, tBase + 1000);
+    expect(poolAfter429[0].status).toBe('cooldown');
+    expect(poolAfter429[0].cooldownUntilMs).toBeGreaterThan(tBase + 17 * 3_600_000);
+    expect(poolAfter429[1].status).toBe('active');
+
+    // If Key 2 ALSO returns 429 on primary model, same utterance rotates to fallback model (gemini-2.5-flash-lite)
+    routeCalls.length = 0;
+    const modelRotateFetch: GeminiFetchLike = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const apiKey = new Headers(init?.headers).get('x-goog-api-key');
+      routeCalls.push({ key: apiKey, url });
+      if (url.includes('gemini-3.5-flash-lite')) {
+        return new Response(
+          JSON.stringify({ error: { message: 'Quota exceeded. Please retry in 2h0m0s.' } }),
+          { status: 429 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: '{"transcript":"resume","actions":[{"intent":"resume"}]}' }],
+              },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }) as GeminiFetchLike;
+
+    const modelRotRes = await interpretAudioWithGemini(
+      poolHooks,
+      {
+        wavBase64: 'UklGRg==',
+        wakeWord: 'timer',
+        wakeStage: 'awake',
+        activeTimer: { status: 'paused', lectureName: 'Lec 1', subject: 'OS', netMinutes: 5 },
+        tags: [],
+      },
+      { fetchImpl: modelRotateFetch, retryDelayMs: 0, nowMs: tBase + 2000 },
+    );
+    expect(modelRotRes.ok).toBe(true);
+    expect(modelRotRes.usedModel).toBe('gemini-2.5-flash-lite');
+    expect(routeCalls.length).toBe(2);
+
+    // Manual reset & remove work cleanly
+    const resetPool = resetGeminiKeyCooldowns(poolHooks, tBase + 1000);
+    expect(resetPool[0].status).not.toBe('cooldown');
+    const remRes = removeGeminiApiKeyFromPool(poolHooks, resetPool[0].id, tBase + 1000);
+    expect(remRes.pool).toHaveLength(1);
+
+    // 4. send_to_back voice parser + Gemini + execution + Standby gating
+    expect(parseVoiceTranscript('back pe chale jao', 'timer')).toEqual({
+      type: 'ignored',
+      reason: 'no-wake-word',
+      raw: 'back pe chale jao',
+    });
+    expect(parseVoiceTranscript('Timer back pe chale jao', 'timer')).toEqual({
+      type: 'send_to_back',
+    });
+    expect(
+      parseVoiceTranscript('peeche jao', 'timer', [], { allowWithoutWakeWord: true }),
+    ).toEqual({ type: 'send_to_back' });
+    expect(
+      parseVoiceTranscript('Timer send to back', 'timer'),
+    ).toEqual({ type: 'send_to_back' });
+    expect(
+      parseGeminiVoiceActions(
+        '{"transcript":"peeche bhej do","actions":[{"intent":"send_to_back"}]}',
+        [],
+      ).actions,
+    ).toEqual([{ type: 'send_to_back', transcript: 'peeche bhej do' }]);
+
+    let sentToBackCalls = 0;
+    const prevWinBack = (globalThis as any).window;
+    try {
+      (globalThis as any).window = {
+        electronAPI: {
+          appSendWindowToBack: async () => {
+            sentToBackCalls += 1;
+            return { ok: true, target: 'main' };
+          },
+        },
+      };
+      const execBack = await executeVoiceCommand(
+        { type: 'send_to_back' },
+        useStudyStore.getState(),
+        { ttsEnabled: false, ignoreEchoSuppression: true, sourceTranscript: 'peeche jao' },
+      );
+      expect(execBack.executed).toBe(true);
+      expect(sentToBackCalls).toBe(1);
+    } finally {
+      if (prevWinBack === undefined) {
+        delete (globalThis as any).window;
+      } else {
+        (globalThis as any).window = prevWinBack;
+      }
+    }
+
+    // Confirm Timer discard and quit still parses to [wake, discard, hide_window]
+    expect(parseVoiceCommands('Timer discard and quit', 'timer')).toEqual([
+      { type: 'wake' },
+      { type: 'discard' },
+      { type: 'hide_window' },
+    ]);
   });
 });

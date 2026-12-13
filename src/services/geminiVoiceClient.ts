@@ -725,6 +725,11 @@ function parseSingleActionObject(
     }
     case 'open_window':
       return attachTranscript({ type: 'open_window' });
+    case 'send_to_back':
+    case 'send_back':
+    case 'send_window_to_back':
+    case 'go_behind':
+      return attachTranscript({ type: 'send_to_back' });
     case 'hide_window':
     case 'quit':
     case 'quit_app':

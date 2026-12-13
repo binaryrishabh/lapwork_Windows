@@ -30,10 +30,15 @@ import {
   stopLocalModelServer,
 } from "./voiceModelManager";
 import {
+  addGeminiApiKeyToPool,
   clearGeminiKey,
   GEMINI_KEY_SETTING,
+  GEMINI_KEYS_POOL_SETTING,
+  getGeminiApiKeyPool,
   getGeminiConfigStatus,
   interpretAudioWithGemini,
+  removeGeminiApiKeyFromPool,
+  resetGeminiKeyCooldowns,
   setGeminiConfig,
   testGeminiKey,
   type GeminiBridgeDbHooks,
@@ -272,6 +277,8 @@ function setVoicePowerSaveBlocked(enabled: boolean): boolean {
 }
 
 let miniTopmostWatchdog: ReturnType<typeof setInterval> | null = null;
+let bringFrontResetTimer: ReturnType<typeof setTimeout> | null = null;
+let miniSentToBack = false;
 
 function stopMiniTopmostWatchdog(): void {
   if (miniTopmostWatchdog !== null) {
@@ -281,7 +288,13 @@ function stopMiniTopmostWatchdog(): void {
 }
 
 function enforceMiniAlwaysOnTop(win: BrowserWindow | null = miniWindow): void {
-  if (!win || win.isDestroyed() || !win.isVisible() || win.isMinimized()) {
+  if (
+    miniSentToBack ||
+    !win ||
+    win.isDestroyed() ||
+    !win.isVisible() ||
+    win.isMinimized()
+  ) {
     return;
   }
   try {
@@ -295,11 +308,18 @@ function enforceMiniAlwaysOnTop(win: BrowserWindow | null = miniWindow): void {
 
 function startMiniTopmostWatchdog(win: BrowserWindow | null = miniWindow): void {
   stopMiniTopmostWatchdog();
-  if (!win || win.isDestroyed() || !win.isVisible() || win.isMinimized()) {
+  if (
+    miniSentToBack ||
+    !win ||
+    win.isDestroyed() ||
+    !win.isVisible() ||
+    win.isMinimized()
+  ) {
     return;
   }
   miniTopmostWatchdog = setInterval(() => {
     if (
+      miniSentToBack ||
       !miniWindow ||
       miniWindow.isDestroyed() ||
       !miniWindow.isVisible() ||
@@ -673,27 +693,89 @@ function saveDatabase() {
   fs.renameSync(tempPath, dbPath);
 }
 
-function restoreMainWindowState() {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
+function bringMainWindowToFront(win: BrowserWindow | null = mainWindow): boolean {
+  if (!win || win.isDestroyed()) return false;
+  miniSentToBack = false;
   if (miniWindow && !miniWindow.isDestroyed()) {
+    stopMiniTopmostWatchdog();
     miniWindow.close();
   }
-  mainWindow.setSkipTaskbar(false);
-  if (!mainWindow.isVisible()) {
-    mainWindow.show();
+  win.setSkipTaskbar(false);
+  if (win.isMinimized()) {
+    win.restore();
   }
-  if (mainWindow.isMinimized()) {
-    mainWindow.restore();
+  if (!win.isVisible()) {
+    win.show();
   }
-  if (wasMainWindowMaximized && !mainWindow.isMaximized()) {
-    mainWindow.maximize();
+  if (wasMainWindowMaximized && !win.isMaximized()) {
+    win.maximize();
   }
-  mainWindow.focus();
+  try {
+    win.setAlwaysOnTop(true, "screen-saver", 1);
+    win.moveTop();
+    app.focus({ steal: true });
+    win.focus();
+  } catch {
+    try {
+      win.focus();
+    } catch {}
+  }
+  if (bringFrontResetTimer !== null) {
+    clearTimeout(bringFrontResetTimer);
+  }
+  bringFrontResetTimer = setTimeout(() => {
+    bringFrontResetTimer = null;
+    if (!win.isDestroyed()) {
+      try {
+        win.setAlwaysOnTop(false);
+      } catch {}
+    }
+  }, 150);
+  return true;
+}
+
+function sendWindowToBack(): { ok: boolean; target: "main" | "mini" | "none" } {
+  if (
+    miniWindow &&
+    !miniWindow.isDestroyed() &&
+    miniWindow.isVisible() &&
+    !miniWindow.isMinimized()
+  ) {
+    miniSentToBack = true;
+    stopMiniTopmostWatchdog();
+    try {
+      miniWindow.setAlwaysOnTop(false);
+      miniWindow.blur();
+    } catch {}
+    return { ok: true, target: "mini" };
+  }
+  if (
+    mainWindow &&
+    !mainWindow.isDestroyed() &&
+    mainWindow.isVisible() &&
+    !mainWindow.isMinimized()
+  ) {
+    if (bringFrontResetTimer !== null) {
+      clearTimeout(bringFrontResetTimer);
+      bringFrontResetTimer = null;
+    }
+    try {
+      mainWindow.setAlwaysOnTop(false);
+      mainWindow.blur();
+    } catch {}
+    return { ok: true, target: "main" };
+  }
+  return { ok: false, target: "none" };
+}
+
+function restoreMainWindowState() {
+  bringMainWindowToFront(mainWindow);
 }
 
 async function enterMiniWindowMode(options?: {
   focus?: boolean;
 }): Promise<boolean> {
+  miniSentToBack = false;
   if (mainWindow && !mainWindow.isDestroyed()) {
     if (mainWindow.isVisible() && !mainWindow.isMinimized()) {
       wasMainWindowMaximized = mainWindow.isMaximized();
@@ -1262,6 +1344,7 @@ function setupIpcHandlers() {
         if (
           typeof row.key === "string" &&
           row.key !== GEMINI_KEY_SETTING &&
+          row.key !== GEMINI_KEYS_POOL_SETTING &&
           row.key !== STAGING_SECRET_SETTING
         ) {
           settings[row.key] = String(row.value ?? "");
@@ -1866,6 +1949,25 @@ function setupIpcHandlers() {
     return clearGeminiKey(getGeminiDbHooks());
   });
 
+  ipcMain.handle("voice:get-api-key-pool", () => {
+    return getGeminiApiKeyPool(getGeminiDbHooks());
+  });
+
+  ipcMain.handle(
+    "voice:add-api-key",
+    (_event, options: { apiKey: string; label?: string }) => {
+      return addGeminiApiKeyToPool(getGeminiDbHooks(), options);
+    },
+  );
+
+  ipcMain.handle("voice:remove-api-key", (_event, options: { id: string }) => {
+    return removeGeminiApiKeyFromPool(getGeminiDbHooks(), options?.id || "");
+  });
+
+  ipcMain.handle("voice:reset-key-cooldowns", () => {
+    return resetGeminiKeyCooldowns(getGeminiDbHooks());
+  });
+
   ipcMain.handle(
     "voice:test-gemini-key",
     async (_event, options?: { apiKey?: string; model?: string }) => {
@@ -2248,11 +2350,12 @@ function setupIpcHandlers() {
     });
 
     if (decision.action === "keep_mini") {
+      miniSentToBack = false;
       enforceMiniAlwaysOnTop(miniWindow);
       startMiniTopmostWatchdog(miniWindow);
       safeSend(mainWindow, "get-stopwatch-state");
     } else if (decision.action === "reveal_main") {
-      restoreMainWindowState();
+      bringMainWindowToFront(mainWindow);
     }
 
     return {
@@ -2268,13 +2371,15 @@ function setupIpcHandlers() {
     handleVoiceWakeActivation(),
   );
 
+  ipcMain.handle("app:send-window-to-back", () => sendWindowToBack());
+
   ipcMain.handle("voice:set-power-save-blocker", (_event, enabled: boolean) => {
     const active = setVoicePowerSaveBlocked(Boolean(enabled));
     return { ok: true, active };
   });
 
   ipcMain.handle("app:open-main-from-voice", () => {
-    restoreMainWindowState();
+    bringMainWindowToFront(mainWindow);
     return { ok: true };
   });
 
@@ -2542,10 +2647,12 @@ async function createMiniWindow(options?: { focus?: boolean }) {
   });
 
   win.on("show", () => {
+    miniSentToBack = false;
     enforceMiniAlwaysOnTop(win);
     startMiniTopmostWatchdog(win);
   });
   win.on("restore", () => {
+    miniSentToBack = false;
     enforceMiniAlwaysOnTop(win);
     startMiniTopmostWatchdog(win);
   });
@@ -2893,6 +3000,10 @@ app.on("before-quit", () => {
     updateInterval = null;
   }
   stopMiniTopmostWatchdog();
+  if (bringFrontResetTimer !== null) {
+    clearTimeout(bringFrontResetTimer);
+    bringFrontResetTimer = null;
+  }
   try {
     if (miniWindow && !miniWindow.isDestroyed()) {
       miniWindow.destroy();

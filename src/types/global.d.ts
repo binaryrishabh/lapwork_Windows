@@ -91,6 +91,16 @@ export interface GeminiConfigPayload {
   model: string;
   endpointMode?: 'developer' | 'vertex_express';
   encryptionAvailable: boolean;
+  poolSize?: number;
+}
+
+export interface GeminiApiKeyPoolEntryPayload {
+  id: string;
+  label: string;
+  maskedKey: string;
+  status: 'active' | 'ready' | 'cooldown';
+  cooldownUntilMs: number | null;
+  lastError?: string;
 }
 
 export type GeminiErrorCode =
@@ -322,6 +332,20 @@ export interface ElectronAPI {
     model?: string;
   }) => Promise<GeminiConfigPayload>;
   voiceClearGeminiKey: () => Promise<GeminiConfigPayload>;
+  voiceGetApiKeyPool?: () => Promise<GeminiApiKeyPoolEntryPayload[]>;
+  voiceAddApiKey?: (options: { apiKey: string; label?: string }) => Promise<{
+    ok: boolean;
+    duplicate?: boolean;
+    error?: string;
+    pool: GeminiApiKeyPoolEntryPayload[];
+    config: GeminiConfigPayload;
+  }>;
+  voiceRemoveApiKey?: (options: { id: string }) => Promise<{
+    ok: boolean;
+    pool: GeminiApiKeyPoolEntryPayload[];
+    config: GeminiConfigPayload;
+  }>;
+  voiceResetKeyCooldowns?: () => Promise<GeminiApiKeyPoolEntryPayload[]>;
   voiceTestGeminiKey: (options?: {
     apiKey?: string;
     model?: string;
@@ -394,6 +418,10 @@ export interface ElectronAPI {
     enabled: boolean,
   ) => Promise<{ ok: boolean; active: boolean }>;
   appOpenMainFromVoice: () => Promise<{ ok: boolean }>;
+  appSendWindowToBack?: () => Promise<{
+    ok: boolean;
+    target?: 'main' | 'mini' | 'none';
+  }>;
   appHideToTrayFromVoice: () => Promise<{ ok: boolean }>;
   appToggleMiniWindow: () => Promise<{ visible: boolean }>;
   appSetMiniWindowMode: (enabled: boolean) => Promise<{ visible: boolean }>;

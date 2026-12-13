@@ -10,11 +10,14 @@ import {
 } from './voiceCommandParser';
 import {
   buildVoskGrammar,
+  classifyStandbyWakeUtterance,
   getVoskVoiceEngine,
   releaseCachedVoskModel,
   transcribePcm16kWithVosk,
+  transcribeStandbyWakeGateWithVosk,
   type VoiceMicSensitivity,
   type VoskRecognitionMode,
+  type VoskWakeGateTranscript,
 } from './voskVoiceEngine';
 import type { StudyTag } from '../types/study';
 import type {
@@ -41,6 +44,8 @@ export interface HybridEngineStatus {
   activeBackend: ActiveVoiceBackend;
   wakeStage: 'off' | 'standby' | 'awake';
   offlineRamState: OfflineRamState;
+  localWakeGateState: 'off' | 'active' | 'preparing' | 'fallback';
+  localWakeGateNote: string | null;
   inFailover: boolean;
   failoverReason: string | null;
   lastFailoverDetail: { reason: string; timestamp: number } | null;
@@ -103,6 +108,8 @@ export class HybridVoiceStateMachine {
       activeBackend: 'unconfigured',
       wakeStage: 'off',
       offlineRamState: 'unloaded',
+      localWakeGateState: 'off',
+      localWakeGateNote: null,
       inFailover: false,
       failoverReason: null,
       lastFailoverDetail: null,
@@ -457,6 +464,13 @@ export interface HybridStartContext {
   voskMode?: VoskRecognitionMode;
   micSensitivity?: VoiceMicSensitivity;
   deviceId?: string;
+  localWakeGateEnabled?: boolean;
+  getLocalWakeGateEnabled?: () => boolean;
+  transcribeWakeGateFn?: (
+    modelUrl: string,
+    pcm16k: Float32Array,
+    grammarJson: string,
+  ) => Promise<VoskWakeGateTranscript>;
   tags: StudyTag[];
   getCommandContext: () => {
     wakeStage: 'off' | 'standby' | 'awake';
@@ -530,6 +544,11 @@ export class ElectronHybridVoiceController {
   private statusListeners = new Set<(status: HybridEngineStatus) => void>();
   private lastFailoverToastAt = 0;
   private onNotify?: (message: string, tone: 'info' | 'warning' | 'success') => void;
+  private localWakeGateEnabled = true;
+  private localWakeGateState: 'off' | 'active' | 'preparing' | 'fallback' = 'off';
+  private localWakeGateNote: string | null = null;
+  private voskWakeGateFailed = false;
+  private voskBackgroundPrepInFlight = false;
 
   public static readonly PLAYBACK_MUTE_FAILSAFE_MS = 6000;
   public static readonly AUDIO_HEALTH_INTERVAL_MS = 3000;
@@ -538,8 +557,13 @@ export class ElectronHybridVoiceController {
     this.sm = new HybridVoiceStateMachine({
       stabilityCooldownMs: DEFAULT_STABILITY_COOLDOWN_MS,
       onStatusChange: (status) => {
+        const merged: HybridEngineStatus = {
+          ...status,
+          localWakeGateState: this.localWakeGateState,
+          localWakeGateNote: this.localWakeGateNote,
+        };
         for (const listener of this.statusListeners) {
-          listener(status);
+          listener(merged);
         }
       },
       onUnloadOffline: () => {
@@ -549,7 +573,48 @@ export class ElectronHybridVoiceController {
   }
 
   public getSnapshot(): HybridEngineStatus {
-    return this.sm.getStatus();
+    return {
+      ...this.sm.getStatus(),
+      localWakeGateState: this.localWakeGateState,
+      localWakeGateNote: this.localWakeGateNote,
+    };
+  }
+
+  public setLocalWakeGateEnabled(enabled: boolean): void {
+    this.localWakeGateEnabled = enabled;
+    if (!enabled) {
+      this.localWakeGateState = 'off';
+      this.localWakeGateNote = null;
+      if (!this.sm.getStatus().inFailover && this.sm.getStatus().mode !== 'offline') {
+        releaseCachedVoskModel();
+      }
+    } else {
+      this.voskWakeGateFailed = false;
+      this.localWakeGateState = this.voskUrl ? 'active' : 'preparing';
+      this.localWakeGateNote = this.voskUrl
+        ? '0 Gemini calls in Standby'
+        : 'Preparing local wake model';
+    }
+    this.emitCurrentSnapshot();
+  }
+
+  private setLocalWakeGateDiagnostics(
+    state: 'off' | 'active' | 'preparing' | 'fallback',
+    note: string | null,
+  ): void {
+    if (this.localWakeGateState === state && this.localWakeGateNote === note) {
+      return;
+    }
+    this.localWakeGateState = state;
+    this.localWakeGateNote = note;
+    this.emitCurrentSnapshot();
+  }
+
+  private emitCurrentSnapshot(): void {
+    const snap = this.getSnapshot();
+    for (const listener of this.statusListeners) {
+      listener(snap);
+    }
   }
 
   public subscribeStatus(
@@ -712,6 +777,25 @@ export class ElectronHybridVoiceController {
       this.hfModelRootUrl = prep.hfModelRootUrl ?? null;
       this.ortBaseUrl = prep.ortBaseUrl ?? null;
       this.voskUrl = prep.voskUrl ?? null;
+      this.voskWakeGateFailed = false;
+      this.localWakeGateEnabled =
+        context.getLocalWakeGateEnabled?.() ??
+        context.localWakeGateEnabled ??
+        true;
+
+      if (this.localWakeGateEnabled && context.voiceEngineMode !== 'offline') {
+        if (this.voskUrl) {
+          this.setLocalWakeGateDiagnostics('active', '0 Gemini calls in Standby');
+        } else {
+          this.setLocalWakeGateDiagnostics(
+            'preparing',
+            'Vosk wake model not cached — downloading or using Gemini Standby fallback',
+          );
+          this.prepareLocalWakeModelInBackground(seq);
+        }
+      } else {
+        this.setLocalWakeGateDiagnostics('off', null);
+      }
 
       // Graceful fallback if Silero VAD download fails (e.g. completely offline before first run)
       if (!prep.ok || !prep.sileroUrl || !prep.ortBaseUrl) {
@@ -907,35 +991,186 @@ export class ElectronHybridVoiceController {
     }
   }
 
-  private async handleSpeechSegment(
+  private prepareLocalWakeModelInBackground(seq: number): void {
+    if (this.voskBackgroundPrepInFlight || this.voskUrl) return;
+    const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
+    if (!api?.voicePrepareModel) {
+      this.setLocalWakeGateDiagnostics(
+        'fallback',
+        'Local Vosk bridge unavailable — using Gemini Standby gate',
+      );
+      return;
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return;
+    }
+
+    this.voskBackgroundPrepInFlight = true;
+    void api
+      .voicePrepareModel()
+      .then((res) => {
+        if (seq !== this.startSequence || !this.active) return;
+        if (res?.ok && res.modelUrl) {
+          this.voskUrl = res.modelUrl;
+          this.sm.updateConfig({ voskReady: true });
+          this.setLocalWakeGateDiagnostics('active', '0 Gemini calls in Standby');
+        } else {
+          console.warn(
+            '[lapwork-voice] Local Vosk wake model download failed; using Gemini Standby fallback:',
+            res?.error || 'Unknown error',
+          );
+          this.setLocalWakeGateDiagnostics(
+            'fallback',
+            res?.error || 'Local wake gate unavailable — using Gemini Standby gate',
+          );
+        }
+      })
+      .catch((err) => {
+        if (seq !== this.startSequence || !this.active) return;
+        console.warn(
+          '[lapwork-voice] Local Vosk wake model init failed; using Gemini Standby fallback:',
+          err,
+        );
+        this.setLocalWakeGateDiagnostics(
+          'fallback',
+          err?.message || 'Local wake gate unavailable — using Gemini Standby gate',
+        );
+      })
+      .finally(() => {
+        this.voskBackgroundPrepInFlight = false;
+      });
+  }
+
+  public async handleSpeechSegment(
     segment: CapturedSpeechSegment,
     context: HybridStartContext,
     onEvent: HybridEventCallback,
-    seq: number,
+    seq: number = this.startSequence,
+    options?: {
+      localWakeModelUrl?: string;
+      bypassActiveCheck?: boolean;
+    },
   ): Promise<void> {
     const cmdCtx = context.getCommandContext();
     const activeWakeWord = context.getWakeWord?.() || context.wakeWord;
+    const wakeGateEnabled =
+      context.getLocalWakeGateEnabled?.() ??
+      context.localWakeGateEnabled ??
+      this.localWakeGateEnabled;
 
     if (this.sm.shouldUseGemini()) {
+      let localGateConfirmedWake = false;
+      const effectiveVoskUrl = options?.localWakeModelUrl ?? this.voskUrl;
+
+      if (
+        wakeGateEnabled &&
+        cmdCtx.wakeStage !== 'awake' &&
+        effectiveVoskUrl &&
+        !this.voskWakeGateFailed
+      ) {
+        try {
+          const grammarJson = buildVoskGrammar(activeWakeWord, cmdCtx.tags);
+          const wakeTransFn =
+            context.transcribeWakeGateFn ?? transcribeStandbyWakeGateWithVosk;
+          const localRes = await wakeTransFn(
+            effectiveVoskUrl,
+            segment.pcm16k,
+            grammarJson,
+          );
+          if (
+            !options?.bypassActiveCheck &&
+            (seq !== this.startSequence || !this.active)
+          ) {
+            return;
+          }
+
+          this.setLocalWakeGateDiagnostics('active', '0 Gemini calls in Standby');
+
+          const classification = classifyStandbyWakeUtterance({
+            rawText: localRes.rawText || localRes.text,
+            words: localRes.words,
+            pcm16k: segment.pcm16k,
+            speechDurationMs: segment.speechDurationMs,
+            wakeWord: activeWakeWord,
+            canUndoDiscard: cmdCtx.canUndoDiscard,
+          });
+
+          if (classification.action === 'ignore') {
+            onEvent({ type: 'partial', text: '' });
+            return;
+          }
+
+          if (classification.action === 'undo_local') {
+            onEvent({
+              type: 'command',
+              command: { type: 'undo_discard' },
+              commands: [{ type: 'undo_discard' }],
+              text: localRes.text || 'undo',
+            });
+            return;
+          }
+
+          if (classification.action === 'wake_only') {
+            const nextStage = this.sm.applyRecognizedCommandStage([
+              { type: 'wake' },
+            ]);
+            if (nextStage) {
+              this.vad?.setStage(nextStage);
+            }
+            onEvent({
+              type: 'command',
+              command: { type: 'wake' },
+              commands: [{ type: 'wake' }],
+              text: classification.wakeTranscript,
+              ...(nextStage ? { stage: nextStage } : {}),
+            });
+            return;
+          }
+
+          // 'wake_and_forward': transition locally to Awake and forward EXACT original WAV clip to Gemini
+          localGateConfirmedWake = true;
+          this.sm.setWakeStage('awake');
+          this.vad?.setStage('awake');
+        } catch (err: any) {
+          this.voskWakeGateFailed = true;
+          console.warn(
+            '[lapwork-voice] Local Vosk wake gate failed; falling back to Gemini Standby gate:',
+            err,
+          );
+          this.setLocalWakeGateDiagnostics(
+            'fallback',
+            err?.message || 'Local Vosk wake gate failed — using Gemini Standby gate',
+          );
+        }
+      }
+
       onEvent({ type: 'partial', text: 'Understanding...' });
       const res = await interpretWithGeminiBridge({
         wavBase64: segment.wavBase64,
         wakeWord: activeWakeWord,
-        wakeStage: cmdCtx.wakeStage === 'awake' ? 'awake' : 'standby',
+        wakeStage:
+          localGateConfirmedWake || cmdCtx.wakeStage === 'awake'
+            ? 'awake'
+            : 'standby',
         activeTimer: cmdCtx.activeTimer,
         tags: cmdCtx.tags.map((t) => ({ code: t.code, label: t.label })),
         subjectChapters: cmdCtx.subjectChapters,
         canUndoDiscard: cmdCtx.canUndoDiscard,
       });
 
-      if (seq !== this.startSequence || !this.active) return;
+      if (
+        !options?.bypassActiveCheck &&
+        (seq !== this.startSequence || !this.active)
+      ) {
+        return;
+      }
 
       if (res.ok && res.command) {
         this.sm.onGeminiSuccess();
         const rawCommands = res.commands ?? [res.command];
         const transcript = res.transcript || res.command.transcript || '';
 
-        if (cmdCtx.wakeStage !== 'awake') {
+        if (cmdCtx.wakeStage !== 'awake' && !localGateConfirmedWake) {
           const gate = filterCommandsForStandbyWake(
             rawCommands,
             transcript,
@@ -960,14 +1195,21 @@ export class ElectronHybridVoiceController {
           return;
         }
 
-        const nextStage = this.sm.applyRecognizedCommandStage(rawCommands);
+        const effectiveCommands =
+          localGateConfirmedWake &&
+          !rawCommands.some((c) => c.type === 'wake') &&
+          rawCommands.some((c) => c.type !== 'ignored')
+            ? ([{ type: 'wake' }, ...rawCommands] satisfies VoiceCommand[])
+            : rawCommands;
+
+        const nextStage = this.sm.applyRecognizedCommandStage(effectiveCommands);
         if (nextStage) {
           this.vad?.setStage(nextStage);
         }
         onEvent({
           type: 'command',
-          command: res.command,
-          commands: rawCommands,
+          command: effectiveCommands[0],
+          commands: effectiveCommands,
           text: transcript,
           ...(nextStage ? { stage: nextStage } : {}),
         });
@@ -1284,6 +1526,10 @@ export class ElectronHybridVoiceController {
     this.active = false;
     this.activeStartArgs = null;
     this.utteranceQueue = [];
+    this.voskWakeGateFailed = false;
+    this.voskBackgroundPrepInFlight = false;
+    this.localWakeGateState = 'off';
+    this.localWakeGateNote = null;
     this.clearPlaybackMuteFailsafe();
 
     const api = typeof window !== 'undefined' ? window.electronAPI : undefined;

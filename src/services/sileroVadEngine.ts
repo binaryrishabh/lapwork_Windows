@@ -82,6 +82,7 @@ export interface CapturedSpeechSegment {
   wavBytes: Uint8Array;
   wavBase64: string;
   durationMs: number;
+  speechDurationMs?: number;
 }
 
 export interface SileroVadCallbacks {
@@ -756,6 +757,7 @@ export class SileroVadEngine {
       wavBytes,
       wavBase64,
       durationMs,
+      speechDurationMs,
     });
   }
 

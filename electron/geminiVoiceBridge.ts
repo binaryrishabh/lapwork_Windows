@@ -1,7 +1,18 @@
 export const GEMINI_KEY_SETTING = "voice_gemini_api_key_enc";
+export const GEMINI_KEYS_POOL_SETTING = "voice_gemini_api_keys_pool_enc";
 export const GEMINI_MODEL_SETTING = "voice_gemini_model";
 export const GEMINI_ENDPOINT_MODE_SETTING = "voice_gemini_endpoint_mode";
 export const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
+export const MAX_GEMINI_KEY_POOL_SIZE = 5;
+export const FALLBACK_GEMINI_MODELS = [
+  "gemini-2.5-flash-lite",
+  "gemini-3.5-flash",
+] as const;
+export const MAX_GEMINI_ROTATION_ATTEMPTS = 3;
+export const MAX_QUOTA_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_DAILY_QUOTA_COOLDOWN_MS = 12 * 60 * 60 * 1000;
+export const DEFAULT_RPM_COOLDOWN_MS = 60 * 1000;
+export const DAILY_QUOTA_THRESHOLD_MS = 10 * 60 * 1000;
 export const DEPRECATED_GEMINI_MODELS = new Set<string>([
   "gemini-2.5-flash",
   "gemini-1.5-flash",
@@ -61,9 +72,111 @@ export interface GeminiConfigStatus {
   model: string;
   endpointMode: GeminiEndpointMode;
   encryptionAvailable: boolean;
+  poolSize?: number;
+}
+
+export interface GeminiApiKeyPoolEntryView {
+  id: string;
+  label: string;
+  maskedKey: string;
+  status: "active" | "ready" | "cooldown";
+  cooldownUntilMs: number | null;
+  lastError?: string;
+}
+
+interface StoredGeminiPoolEntry {
+  id: string;
+  label: string;
+  encryptedKey: string;
+  endpointMode?: GeminiEndpointMode;
+  createdAt: string;
+}
+
+interface CooldownEntry {
+  untilMs: number;
+  lastError: string;
+  isAuthError?: boolean;
 }
 
 const endpointCache = new WeakMap<GeminiBridgeDbHooks, GeminiEndpointMode>();
+const poolCooldownCache = new WeakMap<
+  GeminiBridgeDbHooks,
+  Map<string, CooldownEntry>
+>();
+const activePoolKeyCache = new WeakMap<GeminiBridgeDbHooks, string>();
+
+function getCooldownMap(hooks: GeminiBridgeDbHooks): Map<string, CooldownEntry> {
+  let map = poolCooldownCache.get(hooks);
+  if (!map) {
+    map = new Map<string, CooldownEntry>();
+    poolCooldownCache.set(hooks, map);
+  }
+  return map;
+}
+
+function makeCooldownKey(keyId: string, model: string): string {
+  return `${keyId}::${normalizeGeminiModelId(model)}`;
+}
+
+function generatePoolKeyId(indexHint: number): string {
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `gk_${Date.now().toString(36)}_${indexHint}_${rand}`;
+}
+
+export function parseGeminiRetryDelayMs(errorBodyOrMsg: string): {
+  delayMs: number;
+  isDailyQuota: boolean;
+} {
+  const text = String(errorBodyOrMsg || "");
+  const isDailyHint =
+    /free_tier_requests|PerDay|RequestsPerDay|GenerateRequestsPerDay|daily/i.test(
+      text,
+    );
+
+  // Match phrases like "Please retry in 17h19m15.32s" / "retry in 45.2s" / "1h 5m"
+  let parsedMs = 0;
+  const hmsMatch = text.match(
+    /(?:retry\s+in\s+|"retryDelay"\s*:\s*")((?:\d+\s*d)?\s*(?:\d+\s*h)?\s*(?:\d+\s*m(?!s))?\s*(?:\d+(?:\.\d+)?\s*s)?)/i,
+  );
+  if (hmsMatch && hmsMatch[1]) {
+    const seg = hmsMatch[1];
+    const d = seg.match(/(\d+)\s*d/i);
+    const h = seg.match(/(\d+)\s*h/i);
+    const m = seg.match(/(\d+)\s*m(?!s)/i);
+    const s = seg.match(/(\d+(?:\.\d+)?)\s*s/i);
+    const totalMs =
+      (d ? Number(d[1]) * 86_400_000 : 0) +
+      (h ? Number(h[1]) * 3_600_000 : 0) +
+      (m ? Number(m[1]) * 60_000 : 0) +
+      (s ? Math.ceil(Number(s[1]) * 1000) : 0);
+    if (Number.isFinite(totalMs) && totalMs > 0) {
+      parsedMs = Math.min(MAX_QUOTA_COOLDOWN_MS, totalMs);
+    }
+  }
+
+  if (parsedMs > 0) {
+    const isDaily = isDailyHint || parsedMs >= DAILY_QUOTA_THRESHOLD_MS;
+    return {
+      delayMs: Math.min(
+        MAX_QUOTA_COOLDOWN_MS,
+        Math.max(DEFAULT_RPM_COOLDOWN_MS, parsedMs),
+      ),
+      isDailyQuota: isDaily,
+    };
+  }
+
+  if (isDailyHint) {
+    return {
+      delayMs: DEFAULT_DAILY_QUOTA_COOLDOWN_MS,
+      isDailyQuota: true,
+    };
+  }
+
+  return {
+    delayMs: DEFAULT_RPM_COOLDOWN_MS,
+    isDailyQuota: false,
+  };
+}
 
 /**
  * Accepts both AIza... and AQ.... (Google AI Studio / Vertex Express) keys;
@@ -181,18 +294,313 @@ function resolveConfiguredModel(hooks: GeminiBridgeDbHooks): string {
   return normalized;
 }
 
+function readStoredPool(hooks: GeminiBridgeDbHooks): StoredGeminiPoolEntry[] {
+  const rawPool = hooks.getSetting(GEMINI_KEYS_POOL_SETTING);
+  let entries: StoredGeminiPoolEntry[] = [];
+  if (rawPool && rawPool.trim()) {
+    try {
+      const parsed = JSON.parse(rawPool);
+      if (Array.isArray(parsed)) {
+        entries = parsed
+          .filter(
+            (e: any) =>
+              e &&
+              typeof e.id === "string" &&
+              typeof e.encryptedKey === "string" &&
+              e.encryptedKey.trim().length > 0,
+          )
+          .slice(0, MAX_GEMINI_KEY_POOL_SIZE)
+          .map((e: any, idx: number) => ({
+            id: e.id,
+            label:
+              typeof e.label === "string" && e.label.trim()
+                ? e.label.trim()
+                : `Key ${idx + 1}`,
+            encryptedKey: e.encryptedKey,
+            ...(e.endpointMode === "developer" || e.endpointMode === "vertex_express"
+              ? { endpointMode: e.endpointMode as GeminiEndpointMode }
+              : {}),
+            createdAt:
+              typeof e.createdAt === "string"
+                ? e.createdAt
+                : new Date().toISOString(),
+          }));
+      }
+    } catch {
+      entries = [];
+    }
+  }
+
+  // Zero-loss migration: if pool is empty and legacy single key exists, promote it as Key 1
+  if (entries.length === 0) {
+    const legacyEnc = hooks.getSetting(GEMINI_KEY_SETTING);
+    const legacyPlain = decryptKey(legacyEnc, hooks);
+    if (legacyEnc && legacyPlain) {
+      const storedEp = hooks.getSetting(GEMINI_ENDPOINT_MODE_SETTING);
+      const endpointMode =
+        storedEp === "developer" || storedEp === "vertex_express"
+          ? storedEp
+          : undefined;
+      entries = [
+        {
+          id: "gk_legacy_1",
+          label: "Key 1",
+          encryptedKey: legacyEnc,
+          ...(endpointMode ? { endpointMode } : {}),
+          createdAt: new Date().toISOString(),
+        },
+      ];
+      hooks.setSetting(GEMINI_KEYS_POOL_SETTING, JSON.stringify(entries));
+    }
+  }
+
+  return entries;
+}
+
+function writeStoredPool(
+  hooks: GeminiBridgeDbHooks,
+  entries: StoredGeminiPoolEntry[],
+): void {
+  const trimmed = entries.slice(0, MAX_GEMINI_KEY_POOL_SIZE);
+  if (trimmed.length === 0) {
+    hooks.deleteSetting(GEMINI_KEYS_POOL_SETTING);
+    hooks.deleteSetting(GEMINI_KEY_SETTING);
+    hooks.deleteSetting(GEMINI_ENDPOINT_MODE_SETTING);
+    endpointCache.delete(hooks);
+    activePoolKeyCache.delete(hooks);
+    return;
+  }
+  hooks.setSetting(GEMINI_KEYS_POOL_SETTING, JSON.stringify(trimmed));
+  // Keep legacy key synced to Key 1 cleanly
+  hooks.setSetting(GEMINI_KEY_SETTING, trimmed[0].encryptedKey);
+  if (trimmed[0].endpointMode) {
+    hooks.setSetting(GEMINI_ENDPOINT_MODE_SETTING, trimmed[0].endpointMode);
+    endpointCache.set(hooks, trimmed[0].endpointMode);
+  }
+}
+
+function getActiveModelCooldown(
+  hooks: GeminiBridgeDbHooks,
+  keyId: string,
+  model: string,
+  nowMs: number,
+): CooldownEntry | null {
+  const map = getCooldownMap(hooks);
+  const authEntry = map.get(`${keyId}::__auth__`);
+  if (authEntry) {
+    if (authEntry.untilMs > nowMs) return authEntry;
+    map.delete(`${keyId}::__auth__`);
+  }
+  const cKey = makeCooldownKey(keyId, model);
+  const entry = map.get(cKey);
+  if (!entry) return null;
+  if (entry.untilMs <= nowMs) {
+    map.delete(cKey);
+    return null;
+  }
+  return entry;
+}
+
+function setModelCooldown(
+  hooks: GeminiBridgeDbHooks,
+  keyId: string,
+  model: string,
+  untilMs: number,
+  lastError: string,
+  isAuthError = false,
+): void {
+  const map = getCooldownMap(hooks);
+  if (isAuthError) {
+    map.set(`${keyId}::__auth__`, { untilMs, lastError, isAuthError: true });
+    return;
+  }
+  map.set(makeCooldownKey(keyId, model), { untilMs, lastError });
+}
+
+export function getGeminiApiKeyPool(
+  hooks: GeminiBridgeDbHooks,
+  nowMs: number = Date.now(),
+): GeminiApiKeyPoolEntryView[] {
+  const model = resolveConfiguredModel(hooks);
+  const stored = readStoredPool(hooks);
+  const preferredActiveId = activePoolKeyCache.get(hooks);
+
+  const decryptedRows = stored
+    .map((entry) => {
+      const plain = decryptKey(entry.encryptedKey, hooks);
+      return plain ? { entry, plain } : null;
+    })
+    .filter((x): x is { entry: StoredGeminiPoolEntry; plain: string } => x !== null);
+
+  let chosenActiveId: string | null = null;
+  if (preferredActiveId) {
+    const prefOk = decryptedRows.some(
+      (r) =>
+        r.entry.id === preferredActiveId &&
+        !getActiveModelCooldown(hooks, r.entry.id, model, nowMs),
+    );
+    if (prefOk) chosenActiveId = preferredActiveId;
+  }
+  if (!chosenActiveId) {
+    const firstReady = decryptedRows.find(
+      (r) => !getActiveModelCooldown(hooks, r.entry.id, model, nowMs),
+    );
+    chosenActiveId = firstReady ? firstReady.entry.id : null;
+  }
+
+  return decryptedRows.map(({ entry, plain }) => {
+    const cd = getActiveModelCooldown(hooks, entry.id, model, nowMs);
+    const status: GeminiApiKeyPoolEntryView["status"] = cd
+      ? "cooldown"
+      : entry.id === chosenActiveId
+        ? "active"
+        : "ready";
+    return {
+      id: entry.id,
+      label: entry.label,
+      maskedKey: maskApiKey(plain),
+      status,
+      cooldownUntilMs: cd ? cd.untilMs : null,
+      ...(cd?.lastError ? { lastError: cd.lastError } : {}),
+    };
+  });
+}
+
+export function addGeminiApiKeyToPool(
+  hooks: GeminiBridgeDbHooks,
+  options: { apiKey: string; label?: string },
+  nowMs: number = Date.now(),
+): {
+  ok: boolean;
+  duplicate?: boolean;
+  error?: string;
+  pool: GeminiApiKeyPoolEntryView[];
+  config: GeminiConfigStatus;
+} {
+  const validKey = validateGeminiApiKey(options.apiKey);
+  if (!validKey) {
+    return {
+      ok: false,
+      error: "Please enter a non-empty Gemini API key.",
+      pool: getGeminiApiKeyPool(hooks, nowMs),
+      config: getGeminiConfigStatus(hooks, nowMs),
+    };
+  }
+
+  const stored = readStoredPool(hooks);
+  for (const existing of stored) {
+    const dec = decryptKey(existing.encryptedKey, hooks);
+    if (dec && dec === validKey) {
+      return {
+        ok: false,
+        duplicate: true,
+        error: `This API key is already saved as ${existing.label}.`,
+        pool: getGeminiApiKeyPool(hooks, nowMs),
+        config: getGeminiConfigStatus(hooks, nowMs),
+      };
+    }
+  }
+
+  if (stored.length >= MAX_GEMINI_KEY_POOL_SIZE) {
+    return {
+      ok: false,
+      error: `Key pool is limited to ${MAX_GEMINI_KEY_POOL_SIZE} keys. Remove an old key first.`,
+      pool: getGeminiApiKeyPool(hooks, nowMs),
+      config: getGeminiConfigStatus(hooks, nowMs),
+    };
+  }
+
+  const customLabel =
+    typeof options.label === "string" && options.label.trim()
+      ? options.label.trim().slice(0, 32)
+      : `Key ${stored.length + 1}`;
+  const entry: StoredGeminiPoolEntry = {
+    id: generatePoolKeyId(stored.length + 1),
+    label: customLabel,
+    encryptedKey: encryptKey(validKey, hooks),
+    createdAt: new Date(nowMs).toISOString(),
+  };
+
+  writeStoredPool(hooks, [...stored, entry]);
+  return {
+    ok: true,
+    pool: getGeminiApiKeyPool(hooks, nowMs),
+    config: getGeminiConfigStatus(hooks, nowMs),
+  };
+}
+
+export function removeGeminiApiKeyFromPool(
+  hooks: GeminiBridgeDbHooks,
+  id: string,
+  nowMs: number = Date.now(),
+): {
+  ok: boolean;
+  pool: GeminiApiKeyPoolEntryView[];
+  config: GeminiConfigStatus;
+} {
+  const stored = readStoredPool(hooks);
+  const next = stored.filter((e) => e.id !== id);
+  const map = getCooldownMap(hooks);
+  for (const k of Array.from(map.keys())) {
+    if (k.startsWith(`${id}::`)) {
+      map.delete(k);
+    }
+  }
+  if (activePoolKeyCache.get(hooks) === id) {
+    activePoolKeyCache.delete(hooks);
+  }
+  writeStoredPool(hooks, next);
+  return {
+    ok: next.length < stored.length,
+    pool: getGeminiApiKeyPool(hooks, nowMs),
+    config: getGeminiConfigStatus(hooks, nowMs),
+  };
+}
+
+export function resetGeminiKeyCooldowns(
+  hooks: GeminiBridgeDbHooks,
+  nowMs: number = Date.now(),
+): GeminiApiKeyPoolEntryView[] {
+  poolCooldownCache.delete(hooks);
+  return getGeminiApiKeyPool(hooks, nowMs);
+}
+
 export function getGeminiConfigStatus(
   hooks: GeminiBridgeDbHooks,
+  nowMs: number = Date.now(),
 ): GeminiConfigStatus {
   const model = resolveConfiguredModel(hooks);
-  const decrypted = decryptKey(hooks.getSetting(GEMINI_KEY_SETTING), hooks);
+  const stored = readStoredPool(hooks);
+  const validEntries = stored
+    .map((entry) => ({
+      entry,
+      plain: decryptKey(entry.encryptedKey, hooks),
+    }))
+    .filter((r): r is { entry: StoredGeminiPoolEntry; plain: string } =>
+      Boolean(r.plain),
+    );
+  const preferredId = activePoolKeyCache.get(hooks);
+  const preferred =
+    (preferredId
+      ? validEntries.find(
+          (r) =>
+            r.entry.id === preferredId &&
+            !getActiveModelCooldown(hooks, r.entry.id, model, nowMs),
+        )
+      : undefined) ||
+    validEntries.find(
+      (r) => !getActiveModelCooldown(hooks, r.entry.id, model, nowMs),
+    ) ||
+    validEntries[0];
+
   const { mode } = readEndpointMode(hooks);
   return {
-    configured: Boolean(decrypted),
-    maskedKey: decrypted ? maskApiKey(decrypted) : "",
+    configured: Boolean(preferred),
+    maskedKey: preferred ? maskApiKey(preferred.plain) : "",
     model,
-    endpointMode: mode,
+    endpointMode: preferred?.entry.endpointMode || mode,
     encryptionAvailable: isDpapiAvailable(hooks),
+    poolSize: validEntries.length,
   };
 }
 
@@ -202,10 +610,25 @@ export function setGeminiConfig(
 ): GeminiConfigStatus {
   const validKey = validateGeminiApiKey(options.apiKey);
   if (validKey) {
-    hooks.setSetting(GEMINI_KEY_SETTING, encryptKey(validKey, hooks));
+    const stored = readStoredPool(hooks);
+    const first: StoredGeminiPoolEntry = {
+      id: stored[0]?.id || "gk_legacy_1",
+      label: stored[0]?.label || "Key 1",
+      encryptedKey: encryptKey(validKey, hooks),
+      createdAt: stored[0]?.createdAt || new Date().toISOString(),
+    };
+    const next = stored.length > 0 ? [first, ...stored.slice(1)] : [first];
+    hooks.setSetting(GEMINI_KEY_SETTING, first.encryptedKey);
     // Clear previous key's detected endpoint so next test/call auto-detects cleanly
     endpointCache.delete(hooks);
     hooks.deleteSetting(GEMINI_ENDPOINT_MODE_SETTING);
+    const map = getCooldownMap(hooks);
+    for (const k of Array.from(map.keys())) {
+      if (k.startsWith(`${first.id}::`)) {
+        map.delete(k);
+      }
+    }
+    writeStoredPool(hooks, next);
   }
   if (typeof options.model === "string") {
     const cleanedModel = normalizeGeminiModelId(options.model);
@@ -216,7 +639,10 @@ export function setGeminiConfig(
 
 export function clearGeminiKey(hooks: GeminiBridgeDbHooks): GeminiConfigStatus {
   hooks.deleteSetting(GEMINI_KEY_SETTING);
+  hooks.deleteSetting(GEMINI_KEYS_POOL_SETTING);
   endpointCache.delete(hooks);
+  poolCooldownCache.delete(hooks);
+  activePoolKeyCache.delete(hooks);
   hooks.deleteSetting(GEMINI_ENDPOINT_MODE_SETTING);
   return getGeminiConfigStatus(hooks);
 }
@@ -261,6 +687,7 @@ type EndpointCallResult = {
   httpStatus?: number;
   errorCode?: GeminiErrorCode;
   error?: string;
+  rawErrorBody?: string;
 };
 
 async function callSingleGeminiEndpoint(
@@ -298,6 +725,7 @@ async function callSingleGeminiEndpoint(
         httpStatus: response.status,
         errorCode: classified.errorCode,
         error: classified.message,
+        rawErrorBody: rawBody,
       };
     }
 
@@ -368,8 +796,13 @@ export async function testGeminiKey(
     typeof options?.model === "string" && options.model.trim()
       ? normalizeGeminiModelId(options.model)
       : status.model || DEFAULT_GEMINI_MODEL;
+  const storedPool = readStoredPool(hooks);
+  const poolFirstPlain = storedPool
+    .map((e) => decryptKey(e.encryptedKey, hooks))
+    .find((k): k is string => Boolean(k));
   const apiKey =
     validateGeminiApiKey(options?.apiKey) ||
+    poolFirstPlain ||
     decryptKey(hooks.getSetting(GEMINI_KEY_SETTING), hooks);
 
   if (!apiKey) {
@@ -528,7 +961,8 @@ function buildGeminiVoicePrompt(req: GeminiInterpretRequest): string {
     '- "toggle_zen_mode": enter/exit distraction-free Zen Focus view (`enabled`: boolean | "toggle"). Examples: "ज़ेन मोड ऑन करो" -> `{"intent":"toggle_zen_mode","enabled":true}`; "zen mode band karo" -> `{"intent":"toggle_zen_mode","enabled":false}`; "toggle zen mode" -> `{"intent":"toggle_zen_mode","enabled":"toggle"}`.',
     '- "idle_nudge_control": configure Smart Idle Blink Nudge (`action`: "enable"|"disable"|"snooze", optional `minutes` clamped 1..120 for snooze). Examples: "आइडल नज बंद कर दो" -> action:"disable"; "नज को 30 मिनट के लिए स्नूज़ कर दो" -> `{"intent":"idle_nudge_control","action":"snooze","minutes":30}`.',
     '- "set_tts_voice": change AI reply voice or language (optional `voice`: "hi-IN-SwaraNeural"|"hi-IN-MadhurNeural"|"en-IN-NeerjaNeural"|"en-IN-PrabhatNeural", optional `language`: "auto"|"hindi"|"english"). Examples: "मेल वॉइस कर दो" -> voice:"hi-IN-MadhurNeural"; "इंग्लिश आवाज़ लगा दो" -> voice:"en-IN-NeerjaNeural", language:"english"; "हिंदी आवाज़ कर दो" -> voice:"hi-IN-SwaraNeural", language:"hindi".',
-    '- "open_window": restore/maximize main desktop window.',
+    '- "open_window": restore and bring the main desktop window cleanly to the foreground.',
+    '- "send_to_back": send the visible Lapwork window (Full or Mini) cleanly behind the active app without minimizing or closing (e.g. "back pe chale jao", "peeche jao", "peeche bhej do", "send to back", "go behind", "background mein jao").',
     '- "hide_window": hide/minimize both Full & Mini windows to System Tray Standby while keeping voice listening ON (ALWAYS use "hide_window" for "quit", "quit app", "close", "exit", "hide", "hide window", "minimize to tray", "band karo", "app band karo", "isko band karo"). CRITICAL: For "Timer discard and quit" (or "discard and close"), ALWAYS emit `[{"intent":"wake"},{"intent":"discard"},{"intent":"hide_window"}]` — NEVER emit "mic_off" and NEVER stop listening on quit/close!',
     '- "push_staging_log": push saved study sessions for today (or optional `dateIst` YYYY-MM-DD) to the `GATE CSE Auto-Log (Raw)` Google Sheet (NEVER stops active running timer). Examples: "आज का लॉग शीट में पुश कर दो" -> `{"intent":"push_staging_log"}`; "push today\'s log to sheet" -> `{"intent":"push_staging_log"}`; "staging sheet sync kar do" -> `{"intent":"push_staging_log"}`.',
     '- "sleep_voice": return voice assistant to Standby.',
@@ -550,18 +984,34 @@ function buildGeminiVoicePrompt(req: GeminiInterpretRequest): string {
 export async function interpretAudioWithGemini(
   hooks: GeminiBridgeDbHooks,
   req: GeminiInterpretRequest,
-  options?: { fetchImpl?: GeminiFetchLike; retryDelayMs?: number },
+  options?: {
+    fetchImpl?: GeminiFetchLike;
+    retryDelayMs?: number;
+    nowMs?: number;
+  },
 ): Promise<{
   ok: boolean;
   rawText?: string;
   latencyMs?: number;
   endpointMode?: GeminiEndpointMode;
+  usedModel?: string;
+  usedKeyId?: string;
   errorCode?: GeminiErrorCode;
   error?: string;
 }> {
   const status = getGeminiConfigStatus(hooks);
-  const apiKey = decryptKey(hooks.getSetting(GEMINI_KEY_SETTING), hooks);
-  if (!apiKey) {
+  const nowMs = options?.nowMs ?? Date.now();
+  const storedPool = readStoredPool(hooks);
+  const poolKeys = storedPool
+    .map((entry) => ({
+      entry,
+      apiKey: decryptKey(entry.encryptedKey, hooks),
+    }))
+    .filter((r): r is { entry: StoredGeminiPoolEntry; apiKey: string } =>
+      Boolean(r.apiKey),
+    );
+
+  if (poolKeys.length === 0) {
     return {
       ok: false,
       errorCode: "NO_KEY",
@@ -577,7 +1027,40 @@ export async function interpretAudioWithGemini(
     };
   }
 
-  const model = status.model || DEFAULT_GEMINI_MODEL;
+  const primaryModel = normalizeGeminiModelId(status.model || DEFAULT_GEMINI_MODEL);
+  const modelOrder = [
+    primaryModel,
+    ...FALLBACK_GEMINI_MODELS.filter(
+      (m) => m.toLowerCase() !== primaryModel.toLowerCase(),
+    ),
+  ];
+
+  // Candidate routes: first rotate all healthy keys on primary model, then fallback models
+  const candidateRoutes: Array<{
+    keyEntry: StoredGeminiPoolEntry;
+    apiKey: string;
+    model: string;
+  }> = [];
+  for (const modelName of modelOrder) {
+    for (const pk of poolKeys) {
+      if (!getActiveModelCooldown(hooks, pk.entry.id, modelName, nowMs)) {
+        candidateRoutes.push({
+          keyEntry: pk.entry,
+          apiKey: pk.apiKey,
+          model: modelName,
+        });
+      }
+    }
+  }
+
+  if (candidateRoutes.length === 0) {
+    return {
+      ok: false,
+      errorCode: "QUOTA",
+      error: "All configured Gemini API keys are temporarily in quota/error cooldown.",
+    };
+  }
+
   const payload = {
     contents: [
       {
@@ -602,76 +1085,141 @@ export async function interpretAudioWithGemini(
 
   const fetchImpl = options?.fetchImpl ?? fetch;
   const retryDelayMs = options?.retryDelayMs ?? 350;
-  const { mode: cachedMode, explicit } = readEndpointMode(hooks);
+  const maxAttempts = Math.min(MAX_GEMINI_ROTATION_ATTEMPTS, candidateRoutes.length);
+  let attemptsMade = 0;
 
-  const callWithSingleTransientRetry = async (
-    targetMode: GeminiEndpointMode,
-  ): Promise<EndpointCallResult> => {
-    const first = await callSingleGeminiEndpoint(
-      apiKey,
-      model,
-      targetMode,
-      payload,
-      GEMINI_TIMEOUT_MS,
-      fetchImpl,
-    );
-    const networkOnline =
-      typeof navigator === "undefined" || navigator.onLine !== false;
+  let lastResult: EndpointCallResult | null = null;
+  let lastEndpointMode: GeminiEndpointMode = readEndpointMode(hooks).mode;
+
+  for (let i = 0; i < candidateRoutes.length; i++) {
+    if (attemptsMade >= maxAttempts) break;
+    const route = candidateRoutes[i];
     if (
-      !first.ok &&
-      networkOnline &&
-      (first.errorCode === "TIMEOUT" || first.errorCode === "SERVER")
+      getActiveModelCooldown(hooks, route.keyEntry.id, route.model, nowMs)
     ) {
-      if (retryDelayMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
-      }
-      return callSingleGeminiEndpoint(
-        apiKey,
-        model,
-        targetMode,
+      continue;
+    }
+    attemptsMade += 1;
+
+    const cachedState = readEndpointMode(hooks);
+    const keyExplicit =
+      Boolean(route.keyEntry.endpointMode) ||
+      (i === 0 && cachedState.explicit && route.keyEntry.id === poolKeys[0].entry.id);
+    const targetMode: GeminiEndpointMode =
+      route.keyEntry.endpointMode ||
+      (route.keyEntry.id === poolKeys[0].entry.id ? cachedState.mode : "developer");
+
+    const callWithSingleTransientRetry = async (
+      apiKeyToUse: string,
+      modelToUse: string,
+      epMode: GeminiEndpointMode,
+    ): Promise<EndpointCallResult> => {
+      const first = await callSingleGeminiEndpoint(
+        apiKeyToUse,
+        modelToUse,
+        epMode,
         payload,
         GEMINI_TIMEOUT_MS,
         fetchImpl,
       );
-    }
-    return first;
-  };
-
-  const primaryResult = await callWithSingleTransientRetry(cachedMode);
-
-  if (primaryResult.ok) {
-    return {
-      ok: true,
-      rawText: primaryResult.text,
-      latencyMs: primaryResult.latencyMs,
-      endpointMode: cachedMode,
+      const networkOnline =
+        typeof navigator === "undefined" || navigator.onLine !== false;
+      if (
+        !first.ok &&
+        networkOnline &&
+        (first.errorCode === "TIMEOUT" || first.errorCode === "SERVER")
+      ) {
+        if (retryDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+        }
+        return callSingleGeminiEndpoint(
+          apiKeyToUse,
+          modelToUse,
+          epMode,
+          payload,
+          GEMINI_TIMEOUT_MS,
+          fetchImpl,
+        );
+      }
+      return first;
     };
-  }
 
-  // If user never clicked "Test Connection" with an AQ. key yet, seamlessly auto-detect & cache Vertex Express
-  if (!explicit && cachedMode === "developer" && shouldRetryVertexExpress(apiKey, primaryResult)) {
-    const vertexResult = await callWithSingleTransientRetry("vertex_express");
-    if (vertexResult.ok) {
-      persistEndpointMode(hooks, "vertex_express");
+    let result = await callWithSingleTransientRetry(
+      route.apiKey,
+      route.model,
+      targetMode,
+    );
+
+    if (
+      !result.ok &&
+      !keyExplicit &&
+      targetMode === "developer" &&
+      shouldRetryVertexExpress(route.apiKey, result)
+    ) {
+      const vertexResult = await callWithSingleTransientRetry(
+        route.apiKey,
+        route.model,
+        "vertex_express",
+      );
+      result = vertexResult;
+      if (vertexResult.ok) {
+        route.keyEntry.endpointMode = "vertex_express";
+        writeStoredPool(hooks, storedPool);
+        if (route.keyEntry.id === poolKeys[0].entry.id) {
+          persistEndpointMode(hooks, "vertex_express");
+        }
+      }
+    }
+
+    lastResult = result;
+    lastEndpointMode = result.endpointMode;
+
+    if (result.ok) {
+      activePoolKeyCache.set(hooks, route.keyEntry.id);
       return {
         ok: true,
-        rawText: vertexResult.text,
-        latencyMs: vertexResult.latencyMs,
-        endpointMode: "vertex_express",
+        rawText: result.text,
+        latencyMs: result.latencyMs,
+        endpointMode: result.endpointMode,
+        usedModel: route.model,
+        usedKeyId: route.keyEntry.id,
       };
     }
-    return {
-      ok: false,
-      endpointMode: "vertex_express",
-      errorCode: vertexResult.errorCode || "API_ERROR",
-      error: vertexResult.error || "Gemini request failed.",
-    };
+
+    if (result.errorCode === "QUOTA") {
+      const parsed = parseGeminiRetryDelayMs(
+        `${result.error || ""} ${result.rawErrorBody || ""}`,
+      );
+      setModelCooldown(
+        hooks,
+        route.keyEntry.id,
+        route.model,
+        nowMs + parsed.delayMs,
+        result.error || "Quota limit reached (429)",
+      );
+      continue;
+    }
+
+    if (result.errorCode === "AUTH") {
+      setModelCooldown(
+        hooks,
+        route.keyEntry.id,
+        route.model,
+        nowMs + MAX_QUOTA_COOLDOWN_MS,
+        result.error || "Invalid API key",
+        true,
+      );
+      continue;
+    }
+
+    // Non-rotatable error (NETWORK / TIMEOUT after retry / API_ERROR): return cleanly
+    break;
   }
 
   return {
     ok: false,
-    endpointMode: cachedMode,
-    errorCode: primaryResult.errorCode || "API_ERROR",
-    error: primaryResult.error || "Gemini request failed.",
+    endpointMode: lastEndpointMode,
+    errorCode: lastResult?.errorCode || "API_ERROR",
+    error: lastResult?.error || "Gemini request failed.",
   };
 }

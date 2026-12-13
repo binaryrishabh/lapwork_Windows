@@ -172,6 +172,10 @@ export function buildVoskGrammar(
     'sleep',
     'standby',
     'go',
+    'send',
+    'back',
+    'behind',
+    'background',
     'pomodoro',
     'ultradian',
     'stopwatch',
@@ -958,6 +962,262 @@ const singletonVoskEngine = new VoskVoiceEngine();
 
 export function getVoskVoiceEngine(): VoskVoiceEngine {
   return singletonVoskEngine;
+}
+
+export interface VoskWakeWordTiming {
+  word: string;
+  start: number;
+  end: number;
+  conf?: number;
+}
+
+export interface VoskWakeGateTranscript {
+  rawText: string;
+  text: string;
+  words: VoskWakeWordTiming[];
+}
+
+export type StandbyWakeClassification =
+  | { action: 'ignore' }
+  | { action: 'undo_local' }
+  | { action: 'wake_only'; wakeTranscript: string }
+  | { action: 'wake_and_forward'; wakeTranscript: string };
+
+/**
+ * Scans backwards in 20ms windows over 16kHz PCM audio to find the end
+ * timestamp (seconds) of active speech above room-noise RMS.
+ */
+export function estimatePcmActiveSpeechEndSec(
+  pcm16k: Float32Array,
+  sampleRate = 16000,
+): number {
+  if (!pcm16k || pcm16k.length === 0 || sampleRate <= 0) return 0;
+  const winSamples = Math.max(160, Math.round(sampleRate * 0.02));
+  const threshold = 0.008;
+  for (let end = pcm16k.length; end > 0; end -= winSamples) {
+    const start = Math.max(0, end - winSamples);
+    let sumSq = 0;
+    for (let i = start; i < end; i++) {
+      const s = pcm16k[i];
+      sumSq += s * s;
+    }
+    const rms = Math.sqrt(sumSq / Math.max(1, end - start));
+    if (rms >= threshold) {
+      return end / sampleRate;
+    }
+  }
+  return 0;
+}
+
+function tokenizeWordsLower(text: string): string[] {
+  return (text || '')
+    .toLowerCase()
+    .replace(/[.,!?;:"(){}]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split(' ')
+    .filter(Boolean);
+}
+
+/**
+ * Pure two-stage Standby classifier:
+ * - Rejects background audio without the wake word (0 Gemini calls).
+ * - Runs active 15s `undo` locally (0 Gemini calls).
+ * - Enters Awake directly on bare wake word ("timer") with 0 Gemini calls.
+ * - Forwards original WAV clip cleanly to Gemini only for one-shot commands
+ *   ("timer pause", "timer lecture 5D set kar do") where trailing words or
+ *   >= 350ms of speech follow the wake word.
+ */
+export function classifyStandbyWakeUtterance(params: {
+  rawText: string;
+  words?: VoskWakeWordTiming[];
+  pcm16k?: Float32Array;
+  speechDurationMs?: number;
+  wakeWord?: string;
+  canUndoDiscard?: boolean;
+}): StandbyWakeClassification {
+  const wakeWord = (params.wakeWord || 'timer').trim().toLowerCase() || 'timer';
+  const rawText = (params.rawText || '').trim();
+  const stripped = stripVoskUnknownTokens(rawText);
+  const strippedLower = stripped.toLowerCase();
+
+  const wakeForms =
+    wakeWord === 'timer'
+      ? ['timer', 'tymer', "timer's", 'timers', 'टाइमर']
+      : [wakeWord, `${wakeWord}'s`, `${wakeWord}s`];
+
+  const strippedTokens = tokenizeWordsLower(stripped);
+  const hasWake = strippedTokens.some((tok) => wakeForms.includes(tok));
+
+  if (!hasWake) {
+    if (
+      params.canUndoDiscard &&
+      /\b(?:undo|wapas\s*lao|restore)\b/i.test(strippedLower)
+    ) {
+      return { action: 'undo_local' };
+    }
+    return { action: 'ignore' };
+  }
+
+  // Locate wake word index in rawTokens (keeping `[unk]`) to detect trailing speech
+  const rawTokens = tokenizeWordsLower(rawText);
+  let lastWakeRawIdx = -1;
+  for (let i = 0; i < rawTokens.length; i++) {
+    if (wakeForms.includes(rawTokens[i])) {
+      lastWakeRawIdx = i;
+    }
+  }
+
+  const trailingRawTokens =
+    lastWakeRawIdx >= 0 ? rawTokens.slice(lastWakeRawIdx + 1) : [];
+  const trailingKnownWords = trailingRawTokens.filter(
+    (t) => t !== '[unk]' && t !== '<unk>',
+  );
+  if (trailingKnownWords.length > 0) {
+    return {
+      action: 'wake_and_forward',
+      wakeTranscript: stripped || wakeWord,
+    };
+  }
+
+  let wakeEndSec: number | undefined;
+  if (Array.isArray(params.words) && params.words.length > 0) {
+    for (let i = 0; i < params.words.length; i++) {
+      const w = (params.words[i]?.word || '').toLowerCase();
+      if (wakeForms.includes(w)) {
+        wakeEndSec = params.words[i].end;
+      }
+    }
+  }
+
+  if (
+    wakeEndSec !== undefined &&
+    params.pcm16k &&
+    params.pcm16k.length > 0
+  ) {
+    const activeEndSec = estimatePcmActiveSpeechEndSec(params.pcm16k, 16000);
+    const trailingSpeechMs = Math.max(0, (activeEndSec - wakeEndSec) * 1000);
+    if (trailingSpeechMs >= 350) {
+      return {
+        action: 'wake_and_forward',
+        wakeTranscript: stripped || wakeWord,
+      };
+    }
+  }
+
+  if (
+    trailingRawTokens.length > 0 &&
+    typeof params.speechDurationMs === 'number' &&
+    params.speechDurationMs >= 900
+  ) {
+    return {
+      action: 'wake_and_forward',
+      wakeTranscript: stripped || wakeWord,
+    };
+  }
+
+  if (
+    typeof params.speechDurationMs === 'number' &&
+    params.speechDurationMs >= 1100
+  ) {
+    return {
+      action: 'wake_and_forward',
+      wakeTranscript: stripped || wakeWord,
+    };
+  }
+
+  return {
+    action: 'wake_only',
+    wakeTranscript: stripped || wakeWord,
+  };
+}
+
+/**
+ * Transcribes a 16kHz Float32 speech segment locally via Vosk with word timings
+ * so Standby wake detection burns zero Gemini API calls on background speech.
+ */
+export async function transcribeStandbyWakeGateWithVosk(
+  modelUrl: string,
+  pcm16k: Float32Array,
+  grammarJson?: string,
+): Promise<VoskWakeGateTranscript> {
+  if (!modelUrl || pcm16k.length === 0) {
+    return { rawText: '', text: '', words: [] };
+  }
+  const model = await loadVoskModel(modelUrl);
+
+  let recognizer: KaldiRecognizer;
+  if (grammarJson) {
+    try {
+      recognizer = new model.KaldiRecognizer(16000, grammarJson);
+    } catch {
+      recognizer = new model.KaldiRecognizer(16000);
+    }
+  } else {
+    recognizer = new model.KaldiRecognizer(16000);
+  }
+  recognizer.setWords(true);
+
+  try {
+    return await new Promise<VoskWakeGateTranscript>((resolve, reject) => {
+      let settled = false;
+      const done = (val: VoskWakeGateTranscript) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        resolve(val);
+      };
+
+      const timer = window.setTimeout(
+        () => done({ rawText: '', text: '', words: [] }),
+        3000,
+      );
+
+      recognizer.on('result', (msg) => {
+        const resObj =
+          'result' in msg && msg.result ? (msg.result as any) : null;
+        const rawText =
+          resObj && typeof resObj.text === 'string' ? resObj.text.trim() : '';
+        const words: VoskWakeWordTiming[] = Array.isArray(resObj?.result)
+          ? resObj.result
+              .filter(
+                (w: any) =>
+                  w &&
+                  typeof w.word === 'string' &&
+                  Number.isFinite(w.start) &&
+                  Number.isFinite(w.end),
+              )
+              .map((w: any) => ({
+                word: String(w.word),
+                start: Number(w.start),
+                end: Number(w.end),
+                conf: Number.isFinite(w.conf) ? Number(w.conf) : undefined,
+              }))
+          : [];
+        done({
+          rawText,
+          text: stripVoskUnknownTokens(rawText),
+          words,
+        });
+      });
+
+      recognizer.on('error', (err: any) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        reject(new Error(err?.error || 'Vosk wake recognizer error'));
+      });
+
+      recognizer.acceptWaveformFloat(pcm16k, 16000);
+      recognizer.retrieveFinalResult();
+    });
+  } finally {
+    try {
+      recognizer.remove();
+    } catch {
+      // ignore
+    }
+  }
 }
 
 /**
