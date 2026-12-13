@@ -9,6 +9,7 @@ import {
   dialog,
   globalShortcut,
   powerMonitor,
+  powerSaveBlocker,
   safeStorage,
 } from "electron";
 import path from "path";
@@ -53,6 +54,9 @@ import {
   synthesizeNeuralTts,
   type NeuralTtsSynthRequest,
 } from "./neuralTtsService";
+import {
+  decideVoiceWakeWindowAction,
+} from "./voiceWakeActivation";
 import {
   STAGING_ENABLED_SETTING,
   STAGING_PUSH_EMPTY_DAYS_SETTING,
@@ -99,6 +103,13 @@ process.on("unhandledRejection", (reason) => {
 });
 
 app.disableHardwareAcceleration();
+app.commandLine.appendSwitch("disable-renderer-backgrounding");
+app.commandLine.appendSwitch("disable-background-timer-throttling");
+app.commandLine.appendSwitch("disable-backgrounding-occluded-windows");
+app.commandLine.appendSwitch(
+  "disable-features",
+  "CalculateNativeWinOcclusion",
+);
 
 if (process.platform === "win32") {
   app.setAppUserModelId("com.lapwork.app");
@@ -231,6 +242,34 @@ let latestNudgePayload: IdleNudgePayload = {
   durationMs: 0,
   idleMinutes: 0,
 };
+
+let latestMiniSnapshot: Record<string, any> | null = null;
+let voicePowerSaveBlockerId: number | null = null;
+
+function setVoicePowerSaveBlocked(enabled: boolean): boolean {
+  try {
+    if (enabled) {
+      if (
+        voicePowerSaveBlockerId === null ||
+        !powerSaveBlocker.isStarted(voicePowerSaveBlockerId)
+      ) {
+        voicePowerSaveBlockerId = powerSaveBlocker.start(
+          "prevent-app-suspension",
+        );
+      }
+      return true;
+    }
+    if (voicePowerSaveBlockerId !== null) {
+      if (powerSaveBlocker.isStarted(voicePowerSaveBlockerId)) {
+        powerSaveBlocker.stop(voicePowerSaveBlockerId);
+      }
+      voicePowerSaveBlockerId = null;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 let miniTopmostWatchdog: ReturnType<typeof setInterval> | null = null;
 
@@ -1474,6 +1513,16 @@ function setupIpcHandlers() {
                 snapshotOrRunning.voiceWakeStage === "awake"
                   ? snapshotOrRunning.voiceWakeStage
                   : "off",
+              voiceStatus:
+                snapshotOrRunning.voiceStatus === "starting" ||
+                snapshotOrRunning.voiceStatus === "listening" ||
+                snapshotOrRunning.voiceStatus === "error"
+                  ? snapshotOrRunning.voiceStatus
+                  : "off",
+              voiceFeedback:
+                typeof snapshotOrRunning.voiceFeedback === "string"
+                  ? snapshotOrRunning.voiceFeedback
+                  : null,
               mode:
                 snapshotOrRunning.mode === "pomodoro"
                   ? "pomodoro"
@@ -1512,6 +1561,8 @@ function setupIpcHandlers() {
               subject: "General",
               subtractedMs: 0,
               voiceWakeStage: "off",
+              voiceStatus: "off",
+              voiceFeedback: null,
               mode: "stopwatch",
               phase: "stopwatch",
               targetMs: 0,
@@ -1535,6 +1586,7 @@ function setupIpcHandlers() {
         isRunning = newRunning;
         updateTrayMenu();
       }
+      latestMiniSnapshot = payload;
       safeSend(miniWindow, "stopwatch-state-update", payload);
     },
   );
@@ -2178,23 +2230,47 @@ function setupIpcHandlers() {
     }
   });
 
-  ipcMain.handle("app:reveal-from-voice", async () => {
+  const handleVoiceWakeActivation = () => {
     const isMainVisible =
       Boolean(mainWindow) &&
       !mainWindow!.isDestroyed() &&
       mainWindow!.isVisible() &&
       !mainWindow!.isMinimized();
+    const isMiniVisible =
+      Boolean(miniWindow) &&
+      !miniWindow!.isDestroyed() &&
+      miniWindow!.isVisible() &&
+      !miniWindow!.isMinimized();
 
-    if (!isMainVisible) {
-      if (!miniWindow || miniWindow.isDestroyed()) {
-        await createMiniWindow({ focus: false });
-      } else if (!miniWindow.isVisible()) {
-        miniWindow.showInactive();
-      }
+    const decision = decideVoiceWakeWindowAction({
+      isMainVisible,
+      isMiniVisible,
+    });
+
+    if (decision.action === "keep_mini") {
       enforceMiniAlwaysOnTop(miniWindow);
       startMiniTopmostWatchdog(miniWindow);
+      safeSend(mainWindow, "get-stopwatch-state");
+    } else if (decision.action === "reveal_main") {
+      restoreMainWindowState();
     }
-    return { revealedMini: !isMainVisible };
+
+    return {
+      mode: decision.mode,
+      revealedMini: decision.revealedMini,
+      revealedMain: decision.revealedMain,
+    };
+  };
+
+  ipcMain.handle("app:reveal-from-voice", () => handleVoiceWakeActivation());
+
+  ipcMain.handle("app:voice-wake-activate", () =>
+    handleVoiceWakeActivation(),
+  );
+
+  ipcMain.handle("voice:set-power-save-blocker", (_event, enabled: boolean) => {
+    const active = setVoicePowerSaveBlocked(Boolean(enabled));
+    return { ok: true, active };
   });
 
   ipcMain.handle("app:open-main-from-voice", () => {
@@ -2446,6 +2522,9 @@ async function createMiniWindow(options?: { focus?: boolean }) {
     }
     enforceMiniAlwaysOnTop(win);
     startMiniTopmostWatchdog(win);
+    if (latestMiniSnapshot) {
+      safeSend(win, "stopwatch-state-update", latestMiniSnapshot);
+    }
     safeSend(mainWindow, "get-stopwatch-state");
     if (latestNudgePayload.active) {
       safeSend(win, "mini-nudge-state", latestNudgePayload);
@@ -2453,6 +2532,10 @@ async function createMiniWindow(options?: { focus?: boolean }) {
   });
 
   win.webContents.on("did-finish-load", () => {
+    if (latestMiniSnapshot) {
+      safeSend(win, "stopwatch-state-update", latestMiniSnapshot);
+    }
+    safeSend(mainWindow, "get-stopwatch-state");
     if (latestNudgePayload.active) {
       safeSend(win, "mini-nudge-state", latestNudgePayload);
     }
@@ -2797,6 +2880,7 @@ app.on("before-quit", () => {
   app.isQuitting = true;
   idleNudgeManager.stop();
   stagingSyncScheduler?.stop();
+  setVoicePowerSaveBlocked(false);
   voiceEngine.forceStopSync();
   stopLocalModelServer();
   stopLocalPresenceServer();

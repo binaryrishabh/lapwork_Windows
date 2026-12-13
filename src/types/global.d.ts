@@ -19,6 +19,8 @@ export interface TimerSnapshotPayload {
   subject: string;
   subtractedMs: number;
   voiceWakeStage?: 'off' | 'standby' | 'awake';
+  voiceStatus?: 'off' | 'starting' | 'listening' | 'error';
+  voiceFeedback?: string | null;
   mode?: 'stopwatch' | 'pomodoro';
   phase?: 'stopwatch' | 'pomodoro' | 'overtime' | 'break';
   targetMs?: number;
@@ -378,7 +380,19 @@ export interface ElectronAPI {
   appSetWakeStartup: (
     enabled: boolean,
   ) => Promise<{ ok: boolean; enabled: boolean; error?: string }>;
-  appRevealFromVoice: () => Promise<{ revealedMini: boolean }>;
+  appRevealFromVoice: () => Promise<{
+    mode?: 'main' | 'mini';
+    revealedMini: boolean;
+    revealedMain?: boolean;
+  }>;
+  appVoiceWakeActivate?: () => Promise<{
+    mode: 'main' | 'mini';
+    revealedMini: boolean;
+    revealedMain: boolean;
+  }>;
+  voiceSetPowerSaveBlocker?: (
+    enabled: boolean,
+  ) => Promise<{ ok: boolean; active: boolean }>;
   appOpenMainFromVoice: () => Promise<{ ok: boolean }>;
   appHideToTrayFromVoice: () => Promise<{ ok: boolean }>;
   appToggleMiniWindow: () => Promise<{ visible: boolean }>;

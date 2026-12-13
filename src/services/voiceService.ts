@@ -177,6 +177,7 @@ export async function executeVoiceCommand(
     ttsEnabled?: boolean;
     ignoreEchoSuppression?: boolean;
     suppressTts?: boolean;
+    suppressWindowReveal?: boolean;
     nowMs?: number;
     sourceTranscript?: string;
   },
@@ -1557,7 +1558,15 @@ export async function executeVoiceCommand(
     // No async speech played; window already runs full UNDO_WINDOW_MS from action timestamp
   }
 
+  const revealFn =
+    typeof window !== 'undefined'
+      ? window.electronAPI?.appVoiceWakeActivate ??
+        window.electronAPI?.appRevealFromVoice
+      : undefined;
+
   if (
+    !options?.suppressTts &&
+    !options?.suppressWindowReveal &&
     result.executed &&
     (command.type === 'start' ||
       command.type === 'next' ||
@@ -1581,10 +1590,9 @@ export async function executeVoiceCommand(
       command.type === 'set_daily_goal' ||
       command.type === 'toggle_zen_mode' ||
       command.type === 'set_theme') &&
-    typeof window !== 'undefined' &&
-    typeof window.electronAPI?.appRevealFromVoice === 'function'
+    typeof revealFn === 'function'
   ) {
-    void window.electronAPI.appRevealFromVoice().catch(() => {
+    void revealFn().catch(() => {
       // Ignore if mini reveal unavailable
     });
   }

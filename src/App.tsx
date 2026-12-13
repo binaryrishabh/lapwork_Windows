@@ -99,6 +99,11 @@ function App() {
   const lastVoiceToast = useStudyStore((s) => s.lastVoiceToast);
   const voiceError = useStudyStore((s) => s.voiceError);
   const voiceWakeStage = useStudyStore((s) => s.voiceWakeStage);
+  const voiceStatus = useStudyStore((s) => s.voiceStatus);
+  const voicePartialTranscript = useStudyStore(
+    (s) => s.voicePartialTranscript,
+  );
+  const lastVoiceAction = useStudyStore((s) => s.lastVoiceAction);
 
   const themeRef = useRef(theme);
   themeRef.current = theme;
@@ -164,6 +169,11 @@ function App() {
   pomodoroRoundsRef.current = pomodoroRoundsCompleted;
   const voiceWakeStageRef = useRef(voiceWakeStage);
   voiceWakeStageRef.current = voiceWakeStage;
+  const voiceStatusRef = useRef(voiceStatus);
+  voiceStatusRef.current = voiceStatus;
+  const voiceFeedbackRef = useRef<string | null>(null);
+  voiceFeedbackRef.current =
+    voicePartialTranscript || lastVoiceAction || null;
 
   // Hydrate SQLite / fallback state on mount and start configured sync clients
   useEffect(() => {
@@ -533,6 +543,8 @@ function App() {
         subject: timer.subject,
         subtractedMs: timer.subtractedMs,
         voiceWakeStage: voiceWakeStageRef.current,
+        voiceStatus: voiceStatusRef.current,
+        voiceFeedback: voiceFeedbackRef.current,
         mode,
         phase,
         targetMs,
@@ -574,6 +586,9 @@ function App() {
     pomodoroConfig.flowOvertimeEnabled,
     pomodoroRoundsCompleted,
     voiceWakeStage,
+    voiceStatus,
+    voicePartialTranscript,
+    lastVoiceAction,
   ]);
 
   // Respond immediately when mini-window requests initial state
@@ -612,6 +627,8 @@ function App() {
         subject: timer.subject,
         subtractedMs: timer.subtractedMs,
         voiceWakeStage: voiceWakeStageRef.current,
+        voiceStatus: voiceStatusRef.current,
+        voiceFeedback: voiceFeedbackRef.current,
         mode,
         phase,
         targetMs,

@@ -238,6 +238,66 @@ class LapworkVadProcessor extends AudioWorkletProcessor {
 registerProcessor('lapwork-vad-processor', LapworkVadProcessor);
 `;
 
+export interface AudioPipelineHealthInput {
+  audioCtx?: { state?: string; resume?: () => Promise<void> } | null;
+  mediaStream?: {
+    getAudioTracks?: () => Array<{ readyState?: string; muted?: boolean }>;
+  } | null;
+  mutedSinceMs?: number;
+  nowMs?: number;
+  maxMutedGraceMs?: number;
+}
+
+export async function ensureAudioPipelineAlive(
+  input: AudioPipelineHealthInput,
+): Promise<{
+  resumedAudio: boolean;
+  needsRestart: boolean;
+  nextMutedSinceMs: number;
+}> {
+  const nowMs = input.nowMs ?? Date.now();
+  const maxMutedGraceMs = input.maxMutedGraceMs ?? 5000;
+  let resumedAudio = false;
+  let needsRestart = false;
+  let nextMutedSinceMs = input.mutedSinceMs ?? 0;
+
+  if (
+    input.audioCtx &&
+    input.audioCtx.state === 'suspended' &&
+    typeof input.audioCtx.resume === 'function'
+  ) {
+    try {
+      await input.audioCtx.resume();
+      resumedAudio = true;
+    } catch {
+      // ignore resume errors while audio device reinitializes
+    }
+  }
+
+  const tracks = input.mediaStream?.getAudioTracks?.();
+  if (Array.isArray(tracks)) {
+    if (tracks.length === 0) {
+      needsRestart = true;
+    } else {
+      const primary = tracks[0];
+      if (primary?.readyState === 'ended') {
+        needsRestart = true;
+        nextMutedSinceMs = 0;
+      } else if (primary?.muted === true) {
+        if (nextMutedSinceMs === 0) {
+          nextMutedSinceMs = nowMs;
+        } else if (nowMs - nextMutedSinceMs > maxMutedGraceMs) {
+          needsRestart = true;
+        }
+      } else {
+        nextMutedSinceMs = 0;
+      }
+    }
+  }
+
+  return { resumedAudio, needsRestart, nextMutedSinceMs };
+}
+
 export class SileroVadEngine {
   private session: ort.InferenceSession | null = null;
   private vadState: ort.Tensor | null = null;
@@ -263,10 +323,31 @@ export class SileroVadEngine {
   private stage: 'off' | 'standby' | 'awake' = 'standby';
   private silenceFrames = 0;
   private lastLevelEmitMs = 0;
+  private trackMutedSinceMs = 0;
   private running = false;
   private processingQueue: Promise<void> = Promise.resolve();
   private callbacks: SileroVadCallbacks | null = null;
   private currentSileroUrl = '';
+
+  public async ensureAudioAlive(
+    nowMs = Date.now(),
+  ): Promise<{ resumedAudio: boolean; needsRestart: boolean }> {
+    if (!this.running) {
+      return { resumedAudio: false, needsRestart: false };
+    }
+    const result = await ensureAudioPipelineAlive({
+      audioCtx: this.audioCtx,
+      mediaStream: this.mediaStream,
+      mutedSinceMs: this.trackMutedSinceMs,
+      nowMs,
+      maxMutedGraceMs: 5000,
+    });
+    this.trackMutedSinceMs = result.nextMutedSinceMs;
+    return {
+      resumedAudio: result.resumedAudio,
+      needsRestart: result.needsRestart,
+    };
+  }
 
   public isRunning(): boolean {
     return this.running;
@@ -383,9 +464,15 @@ export class SileroVadEngine {
       });
 
       this.audioCtx = new AudioContext({ sampleRate: TARGET_SAMPLE_RATE });
+      this.audioCtx.onstatechange = () => {
+        if (this.running && this.audioCtx?.state === 'suspended') {
+          void this.audioCtx.resume().catch(() => {});
+        }
+      };
       if (this.audioCtx.state === 'suspended') {
         await this.audioCtx.resume();
       }
+      this.trackMutedSinceMs = 0;
 
       this.sourceNode = this.audioCtx.createMediaStreamSource(this.mediaStream);
       this.micGainNode = this.audioCtx.createGain();
@@ -725,10 +812,12 @@ export class SileroVadEngine {
     }
     if (this.audioCtx) {
       try {
+        this.audioCtx.onstatechange = null;
         await this.audioCtx.close();
       } catch {}
       this.audioCtx = null;
     }
+    this.trackMutedSinceMs = 0;
     if (this.workletBlobUrl) {
       try {
         URL.revokeObjectURL(this.workletBlobUrl);

@@ -177,6 +177,9 @@ contextBridge.exposeInMainWorld("electronAPI", {
   appSetWakeStartup: (enabled) =>
     ipcRenderer.invoke("app:set-wake-startup", enabled),
   appRevealFromVoice: () => ipcRenderer.invoke("app:reveal-from-voice"),
+  appVoiceWakeActivate: () => ipcRenderer.invoke("app:voice-wake-activate"),
+  voiceSetPowerSaveBlocker: (enabled) =>
+    ipcRenderer.invoke("voice:set-power-save-blocker", enabled),
   appOpenMainFromVoice: () => ipcRenderer.invoke("app:open-main-from-voice"),
   appHideToTrayFromVoice: () =>
     ipcRenderer.invoke("app:hide-to-tray-from-voice"),

@@ -678,7 +678,7 @@ export function parseVoiceTranscript(
   // mentioning "timer" never false-triggers.
   if (remainder === null) {
     const commandVerbRe =
-      /^(?:start|begin|pause|hold|break|take|resume|continue|unpause|minus|subtract|remove|deduct|plus|add|save|finish|done|stop|end|next|rename|change|title|discard|delete|cancel|drop|undo|restore|total|daily|today|todays|today's|status|check|current|what|show|open|maximize|hide|minimize|close|mic|mute|sleep|standby|go\s+to\s+sleep|voice|rok|ruko|isko|hata)\b/;
+      /^(?:start|begin|pause|hold|break|take|resume|continue|unpause|minus|subtract|remove|deduct|plus|add|save|finish|done|stop|end|next|rename|change|title|discard|delete|cancel|drop|undo|restore|total|daily|today|todays|today's|status|check|current|what|show|open|maximize|hide|minimize|close|quit|exit|band|mic|mute|sleep|standby|go\s+to\s+sleep|voice|rok|ruko|isko|hata)\b/;
     for (const w of wakeVariants) {
       const escapedWake = w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const boundaryRe = new RegExp(`(?:^|\\s)${escapedWake}\\s+(.+)$`);
@@ -731,11 +731,27 @@ export function parseVoiceTranscript(
     return { type: 'sleep_voice' };
   }
 
-  // Hide / minimize to tray
+  // Hide / minimize / voice "quit" -> Tray Standby (NEVER stops mic or terminates process)
   if (
     matchesRelaxedCommand(
       remainder,
-      ['hide window', 'hide', 'minimize', 'close window', 'hide to tray', 'minimize to tray'],
+      [
+        'hide window',
+        'hide',
+        'minimize',
+        'close window',
+        'close app',
+        'close',
+        'quit',
+        'quit app',
+        'quit lapwork',
+        'exit',
+        'band karo',
+        'app band karo',
+        'isko band karo',
+        'hide to tray',
+        'minimize to tray',
+      ],
       [],
     )
   ) {
@@ -1526,4 +1542,57 @@ export function parseVoiceTranscript(
   }
 
   return { type: 'ignored', reason: 'unrecognized', raw };
+}
+
+/**
+ * Parses single OR chained offline voice transcripts (e.g. "Timer discard and quit"
+ * -> [{ type: 'wake' }, { type: 'discard' }, { type: 'hide_window' }]).
+ */
+export function parseVoiceCommands(
+  transcript: string,
+  wakeWord: string = 'timer',
+  customTags?: VoiceCustomTagInput[],
+  options?: ParseVoiceOptions,
+): VoiceCommand[] {
+  const raw = transcript || '';
+  const normalized = normalizeText(raw);
+  if (!normalized) {
+    return [{ type: 'ignored', reason: 'no-wake-word', raw }];
+  }
+
+  const hasWake = transcriptContainsWakeWord(normalized, wakeWord);
+  const normWake = normalizeText(wakeWord) || 'timer';
+  const wakeVariants =
+    normWake === 'timer'
+      ? ['hey timer', 'ok timer', 'okay timer', "timer's", 'timers', 'timer', 'tymer']
+      : [`hey ${normWake}`, `ok ${normWake}`, `okay ${normWake}`, `${normWake}'s`, `${normWake}s`, normWake];
+
+  let remainder: string | null = null;
+  for (const w of wakeVariants) {
+    if (normalized === w) {
+      return [{ type: 'wake' }];
+    }
+    if (normalized.startsWith(`${w} `)) {
+      remainder = normalized.slice(w.length).trim();
+      break;
+    }
+  }
+
+  const effectiveRemainder = remainder ?? (options?.allowWithoutWakeWord ? normalized : '');
+  if (effectiveRemainder) {
+    const chainMatch = effectiveRemainder.match(
+      /^(discard|delete(?:\s+(?:the|this))?\s+session|drop\s+session|cancel\s+session|session\s+(?:delete|hata)\s*(?:kar\s*do|karo|o)?)\s+(?:and|&|then|aur)\s+(quit(?:\s+(?:app|lapwork))?|close(?:\s+(?:app|window))?|exit|hide(?:\s+(?:to\s+tray|window))?|minimize(?:\s+(?:to\s+tray))?|band\s+kar(?:\s*do|o))$/i,
+    );
+    if (chainMatch) {
+      const chain: VoiceCommand[] = [];
+      if (hasWake && remainder !== null) {
+        chain.push({ type: 'wake' });
+      }
+      chain.push({ type: 'discard' }, { type: 'hide_window' });
+      return chain;
+    }
+  }
+
+  const single = parseVoiceTranscript(transcript, wakeWord, customTags, options);
+  return [single];
 }

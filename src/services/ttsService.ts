@@ -2,9 +2,9 @@ import type { NeuralTtsVoice } from '../types/global';
 import { getLapworkVoicePlugin, isAndroidNative } from './androidBridge';
 
 const TAIL_BUFFER_MS = 350;
-const TTS_SAFETY_TIMEOUT_MS = 8000;
+const TTS_SAFETY_TIMEOUT_MS = 6000;
 const PLAYBACK_UNMUTE_DELAY_MS = 350;
-const PLAYBACK_MUTE_MAX_MS = 6000;
+export const PLAYBACK_MUTE_MAX_MS = 6000;
 
 export type TtsEngineMode = 'neural' | 'system';
 export type NeuralTtsVoiceId = NeuralTtsVoice;
@@ -44,6 +44,7 @@ let playbackMuteHandler: ((muted: boolean) => void) | null = null;
 
 let activeNeuralAudio: HTMLAudioElement | null = null;
 let activeNeuralObjectUrl: string | null = null;
+let activeSpeechCompleteFn: (() => void) | null = null;
 let playbackSequence = 0;
 
 export function sanitizeNeuralTtsVoice(raw?: string | null): NeuralTtsVoiceId {
@@ -153,15 +154,27 @@ export function beginPlaybackMute(maxMs: number = PLAYBACK_MUTE_MAX_MS): void {
   } catch {
     // ignore
   }
+  const effectiveMaxMs = Math.max(10, Math.min(maxMs, PLAYBACK_MUTE_MAX_MS));
   playbackMaxMuteTimerId = setTimeout(() => {
     playbackMaxMuteTimerId = null;
     playbackUnmuteTimerId = null;
+    clearSafetyTimer();
+    stopActiveNeuralAudio();
+    speakingNow = false;
+    lastSpokenUntilEpochMs = 0;
     try {
       playbackMuteHandler?.(false);
     } catch {
       // ignore
     }
-  }, Math.max(200, maxMs));
+    const cb = activeSpeechCompleteFn;
+    activeSpeechCompleteFn = null;
+    try {
+      cb?.();
+    } catch {
+      // ignore
+    }
+  }, effectiveMaxMs);
 }
 
 export function schedulePlaybackUnmute(
@@ -205,6 +218,7 @@ export function resetTtsSuppression(): void {
   clearSafetyTimer();
   clearPlaybackMuteTimers();
   stopActiveNeuralAudio();
+  activeSpeechCompleteFn = null;
   speakingNow = false;
   lastSpokenUntilEpochMs = 0;
   try {
@@ -450,12 +464,16 @@ export function speakFeedback(
   const notifyComplete = () => {
     if (finishedOnce) return;
     finishedOnce = true;
+    if (activeSpeechCompleteFn === notifyComplete) {
+      activeSpeechCompleteFn = null;
+    }
     try {
       onSpeechComplete?.();
     } catch {
       // ignore callback errors
     }
   };
+  activeSpeechCompleteFn = notifyComplete;
 
   if (isAndroidNative()) {
     speakingNow = true;

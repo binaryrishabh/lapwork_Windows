@@ -23,6 +23,8 @@ function MiniStopwatch() {
     subject: 'General',
     subtractedMs: 0,
     voiceWakeStage: 'off',
+    voiceStatus: 'off',
+    voiceFeedback: null,
     receivedAt: Date.now(),
   });
   const [displayMs, setDisplayMs] = useState(0);
@@ -78,6 +80,14 @@ function MiniStopwatch() {
           data?.voiceWakeStage === 'awake' || data?.voiceWakeStage === 'standby'
             ? data.voiceWakeStage
             : 'off',
+        voiceStatus:
+          data?.voiceStatus === 'starting' ||
+          data?.voiceStatus === 'listening' ||
+          data?.voiceStatus === 'error'
+            ? data.voiceStatus
+            : 'off',
+        voiceFeedback:
+          typeof data?.voiceFeedback === 'string' ? data.voiceFeedback : null,
         mode: data?.mode === 'pomodoro' ? 'pomodoro' : 'stopwatch',
         phase:
           data?.phase === 'pomodoro' ||
@@ -224,9 +234,14 @@ function MiniStopwatch() {
   const canActOnElapsed =
     !snapshot.onBreak && snapshot.status !== 'idle' && displayMs >= 1000;
   const isVoiceAwake = snapshot.voiceWakeStage === 'awake';
+  const isVoiceProcessing =
+    snapshot.voiceFeedback === 'Understanding...' ||
+    snapshot.voiceFeedback === 'Transcribing offline...';
   const showVoiceDot =
     !isVoiceAwake &&
-    (voiceListening || snapshot.voiceWakeStage === 'standby');
+    (snapshot.voiceStatus === 'listening' ||
+      voiceListening ||
+      snapshot.voiceWakeStage === 'standby');
   const isNudgeActive = Boolean(nudgeState?.active);
 
   const parsedCustomSnooze = Number(customSnoozeMins);
@@ -524,8 +539,13 @@ function MiniStopwatch() {
             </span>
           )}
           {isVoiceAwake && (
-            <span className="mini-awake-pill" title="Awake — speak command">
-              Awake
+            <span
+              className="mini-awake-pill"
+              title={
+                snapshot.voiceFeedback || 'Awake — speak command'
+              }
+            >
+              {isVoiceProcessing ? 'Thinking…' : 'Awake'}
             </span>
           )}
         </div>

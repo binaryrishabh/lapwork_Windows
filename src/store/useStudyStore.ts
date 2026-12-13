@@ -30,6 +30,7 @@ import {
 } from '../services/hybridVoiceController';
 import {
   filterCommandsForStandbyWake,
+  parseVoiceCommands,
   parseVoiceTranscript,
   type VoiceCommand,
 } from '../services/voiceCommandParser';
@@ -3928,11 +3929,13 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
               voicePartialTranscript: null,
             });
             playWakeChime();
-            if (
-              typeof window !== 'undefined' &&
-              typeof window.electronAPI?.appRevealFromVoice === 'function'
-            ) {
-              void window.electronAPI.appRevealFromVoice().catch(() => {});
+            const revealFn =
+              typeof window !== 'undefined'
+                ? window.electronAPI?.appVoiceWakeActivate ??
+                  window.electronAPI?.appRevealFromVoice
+                : undefined;
+            if (typeof revealFn === 'function') {
+              void revealFn().catch(() => {});
             }
             return;
           }
@@ -4318,11 +4321,13 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
 
       if (!dedupPartialWake) {
         playWakeChime();
-        if (
-          typeof window !== 'undefined' &&
-          typeof window.electronAPI?.appRevealFromVoice === 'function'
-        ) {
-          void window.electronAPI.appRevealFromVoice().catch(() => {});
+        const revealFn =
+          typeof window !== 'undefined'
+            ? window.electronAPI?.appVoiceWakeActivate ??
+              window.electronAPI?.appRevealFromVoice
+            : undefined;
+        if (typeof revealFn === 'function') {
+          void revealFn().catch(() => {});
         }
       }
 
@@ -4346,15 +4351,21 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     const isChain = actions.length > 1;
     const results: VoiceExecutionResult[] = [];
     let stoppedMicOrSlept = false;
+    let hidToTray = false;
 
     for (const cmd of actions) {
       if (cmd.type === 'mic_off' || cmd.type === 'sleep_voice') {
         clearAwakeWindowTimer();
         stoppedMicOrSlept = true;
       }
+      if (cmd.type === 'hide_window') {
+        clearAwakeWindowTimer();
+        hidToTray = true;
+      }
       const stepResult = await executeVoiceCommand(cmd, get(), {
         ignoreEchoSuppression: isChain ? true : options?.ignoreEchoSuppression,
         suppressTts: isChain,
+        suppressWindowReveal: true,
         nowMs: options?.nowMs,
         sourceTranscript: transcript,
       });
@@ -4362,12 +4373,45 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     }
 
     const after = get();
-    if (!stoppedMicOrSlept && after.voiceStatus === 'listening') {
+    const handledWindowExplicitly = actions.some(
+      (c) =>
+        c.type === 'open_window' ||
+        c.type === 'hide_window' ||
+        (c.type === 'app_action' &&
+          (c.action === 'open_mini_window' ||
+            c.action === 'close_mini_window' ||
+            c.action === 'toggle_mini_window')),
+    );
+    const anyFeedbackSpeech = results.some((r) => Boolean(r.feedbackText));
+
+    if (hidToTray && after.voiceStatus === 'listening') {
+      // Hiding to tray keeps voice actively listening in Standby (never stuck in Awake)
+      clearAwakeWindowTimer();
+      syncVoiceStageToControllers('standby');
+      set({
+        voiceWakeStage: 'standby',
+        voicePartialTranscript: null,
+      });
+    } else if (!stoppedMicOrSlept && after.voiceStatus === 'listening') {
+      const enteredAwakeFromStandby = state.voiceWakeStage === 'standby';
       // Transition/refresh Awake mode on any valid non-sleep command so follow-ups require no wake word
       scheduleRollingAwake(after.settings);
       syncVoiceStageToControllers('awake');
       if (after.voiceWakeStage !== 'awake') {
         set({ voiceWakeStage: 'awake' });
+      }
+      if (enteredAwakeFromStandby && !handledWindowExplicitly) {
+        if (!anyFeedbackSpeech && !isSpeaking()) {
+          playWakeChime();
+        }
+        const revealFn =
+          typeof window !== 'undefined'
+            ? window.electronAPI?.appVoiceWakeActivate ??
+              window.electronAPI?.appRevealFromVoice
+            : undefined;
+        if (typeof revealFn === 'function') {
+          void revealFn().catch(() => {});
+        }
       }
     } else if (actions.some((c) => c.type === 'sleep_voice')) {
       syncVoiceStageToControllers(
@@ -4450,10 +4494,14 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     const hasLiveUndo = Boolean(
       state.lastDiscardUndo && Date.now() <= state.lastDiscardUndo.expiresAtMs,
     );
-    let command = parseVoiceTranscript(transcript, wakeWord, activeTags, {
+    let commands = parseVoiceCommands(transcript, wakeWord, activeTags, {
       allowWithoutWakeWord: isAwake,
     });
-    if (!isAwake && command.type === 'ignored' && hasLiveUndo) {
+    if (
+      !isAwake &&
+      commands.every((c) => c.type === 'ignored') &&
+      hasLiveUndo
+    ) {
       const bareCandidate = parseVoiceTranscript(
         transcript,
         wakeWord,
@@ -4461,10 +4509,10 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
         { allowWithoutWakeWord: true },
       );
       if (bareCandidate.type === 'undo_discard') {
-        command = bareCandidate;
+        commands = [bareCandidate];
       }
     }
-    return get().processParsedVoiceCommand(command, transcript, options);
+    return get().processParsedVoiceCommands(commands, transcript, options);
   },
 
   dismissAutoPausedNotice() {

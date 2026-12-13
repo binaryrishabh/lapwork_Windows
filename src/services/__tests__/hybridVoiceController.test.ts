@@ -31,6 +31,17 @@ import {
   isGenuineConnectivityError,
 } from '../hybridVoiceController';
 import {
+  beginPlaybackMute,
+  isSpeaking,
+  registerPlaybackMuteHandler,
+  resetTtsSuppression,
+  suppressVoiceForMs,
+} from '../ttsService';
+import {
+  decideVoiceWakeWindowAction,
+} from '../../../electron/voiceWakeActivation';
+import {
+  ensureAudioPipelineAlive,
   encodePcm16Wav,
   getSileroSensitivityGain,
   normalizeSpeechClip,
@@ -41,6 +52,7 @@ import {
 } from '../sileroVadEngine';
 import {
   filterCommandsForStandbyWake,
+  parseVoiceCommands,
   parseVoiceTranscript,
 } from '../voiceCommandParser';
 import { executeVoiceCommand } from '../voiceService';
@@ -2097,5 +2109,219 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
     expect(useStudyStore.getState().activeTimer.videoDurationSeconds).toBe(3600);
     expect(useStudyStore.getState().activeTimer.subtractedSeconds).toBe(90);
     expect(useStudyStore.getState().undoVault).toHaveLength(0);
+  });
+
+  test('v3.7.3: discard-and-quit hides to Tray Standby without killing mic, wake activates main vs mini cleanly, echo-mute self-clears, and ensureAudioAlive resumes suspended AudioContext when hidden', async () => {
+    // 1. Offline & Gemini parsing for "Timer discard and quit" and "Timer quit"
+    expect(parseVoiceCommands('Timer discard and quit', 'timer')).toEqual([
+      { type: 'wake' },
+      { type: 'discard' },
+      { type: 'hide_window' },
+    ]);
+    expect(parseVoiceTranscript('Timer quit', 'timer')).toEqual({
+      type: 'hide_window',
+    });
+    expect(parseVoiceTranscript('Timer band karo', 'timer')).toEqual({
+      type: 'hide_window',
+    });
+    expect(
+      parseGeminiVoiceActions(
+        '{"transcript":"Timer discard and quit","actions":[{"intent":"wake"},{"intent":"discard"},{"intent":"mic_off"}]}',
+        [],
+      ).actions,
+    ).toEqual([
+      { type: 'wake', transcript: 'Timer discard and quit' },
+      { type: 'discard', transcript: 'Timer discard and quit' },
+      { type: 'hide_window', transcript: 'Timer discard and quit' },
+    ]);
+    expect(
+      parseGeminiVoiceActions('{"transcript":"quit","actions":[{"intent":"quit"}]}', [])
+        .actions,
+    ).toEqual([{ type: 'hide_window', transcript: 'quit' }]);
+
+    // HybridVoiceStateMachine immediately returns to standby on hide_window chains
+    const sm = new HybridVoiceStateMachine({
+      initialMode: 'auto',
+      initialIsOnline: true,
+    });
+    sm.setWakeStage('awake');
+    const stageAfterHide = sm.applyRecognizedCommandStage([
+      { type: 'wake' },
+      { type: 'discard' },
+      { type: 'hide_window' },
+    ]);
+    expect(stageAfterHide).toBe('standby');
+    expect(sm.getWakeStage()).toBe('standby');
+    sm.dispose();
+
+    // 2. Store lifecycle: "Timer discard and quit" -> saves undoVault + hides to Tray Standby + keeps mic listening; subsequent "Timer" activates window
+    setPlatformAdapter(webFallbackAdapter);
+    await useStudyStore.getState().hydrate();
+    await useStudyStore.getState().resetTimer();
+    await useStudyStore.getState().setSetting('voice_tts_enabled', 'false');
+
+    let hideToTrayCalls = 0;
+    let confirmQuitCalls = 0;
+    let wakeActivateCalls = 0;
+    const prevWindow = (globalThis as any).window;
+    const prevDocDesc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+
+    try {
+      (globalThis as any).window = {
+        electronAPI: {
+          appHideToTrayFromVoice: async () => {
+            hideToTrayCalls += 1;
+            return { ok: true };
+          },
+          confirmQuit: async () => {
+            confirmQuitCalls += 1;
+          },
+          appVoiceWakeActivate: async () => {
+            wakeActivateCalls += 1;
+            return { mode: 'main', revealedMini: false, revealedMain: true };
+          },
+          appRevealFromVoice: async () => {
+            wakeActivateCalls += 1;
+            return { mode: 'main', revealedMini: false, revealedMain: true };
+          },
+        },
+      };
+
+      const t0 = 1_760_100_000_000;
+      await useStudyStore.getState().start('Lec 6A', 'OS', t0);
+      useStudyStore.setState({
+        activeTimer: {
+          ...useStudyStore.getState().activeTimer,
+          status: 'paused',
+          startedAtEpochMs: null,
+          accumulatedMs: 300_000,
+        },
+        voiceStatus: 'listening',
+        voiceWakeStage: 'standby',
+      });
+
+      await useStudyStore
+        .getState()
+        .processVoiceTranscript('Timer discard and quit', {
+          ignoreEchoSuppression: true,
+        });
+
+      const afterQuit = useStudyStore.getState();
+      expect(hideToTrayCalls).toBe(1);
+      expect(confirmQuitCalls).toBe(0);
+      expect(afterQuit.activeTimer.status).toBe('idle');
+      expect(afterQuit.undoVault).toHaveLength(1);
+      expect(afterQuit.undoVault[0].title).toBe('Lec 6A');
+      expect(afterQuit.voiceStatus).toBe('listening');
+      expect(afterQuit.voiceWakeStage).toBe('standby');
+
+      // Now simulate subsequent bare wake word "Timer" from Tray Standby
+      await useStudyStore
+        .getState()
+        .processVoiceTranscript('Timer', { ignoreEchoSuppression: true });
+
+      expect(useStudyStore.getState().voiceWakeStage).toBe('awake');
+      expect(wakeActivateCalls).toBe(1);
+
+      // 3. Pure Case A vs Case B wake activation decisions
+      expect(
+        decideVoiceWakeWindowAction({
+          isMainVisible: false,
+          isMiniVisible: false,
+        }),
+      ).toEqual({
+        action: 'reveal_main',
+        mode: 'main',
+        revealedMini: false,
+        revealedMain: true,
+      });
+      expect(
+        decideVoiceWakeWindowAction({
+          isMainVisible: false,
+          isMiniVisible: true,
+        }),
+      ).toEqual({
+        action: 'keep_mini',
+        mode: 'mini',
+        revealedMini: false,
+        revealedMain: false,
+      });
+      expect(
+        decideVoiceWakeWindowAction({
+          isMainVisible: true,
+          isMiniVisible: false,
+        }),
+      ).toEqual({
+        action: 'noop',
+        mode: 'main',
+        revealedMini: false,
+        revealedMain: false,
+      });
+
+      // 4. Echo-mute failsafe unmutes cleanly if TTS onended never fires
+      resetTtsSuppression();
+      const muteEvents: boolean[] = [];
+      registerPlaybackMuteHandler((muted) => {
+        muteEvents.push(muted);
+      });
+      suppressVoiceForMs(5000);
+      expect(isSpeaking()).toBe(true);
+      beginPlaybackMute(35);
+      expect(muteEvents).toEqual([true]);
+
+      await new Promise((resolve) => setTimeout(resolve, 65));
+      expect(muteEvents).toEqual([true, false]);
+      expect(isSpeaking()).toBe(false);
+
+      // 5. AudioContext suspended recovery while document.hidden === true
+      Object.defineProperty(globalThis, 'document', {
+        configurable: true,
+        value: { hidden: true, visibilityState: 'hidden' },
+      });
+      let resumeCalls = 0;
+      const fakeAudioCtx: { state: string; resume: () => Promise<void> } = {
+        state: 'suspended',
+        resume: async () => {
+          resumeCalls += 1;
+          fakeAudioCtx.state = 'running';
+        },
+      };
+      const vad = new SileroVadEngine();
+      (vad as any).running = true;
+      (vad as any).audioCtx = fakeAudioCtx;
+      (vad as any).mediaStream = {
+        getAudioTracks: () => [{ readyState: 'live', muted: false }],
+      };
+
+      const aliveRes = await vad.ensureAudioAlive(t0 + 1000);
+      expect((globalThis as any).document.hidden).toBe(true);
+      expect(resumeCalls).toBe(1);
+      expect(fakeAudioCtx.state).toBe('running');
+      expect(aliveRes).toEqual({ resumedAudio: true, needsRestart: false });
+
+      // Ended / prolonged-muted tracks flag recovery cleanly
+      const endedRes = await ensureAudioPipelineAlive({
+        audioCtx: fakeAudioCtx,
+        mediaStream: {
+          getAudioTracks: () => [{ readyState: 'ended', muted: false }],
+        },
+      });
+      expect(endedRes.needsRestart).toBe(true);
+    } finally {
+      await useStudyStore.getState().sleepVoiceToStandby();
+      resetTtsSuppression();
+      registerPlaybackMuteHandler(null);
+      useStudyStore.getState().clearDiscardUndo();
+      if (prevWindow === undefined) {
+        delete (globalThis as any).window;
+      } else {
+        (globalThis as any).window = prevWindow;
+      }
+      if (prevDocDesc) {
+        Object.defineProperty(globalThis, 'document', prevDocDesc);
+      } else {
+        delete (globalThis as any).document;
+      }
+    }
   });
 });

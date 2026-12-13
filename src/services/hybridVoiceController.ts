@@ -199,7 +199,7 @@ export class HybridVoiceStateMachine {
         next = 'off';
         break;
       }
-      if (cmd.type === 'sleep_voice') {
+      if (cmd.type === 'sleep_voice' || cmd.type === 'hide_window') {
         next = 'standby';
       } else {
         next = 'awake';
@@ -516,11 +516,23 @@ export class ElectronHybridVoiceController {
   }> = [];
   private isProcessingUtteranceQueue = false;
   private healthInterval: ReturnType<typeof setInterval> | null = null;
+  private audioHealthInterval: ReturnType<typeof setInterval> | null = null;
+  private playbackMuteFailsafeTimer: ReturnType<typeof setTimeout> | null = null;
+  private visibilityHandler: (() => void) | null = null;
   private onlineHandler: (() => void) | null = null;
   private offlineHandler: (() => void) | null = null;
+  private activeStartArgs: {
+    context: HybridStartContext;
+    onEvent: HybridEventCallback;
+  } | null = null;
+  private audioRecoveryInFlight = false;
+  private lastAudioRecoveryRestartAt = 0;
   private statusListeners = new Set<(status: HybridEngineStatus) => void>();
   private lastFailoverToastAt = 0;
   private onNotify?: (message: string, tone: 'info' | 'warning' | 'success') => void;
+
+  public static readonly PLAYBACK_MUTE_FAILSAFE_MS = 6000;
+  public static readonly AUDIO_HEALTH_INTERVAL_MS = 3000;
 
   constructor() {
     this.sm = new HybridVoiceStateMachine({
@@ -564,8 +576,54 @@ export class ElectronHybridVoiceController {
     this.vad?.setMicSensitivity(sensitivity);
   }
 
-  public setPlaybackMuted(muted: boolean): void {
+  private clearPlaybackMuteFailsafe(): void {
+    if (this.playbackMuteFailsafeTimer !== null) {
+      clearTimeout(this.playbackMuteFailsafeTimer);
+      this.playbackMuteFailsafeTimer = null;
+    }
+  }
+
+  public setPlaybackMuted(
+    muted: boolean,
+    maxMs: number = ElectronHybridVoiceController.PLAYBACK_MUTE_FAILSAFE_MS,
+  ): void {
+    this.clearPlaybackMuteFailsafe();
     this.vad?.setPlaybackMuted(muted);
+    if (muted) {
+      const safeMaxMs = Math.max(10, maxMs);
+      this.playbackMuteFailsafeTimer = setTimeout(() => {
+        this.playbackMuteFailsafeTimer = null;
+        this.vad?.setPlaybackMuted(false);
+      }, safeMaxMs);
+    }
+  }
+
+  public async ensureAudioAlive(
+    nowMs = Date.now(),
+  ): Promise<{ resumedAudio: boolean; restarted: boolean }> {
+    if (!this.active || !this.vad) {
+      return { resumedAudio: false, restarted: false };
+    }
+    const health = await this.vad.ensureAudioAlive(nowMs);
+    if (
+      health.needsRestart &&
+      !this.audioRecoveryInFlight &&
+      this.activeStartArgs &&
+      nowMs - this.lastAudioRecoveryRestartAt >= 10_000
+    ) {
+      this.lastAudioRecoveryRestartAt = nowMs;
+      this.audioRecoveryInFlight = true;
+      const savedArgs = this.activeStartArgs;
+      try {
+        await this.start(savedArgs.context, savedArgs.onEvent);
+        return { resumedAudio: health.resumedAudio, restarted: true };
+      } catch {
+        return { resumedAudio: health.resumedAudio, restarted: false };
+      } finally {
+        this.audioRecoveryInFlight = false;
+      }
+    }
+    return { resumedAudio: health.resumedAudio, restarted: false };
   }
 
   public setStage(stage: 'off' | 'standby' | 'awake'): void {
@@ -660,6 +718,9 @@ export class ElectronHybridVoiceController {
         if (prep.voskUrl && prep.statuses?.vosk?.ready) {
           this.voskLegacyFallback = true;
           this.active = true;
+          this.activeStartArgs = { context, onEvent };
+          this.attachConnectivityWatchers();
+          void api.voiceSetPowerSaveBlocker?.(true)?.catch(() => {});
           await this.startLegacyVoskMic(context, prep.voskUrl, onEvent, seq);
           return;
         }
@@ -682,6 +743,7 @@ export class ElectronHybridVoiceController {
         return;
       }
 
+      this.activeStartArgs = { context, onEvent };
       this.attachConnectivityWatchers();
       this.active = true;
 
@@ -692,7 +754,7 @@ export class ElectronHybridVoiceController {
       }
 
       registerPlaybackMuteHandler((muted) => {
-        this.vad?.setPlaybackMuted(muted);
+        this.setPlaybackMuted(muted);
       });
 
       const initialStage =
@@ -738,6 +800,8 @@ export class ElectronHybridVoiceController {
         await this.vad?.stop();
         return;
       }
+
+      void api.voiceSetPowerSaveBlocker?.(true)?.catch(() => {});
 
       onEvent({
         type: 'status',
@@ -1141,6 +1205,15 @@ export class ElectronHybridVoiceController {
     window.addEventListener('online', this.onlineHandler);
     window.addEventListener('offline', this.offlineHandler);
 
+    if (typeof document !== 'undefined') {
+      this.visibilityHandler = () => {
+        if (this.active) {
+          void this.ensureAudioAlive();
+        }
+      };
+      document.addEventListener('visibilitychange', this.visibilityHandler);
+    }
+
     this.healthInterval = setInterval(() => {
       const st = this.sm.getStatus();
       if (
@@ -1153,6 +1226,12 @@ export class ElectronHybridVoiceController {
         void this.probeAndScheduleRecovery();
       }
     }, DEFAULT_RECOVERY_PROBE_MS);
+
+    this.audioHealthInterval = setInterval(() => {
+      if (this.active) {
+        void this.ensureAudioAlive();
+      }
+    }, ElectronHybridVoiceController.AUDIO_HEALTH_INTERVAL_MS);
   }
 
   private async probeAndScheduleRecovery(): Promise<void> {
@@ -1186,16 +1265,29 @@ export class ElectronHybridVoiceController {
         this.offlineHandler = null;
       }
     }
+    if (typeof document !== 'undefined' && this.visibilityHandler) {
+      document.removeEventListener('visibilitychange', this.visibilityHandler);
+      this.visibilityHandler = null;
+    }
     if (this.healthInterval !== null) {
       clearInterval(this.healthInterval);
       this.healthInterval = null;
+    }
+    if (this.audioHealthInterval !== null) {
+      clearInterval(this.audioHealthInterval);
+      this.audioHealthInterval = null;
     }
   }
 
   public async stop(_options?: { preserveOfflineState?: boolean }): Promise<void> {
     this.startSequence += 1;
     this.active = false;
+    this.activeStartArgs = null;
     this.utteranceQueue = [];
+    this.clearPlaybackMuteFailsafe();
+
+    const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
+    void api?.voiceSetPowerSaveBlocker?.(false)?.catch(() => {});
 
     if (this.unsubProgress) {
       try {
