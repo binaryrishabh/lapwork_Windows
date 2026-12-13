@@ -1,6 +1,7 @@
 import { v4 as uuidv4 } from 'uuid';
 import type {
   ActiveTimerState,
+  ChapterItem,
   SessionUpdatePatch,
   StudySession,
 } from '../types/study';
@@ -74,6 +75,25 @@ export const electronAdapter: PlatformAdapter = {
   async setSetting(key: string, value: string): Promise<void> {
     const res = await window.electronAPI.setSetting(key, value);
     assertSuccess(res, 'settings:set');
+  },
+
+  async getChapters(): Promise<ChapterItem[]> {
+    return window.electronAPI.getChapters();
+  },
+
+  async upsertChapter(chapter: ChapterItem): Promise<void> {
+    const res = await window.electronAPI.upsertChapter(chapter);
+    assertSuccess(res, 'chapters:upsert');
+  },
+
+  async saveChaptersBulk(chapters: ChapterItem[]): Promise<void> {
+    const res = await window.electronAPI.saveChaptersBulk(chapters);
+    assertSuccess(res, 'chapters:save-bulk');
+  },
+
+  async deleteChapter(id: string): Promise<void> {
+    const res = await window.electronAPI.deleteChapter(id);
+    assertSuccess(res, 'chapters:delete');
   },
 
   async getDeviceId(): Promise<string> {

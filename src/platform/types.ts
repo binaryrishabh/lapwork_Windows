@@ -1,5 +1,6 @@
 import type {
   ActiveTimerState,
+  ChapterItem,
   SessionUpdatePatch,
   StudySession,
 } from '../types/study';
@@ -18,4 +19,8 @@ export interface PlatformAdapter {
   getSettings(): Promise<Record<string, string>>;
   setSetting(key: string, value: string): Promise<void>;
   getDeviceId(): Promise<string>;
+  getChapters?: () => Promise<ChapterItem[]>;
+  upsertChapter?: (chapter: ChapterItem) => Promise<void>;
+  saveChaptersBulk?: (chapters: ChapterItem[]) => Promise<void>;
+  deleteChapter?: (id: string) => Promise<void>;
 }

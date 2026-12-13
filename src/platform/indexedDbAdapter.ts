@@ -2,6 +2,7 @@ import { Capacitor } from '@capacitor/core';
 import { v4 as uuidv4 } from 'uuid';
 import type {
   ActiveTimerState,
+  ChapterItem,
   SessionUpdatePatch,
   StudySession,
 } from '../types/study';
@@ -9,11 +10,12 @@ import type { PlatformAdapter } from './types';
 import { webFallbackAdapter } from './webFallbackAdapter';
 
 const DB_NAME = 'lapwork_db_v1';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 const STORE_SESSIONS = 'sessions';
 const STORE_SETTINGS = 'settings';
 const STORE_ACTIVE_TIMER = 'active_timer';
+const STORE_CHAPTERS = 'chapters';
 
 const DEVICE_ID_KEY = 'device_id';
 const DEVICE_ID_LOCAL_KEY = 'lapwork:v3:deviceId';
@@ -49,6 +51,9 @@ function openDatabase(): Promise<IDBDatabase> {
         }
         if (!db.objectStoreNames.contains(STORE_ACTIVE_TIMER)) {
           db.createObjectStore(STORE_ACTIVE_TIMER, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORE_CHAPTERS)) {
+          db.createObjectStore(STORE_CHAPTERS, { keyPath: 'id' });
         }
       };
 
@@ -190,6 +195,9 @@ export const indexedDbAdapter: PlatformAdapter = {
             ...existing,
             ...(patch.name !== undefined ? { name: patch.name } : {}),
             ...(patch.subject !== undefined ? { subject: patch.subject } : {}),
+            ...(patch.chapter !== undefined
+              ? { chapter: patch.chapter ?? null }
+              : {}),
             ...(patch.note !== undefined ? { note: patch.note } : {}),
             ...(patch.totalMs !== undefined
               ? { totalMs: Math.max(0, Math.round(patch.totalMs)) }
@@ -362,6 +370,84 @@ export const indexedDbAdapter: PlatformAdapter = {
         return id;
       },
       () => webFallbackAdapter.getDeviceId(),
+    );
+  },
+
+  async getChapters(): Promise<ChapterItem[]> {
+    return withStoreFallback(
+      async (db) => {
+        const tx = db.transaction(STORE_CHAPTERS, 'readonly');
+        const rows = await requestToPromise(
+          tx.objectStore(STORE_CHAPTERS).getAll() as IDBRequest<ChapterItem[]>,
+        );
+        return (rows || []).slice().sort((a, b) => {
+          const sCmp = a.subject.localeCompare(b.subject);
+          return sCmp !== 0 ? sCmp : a.sortOrder - b.sortOrder;
+        });
+      },
+      () => webFallbackAdapter.getChapters!(),
+    );
+  },
+
+  async upsertChapter(chapter: ChapterItem): Promise<void> {
+    return withStoreFallback(
+      async (db) => {
+        const tx = db.transaction(STORE_CHAPTERS, 'readwrite');
+        const store = tx.objectStore(STORE_CHAPTERS);
+        const existing = await requestToPromise(
+          store.getAll() as IDBRequest<ChapterItem[]>,
+        );
+        for (const item of existing || []) {
+          if (
+            item.id !== chapter.id &&
+            item.subject.toLowerCase() === chapter.subject.toLowerCase() &&
+            item.name.trim().toLowerCase() === chapter.name.trim().toLowerCase()
+          ) {
+            store.delete(item.id);
+          }
+        }
+        store.put(chapter);
+        await txDone(tx);
+      },
+      () => webFallbackAdapter.upsertChapter!(chapter),
+    );
+  },
+
+  async saveChaptersBulk(chapters: ChapterItem[]): Promise<void> {
+    if (chapters.length === 0) return;
+    return withStoreFallback(
+      async (db) => {
+        const tx = db.transaction(STORE_CHAPTERS, 'readwrite');
+        const store = tx.objectStore(STORE_CHAPTERS);
+        const existing = await requestToPromise(
+          store.getAll() as IDBRequest<ChapterItem[]>,
+        );
+        const seen = new Set(
+          (existing || []).map(
+            (c) => `${c.subject.toLowerCase()}::${c.name.trim().toLowerCase()}`,
+          ),
+        );
+        for (const c of chapters) {
+          const k = `${c.subject.toLowerCase()}::${c.name.trim().toLowerCase()}`;
+          if (!seen.has(k)) {
+            seen.add(k);
+            store.put(c);
+          }
+        }
+        await txDone(tx);
+      },
+      () => webFallbackAdapter.saveChaptersBulk!(chapters),
+    );
+  },
+
+  async deleteChapter(id: string): Promise<void> {
+    return withStoreFallback(
+      async (db) => {
+        const tx = db.transaction(STORE_CHAPTERS, 'readwrite');
+        tx.objectStore(STORE_CHAPTERS).delete(id);
+        await txDone(tx);
+      },
+      () => webFallbackAdapter.deleteChapter!(id),
     );
   },
 };

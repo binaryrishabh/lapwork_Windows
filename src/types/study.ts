@@ -59,10 +59,21 @@ export interface StudyDistraction {
   timestamp: string;
 }
 
+export interface ChapterItem {
+  id: string;
+  subject: string;
+  name: string;
+  isDone: boolean;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface StudySession {
   id: string;
   name: string;
   subject: string;
+  chapter?: string | null;
   date: string;
   startedAt: string;
   endedAt: string;
@@ -87,6 +98,7 @@ export interface ActiveTimerState {
   sessionId: string | null;
   lectureName: string;
   subject: string;
+  chapter?: string | null;
   note: string;
   videoDurationSeconds?: number | null;
   startedAtEpochMs: number | null;
@@ -101,6 +113,7 @@ export interface ActiveTimerState {
 export interface SessionUpdatePatch {
   name?: string;
   subject?: string;
+  chapter?: string | null;
   note?: string;
   totalMs?: number;
   rawMs?: number;

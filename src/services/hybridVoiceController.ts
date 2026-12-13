@@ -467,6 +467,7 @@ export interface HybridStartContext {
       netMinutes: number;
     };
     tags: StudyTag[];
+    subjectChapters?: string[];
     canUndoDiscard: boolean;
   };
 }
@@ -855,6 +856,7 @@ export class ElectronHybridVoiceController {
         wakeStage: cmdCtx.wakeStage === 'awake' ? 'awake' : 'standby',
         activeTimer: cmdCtx.activeTimer,
         tags: cmdCtx.tags.map((t) => ({ code: t.code, label: t.label })),
+        subjectChapters: cmdCtx.subjectChapters,
         canUndoDiscard: cmdCtx.canUndoDiscard,
       });
 

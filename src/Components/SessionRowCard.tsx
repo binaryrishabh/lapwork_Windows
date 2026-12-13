@@ -7,8 +7,10 @@ import {
   formatTimeRange,
 } from '../utils/formatTime';
 import { formatVideoLength, parseVideoLengthInput } from '../utils/videoLength';
+import { getChaptersForSubject, matchChapterInSubject } from '../utils/gateChapters';
 import { getSubjectMeta } from '../utils/subjects';
 import SubjectPicker from './SubjectPicker';
+import ChapterPicker from './ChapterPicker';
 import { showToast } from './Toast';
 import {
   IconCheck,
@@ -32,6 +34,7 @@ interface SessionRowCardProps {
     patch: {
       name?: string;
       subject?: string;
+      chapter?: string | null;
       note?: string;
       totalMs?: number;
       videoDurationSeconds?: number | null;
@@ -52,6 +55,9 @@ const SessionRowCard: React.FC<SessionRowCardProps> = React.memo(
 
   const [editName, setEditName] = useState(session.name);
   const [editSubject, setEditSubject] = useState(session.subject || 'General');
+  const [editChapter, setEditChapter] = useState<string | null>(
+    session.chapter ?? null,
+  );
   const [editNote, setEditNote] = useState(session.note || '');
   const [editHours, setEditHours] = useState(
     String(Math.floor(session.totalMs / 3_600_000)),
@@ -64,6 +70,7 @@ const SessionRowCard: React.FC<SessionRowCardProps> = React.memo(
   );
 
   const customTagsJson = useStudyStore((s) => s.settings.custom_tags_json);
+  const chaptersCatalog = useStudyStore((s) => s.chapters);
   const subPopoverRef = useRef<HTMLDivElement>(null);
   const subjectMeta = getSubjectMeta(session.subject, customTagsJson);
 
@@ -84,6 +91,7 @@ const SessionRowCard: React.FC<SessionRowCardProps> = React.memo(
   const openEditor = () => {
     setEditName(session.name);
     setEditSubject(session.subject || 'General');
+    setEditChapter(session.chapter ?? null);
     setEditNote(session.note || '');
     const totalMins = Math.round(session.totalMs / 60_000);
     setEditHours(String(Math.floor(totalMins / 60)));
@@ -151,6 +159,7 @@ const SessionRowCard: React.FC<SessionRowCardProps> = React.memo(
     await onEdit(session.id, {
       name: editName.trim() || 'Untitled Session',
       subject: editSubject,
+      chapter: editChapter,
       note: editNote.trim(),
       totalMs: nextTotalMs,
       videoDurationSeconds: parsedVideoSeconds,
@@ -186,6 +195,11 @@ const SessionRowCard: React.FC<SessionRowCardProps> = React.memo(
                 <span className="subject-dot" />
                 {subjectMeta.code}
               </span>
+              {session.chapter && (
+                <span className="session-chapter-pill" title="Chapter">
+                  {session.chapter}
+                </span>
+              )}
               <span className="session-row-name" title={session.name}>
                 {session.name || 'Untitled Session'}
               </span>
@@ -345,7 +359,26 @@ const SessionRowCard: React.FC<SessionRowCardProps> = React.memo(
           <div className="session-edit-top">
             <SubjectPicker
               value={editSubject}
-              onChange={setEditSubject}
+              onChange={(nextSub) => {
+                setEditSubject(nextSub);
+                if (editChapter) {
+                  const compatible =
+                    getChaptersForSubject(chaptersCatalog, nextSub).length > 0
+                      ? matchChapterInSubject(
+                          chaptersCatalog,
+                          nextSub,
+                          editChapter,
+                        )
+                      : null;
+                  setEditChapter(compatible ? compatible.name : null);
+                }
+              }}
+              compact
+            />
+            <ChapterPicker
+              subject={editSubject}
+              value={editChapter}
+              onChange={setEditChapter}
               compact
             />
             <input

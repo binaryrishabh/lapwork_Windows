@@ -19,7 +19,7 @@ export type VoiceAppActionKind =
   | 'camera_guard_off'
   | 'mute_tts'
   | 'unmute_tts';
-export type VoiceStatsScope = 'today' | 'week' | 'streak' | 'active';
+export type VoiceStatsScope = 'today' | 'week' | 'streak' | 'active' | 'chapter';
 
 export type VoiceCommand =
   | { type: 'wake' }
@@ -32,6 +32,18 @@ export type VoiceCommand =
   | { type: 'save' }
   | { type: 'next'; lectureName: string; subject?: string }
   | { type: 'set_tag'; subject: string }
+  | {
+      type: 'set_chapter';
+      chapter: string | null;
+      subject?: string | null;
+      target: 'active' | 'last_saved';
+    }
+  | {
+      type: 'mark_chapter_done';
+      chapter?: string | null;
+      subject?: string | null;
+      done: boolean;
+    }
   | { type: 'rename'; lectureName: string; subject?: string }
   | {
       type: 'set_video_length';
@@ -48,7 +60,7 @@ export type VoiceCommand =
     }
   | { type: 'set_theme'; theme: 'dark' | 'light' | 'toggle' }
   | { type: 'app_action'; action: VoiceAppActionKind }
-  | { type: 'query_stats'; scope: VoiceStatsScope }
+  | { type: 'query_stats'; scope: VoiceStatsScope; chapter?: string | null }
   | { type: 'open_window' }
   | { type: 'hide_window' }
   | { type: 'sleep_voice' }
@@ -868,6 +880,90 @@ export function parseVoiceTranscript(
   }
   if (matchesRelaxedCommand(remainder, ['weekly total', 'this week', 'week stats', 'weekly stats'], [])) {
     return { type: 'query_stats', scope: 'week' };
+  }
+
+  // Chapter completion toggles (done / not done)
+  if (
+    matchesRelaxedCommand(
+      remainder,
+      ['mark chapter done', 'chapter done', 'finish chapter', 'complete chapter'],
+      ['mark this chapter done'],
+    )
+  ) {
+    return { type: 'mark_chapter_done', chapter: null, done: true };
+  }
+  if (
+    matchesRelaxedCommand(
+      remainder,
+      ['mark chapter undone', 'chapter undone', 'unmark chapter'],
+      ['mark this chapter not done'],
+    )
+  ) {
+    return { type: 'mark_chapter_done', chapter: null, done: false };
+  }
+  const markChapDoneMatch = remainder.match(
+    /^mark\s+(?:chapter\s+)?(.+?)\s+(?:as\s+)?(done|complete|completed|undone|not done)$/,
+  );
+  if (markChapDoneMatch && markChapDoneMatch[1]) {
+    const isUndone =
+      markChapDoneMatch[2] === 'undone' || markChapDoneMatch[2] === 'not done';
+    return {
+      type: 'mark_chapter_done',
+      chapter: markChapDoneMatch[1].trim(),
+      done: !isUndone,
+    };
+  }
+
+  // Chapter stats queries
+  if (
+    matchesRelaxedCommand(
+      remainder,
+      ['chapter stats', 'chapter hours', 'how much time on this chapter'],
+      [],
+    )
+  ) {
+    return { type: 'query_stats', scope: 'chapter', chapter: null };
+  }
+  const chapStatsMatch = remainder.match(
+    /^(?:how much time(?: spent)? (?:on|in)|stats for chapter|hours (?:on|in|for))\s+(.+)$/,
+  );
+  if (chapStatsMatch && chapStatsMatch[1]) {
+    const chArg = chapStatsMatch[1].replace(/^chapter\s+/i, '').trim();
+    return {
+      type: 'query_stats',
+      scope: 'chapter',
+      chapter: chArg === 'this chapter' ? null : chArg,
+    };
+  }
+
+  // Dedicated Chapter selection / clear
+  if (
+    matchesRelaxedCommand(
+      remainder,
+      ['clear chapter', 'remove chapter', 'no chapter', 'chapter hata do'],
+      [],
+    )
+  ) {
+    return { type: 'set_chapter', chapter: null, target: 'active' };
+  }
+  const setChapMatch = remainder.match(
+    /^(?:set|change|switch|select)\s+(?:the\s+)?chapter\s+(?:to\s+)?(.+)$/,
+  );
+  if (setChapMatch && setChapMatch[1]) {
+    const chapName = setChapMatch[1].replace(/\s+(?:kar do|rakh do|daal do)$/i, '').trim();
+    return {
+      type: 'set_chapter',
+      chapter: chapName || null,
+      target: 'active',
+    };
+  }
+  if (remainder.startsWith('chapter ')) {
+    const chapName = remainder.slice('chapter '.length).trim();
+    return {
+      type: 'set_chapter',
+      chapter: chapName || null,
+      target: 'active',
+    };
   }
 
   // Dedicated Topic / Subject / Tag switch ONLY (strictly preserves active session title)

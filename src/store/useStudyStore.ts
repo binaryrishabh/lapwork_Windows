@@ -52,11 +52,21 @@ import type {
 import {
   getLocalDateKey,
   type ActiveTimerState,
+  type ChapterItem,
   type SessionUpdatePatch,
   type StudySession,
   type StudyTag,
   type TagPresetPack,
 } from '../types/study';
+import {
+  buildDeterministicChapterId,
+  buildInitialSeededChapters,
+  CHAPTERS_SEEDED_SETTING_KEY,
+  getChaptersForSubject,
+  matchChapterInSubject,
+  normalizeChapterSubjectCode,
+  toCleanChapterTitle,
+} from '../utils/gateChapters';
 import { extractDateKey, shiftLocalDateKey } from '../utils/studyMetrics';
 import { playSleepChime, playWakeChime } from '../utils/chime';
 import { getActiveTagsFromSettings, getPresetPackTags } from '../utils/subjects';
@@ -322,6 +332,7 @@ export function createIdleTimerState(
     sessionId: null,
     lectureName: '',
     subject: 'General',
+    chapter: null,
     note: '',
     videoDurationSeconds: null,
     startedAtEpochMs: null,
@@ -359,6 +370,7 @@ export interface StudyStoreState {
   activeTimer: ActiveTimerState;
   sessions: StudySession[];
   todaySessions: StudySession[];
+  chapters: ChapterItem[];
   currentDateKey: string;
   settings: Record<string, string>;
   deviceId: string;
@@ -408,8 +420,22 @@ export interface StudyStoreState {
     subject: string,
     note?: string,
     videoDurationSeconds?: number | null,
+    chapter?: string | null,
   ) => Promise<void>;
   setActiveTag: (tag: string, nowMs?: number) => Promise<string>;
+  setActiveChapter: (
+    chapter: string | null,
+    nowMs?: number,
+  ) => Promise<string | null>;
+  setLastSavedChapter: (chapter: string | null) => Promise<StudySession | null>;
+  addChapter: (subject: string, name: string) => Promise<ChapterItem | null>;
+  renameChapter: (id: string, newName: string) => Promise<void>;
+  deleteChapter: (id: string) => Promise<void>;
+  toggleChapterDone: (id: string, done?: boolean) => Promise<boolean | null>;
+  resolveOrCreateChapter: (
+    subject: string,
+    rawChapterName: string,
+  ) => Promise<ChapterItem | null>;
   renameActiveSession: (
     newName: string,
     subject?: string,
@@ -423,6 +449,7 @@ export interface StudyStoreState {
     seconds: number | null,
   ) => Promise<StudySession | null>;
   importSessions: (rawSessions: unknown[]) => Promise<number>;
+  importChapters: (rawChapters: unknown[]) => Promise<number>;
   start: (lectureName?: string, subject?: string, nowMs?: number) => Promise<void>;
   pause: (nowMs?: number) => Promise<void>;
   resume: (nowMs?: number) => Promise<void>;
@@ -451,6 +478,7 @@ export interface StudyStoreState {
     patch: {
       name?: string;
       subject?: string;
+      chapter?: string | null;
       note?: string;
       totalMs?: number;
       videoDurationSeconds?: number | null;
@@ -536,6 +564,10 @@ function buildSavedSession(
     id: timer.sessionId || uuidv4(),
     name: timer.lectureName.trim() || 'Untitled Session',
     subject: timer.subject || 'General',
+    chapter:
+      typeof timer.chapter === 'string' && timer.chapter.trim()
+        ? timer.chapter.trim()
+        : null,
     date: dateKey,
     startedAt: timer.sessionStartedAtIso || nowIso,
     endedAt: nowIso,
@@ -560,6 +592,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
   activeTimer: createIdleTimerState('', 0, 0),
   sessions: [],
   todaySessions: [],
+  chapters: [],
   currentDateKey: getLocalDateKey(),
   settings: {},
   deviceId: '',
@@ -647,19 +680,37 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     clearSheetsSyncDebounce();
     const adapter = getPlatformAdapter();
     const todayKey = getLocalDateKey();
-    const [deviceId, remoteTimer, allSessions, todayFromAdapter, settings] =
+    const [deviceId, remoteTimer, allSessions, todayFromAdapter, settings, rawChapters] =
       await Promise.all([
         adapter.getDeviceId(),
         adapter.getActiveTimerState(),
         adapter.getSessions(),
         adapter.getSessionsByDate(todayKey),
         adapter.getSettings(),
+        adapter.getChapters ? adapter.getChapters() : Promise.resolve([]),
       ]);
+
+    const { chapters: seededChapters, seededEntries, didSeed } =
+      buildInitialSeededChapters(
+        rawChapters,
+        settings[CHAPTERS_SEEDED_SETTING_KEY] === 'true',
+      );
+    if (didSeed && adapter.saveChaptersBulk) {
+      await adapter.saveChaptersBulk(seededEntries);
+    }
+    if (settings[CHAPTERS_SEEDED_SETTING_KEY] !== 'true') {
+      await adapter.setSetting(CHAPTERS_SEEDED_SETTING_KEY, 'true');
+      settings[CHAPTERS_SEEDED_SETTING_KEY] = 'true';
+    }
 
     const cleanSessions = allSessions
       .filter((s) => !s.deletedAt)
       .map((s) => ({
         ...s,
+        chapter:
+          typeof s.chapter === 'string' && s.chapter.trim()
+            ? s.chapter.trim()
+            : null,
         videoDurationSeconds: normalizeVideoDurationSeconds(
           s.videoDurationSeconds ?? (s as any).video_duration_seconds,
         ),
@@ -668,6 +719,10 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       .filter((s) => !s.deletedAt)
       .map((s) => ({
         ...s,
+        chapter:
+          typeof s.chapter === 'string' && s.chapter.trim()
+            ? s.chapter.trim()
+            : null,
         videoDurationSeconds: normalizeVideoDurationSeconds(
           s.videoDurationSeconds ?? (s as any).video_duration_seconds,
         ),
@@ -708,6 +763,11 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     const hydratedTimer: ActiveTimerState = remoteTimer
       ? {
           ...remoteTimer,
+          chapter:
+            typeof remoteTimer.chapter === 'string' &&
+            remoteTimer.chapter.trim()
+              ? remoteTimer.chapter.trim()
+              : null,
           videoDurationSeconds: normalizeVideoDurationSeconds(
             remoteTimer.videoDurationSeconds ??
               (remoteTimer as any).video_duration_seconds,
@@ -720,6 +780,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       activeTimer: hydratedTimer,
       sessions: cleanSessions,
       todaySessions,
+      chapters: seededChapters,
       currentDateKey: todayKey,
       settings,
       isHydrated: true,
@@ -756,10 +817,32 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     subject: string,
     note?: string,
     videoDurationSeconds?: number | null,
+    chapter?: string | null,
   ) {
     const nowMs = Date.now();
     const state = get();
     const timer = state.activeTimer;
+    const nextSubject = subject || 'General';
+    const subjectChanged =
+      normalizeChapterSubjectCode(nextSubject).toLowerCase() !==
+      normalizeChapterSubjectCode(timer.subject).toLowerCase();
+
+    let nextChapter: string | null =
+      typeof timer.chapter === 'string' && timer.chapter.trim()
+        ? timer.chapter.trim()
+        : null;
+    if (chapter !== undefined) {
+      nextChapter =
+        typeof chapter === 'string' && chapter.trim() ? chapter.trim() : null;
+    } else if (subjectChanged && nextChapter) {
+      const compatible = matchChapterInSubject(
+        state.chapters,
+        nextSubject,
+        nextChapter,
+      );
+      nextChapter = compatible ? compatible.name : null;
+    }
+
     const nextVideo =
       videoDurationSeconds !== undefined
         ? normalizeVideoDurationSeconds(videoDurationSeconds)
@@ -767,7 +850,8 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     const nextTimer: ActiveTimerState = {
       ...timer,
       lectureName: name,
-      subject: subject || 'General',
+      subject: nextSubject,
+      chapter: nextChapter,
       note: note !== undefined ? note : timer.note,
       videoDurationSeconds: nextVideo,
       version: timer.version + 1,
@@ -778,6 +862,210 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     set({ activeTimer: nextTimer });
     await getPlatformAdapter().saveActiveTimerState(nextTimer);
     pushTimerIfConnected(nextTimer);
+  },
+
+  async setActiveChapter(chapter: string | null, nowMs: number = Date.now()) {
+    const state = get();
+    const timer = state.activeTimer;
+    const cleanChapter =
+      typeof chapter === 'string' && chapter.trim() ? chapter.trim() : null;
+    const nextTimer: ActiveTimerState = {
+      ...timer,
+      chapter: cleanChapter,
+      version: timer.version + 1,
+      updatedAtEpochMs: nowMs,
+      updatedByDeviceId: state.deviceId,
+    };
+
+    set({ activeTimer: nextTimer });
+    await getPlatformAdapter().saveActiveTimerState(nextTimer);
+    pushTimerIfConnected(nextTimer);
+    return cleanChapter;
+  },
+
+  async setLastSavedChapter(chapter: string | null) {
+    const state = get();
+    const sortNewestFirst = (list: StudySession[]) =>
+      list
+        .filter((s) => !s.deletedAt)
+        .slice()
+        .sort((a, b) =>
+          (b.endedAt || b.updatedAt || b.createdAt || '').localeCompare(
+            a.endedAt || a.updatedAt || a.createdAt || '',
+          ),
+        );
+    const target =
+      sortNewestFirst(state.todaySessions)[0] ||
+      sortNewestFirst(state.sessions)[0];
+    if (!target) return null;
+
+    const cleanChapter =
+      typeof chapter === 'string' && chapter.trim() ? chapter.trim() : null;
+    let resolvedName = cleanChapter;
+    if (cleanChapter) {
+      const targetSubject = target.subject || 'General';
+      const item = await get().resolveOrCreateChapter(targetSubject, cleanChapter);
+      if (item) resolvedName = item.name;
+    }
+
+    await get().editSavedSession(target.id, { chapter: resolvedName });
+    return (
+      get().sessions.find((s) => s.id === target.id) ?? {
+        ...target,
+        chapter: resolvedName,
+      }
+    );
+  },
+
+  async addChapter(subject: string, name: string) {
+    const canonicalSubject = normalizeChapterSubjectCode(subject);
+    const cleanName = toCleanChapterTitle(name);
+    if (!cleanName) return null;
+
+    const state = get();
+    const existing = state.chapters.find(
+      (c) =>
+        normalizeChapterSubjectCode(c.subject).toLowerCase() ===
+          canonicalSubject.toLowerCase() &&
+        c.name.trim().toLowerCase() === cleanName.toLowerCase(),
+    );
+    if (existing) return existing;
+
+    const nowIso = new Date().toISOString();
+    const subjectChapters = getChaptersForSubject(state.chapters, canonicalSubject);
+    const maxSort = subjectChapters.reduce(
+      (max, c) => Math.max(max, c.sortOrder || 0),
+      0,
+    );
+    const item: ChapterItem = {
+      id: buildDeterministicChapterId(canonicalSubject, cleanName) + `-${uuidv4().slice(0, 6)}`,
+      subject: canonicalSubject,
+      name: cleanName,
+      isDone: false,
+      sortOrder: maxSort + 1,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const adapter = getPlatformAdapter();
+    await adapter.upsertChapter?.(item);
+    set((s) => ({
+      chapters: [...s.chapters, item],
+    }));
+    return item;
+  },
+
+  async renameChapter(id: string, newName: string) {
+    const cleanName = toCleanChapterTitle(newName);
+    if (!cleanName) return;
+
+    const state = get();
+    const existing = state.chapters.find((c) => c.id === id);
+    if (!existing) return;
+    if (existing.name.trim() === cleanName) return;
+
+    const duplicate = state.chapters.find(
+      (c) =>
+        c.id !== id &&
+        normalizeChapterSubjectCode(c.subject).toLowerCase() ===
+          normalizeChapterSubjectCode(existing.subject).toLowerCase() &&
+        c.name.trim().toLowerCase() === cleanName.toLowerCase(),
+    );
+    if (duplicate) return;
+
+    const nowIso = new Date().toISOString();
+    const updatedChapter: ChapterItem = {
+      ...existing,
+      name: cleanName,
+      updatedAt: nowIso,
+    };
+
+    const adapter = getPlatformAdapter();
+    await adapter.upsertChapter?.(updatedChapter);
+
+    const oldLower = existing.name.trim().toLowerCase();
+    const subLower = normalizeChapterSubjectCode(existing.subject).toLowerCase();
+
+    const nextChapters = state.chapters.map((c) =>
+      c.id === id ? updatedChapter : c,
+    );
+
+    const timer = get().activeTimer;
+    let nextTimer = timer;
+    if (
+      timer.chapter &&
+      timer.chapter.trim().toLowerCase() === oldLower &&
+      normalizeChapterSubjectCode(timer.subject).toLowerCase() === subLower
+    ) {
+      nextTimer = {
+        ...timer,
+        chapter: cleanName,
+        version: timer.version + 1,
+        updatedAtEpochMs: Date.now(),
+        updatedByDeviceId: get().deviceId,
+      };
+      await adapter.saveActiveTimerState(nextTimer);
+      pushTimerIfConnected(nextTimer);
+    }
+
+    const sessionsToPatch = get().sessions.filter(
+      (s) =>
+        !s.deletedAt &&
+        s.chapter &&
+        s.chapter.trim().toLowerCase() === oldLower &&
+        normalizeChapterSubjectCode(s.subject).toLowerCase() === subLower,
+    );
+
+    set({
+      chapters: nextChapters,
+      activeTimer: nextTimer,
+    });
+
+    for (const s of sessionsToPatch) {
+      await get().editSavedSession(s.id, { chapter: cleanName });
+    }
+  },
+
+  async deleteChapter(id: string) {
+    const adapter = getPlatformAdapter();
+    await adapter.deleteChapter?.(id);
+    set((s) => ({
+      chapters: s.chapters.filter((c) => c.id !== id),
+    }));
+  },
+
+  async toggleChapterDone(id: string, done?: boolean) {
+    const state = get();
+    const existing = state.chapters.find((c) => c.id === id);
+    if (!existing) return null;
+
+    const nextDone = done !== undefined ? Boolean(done) : !existing.isDone;
+    const updated: ChapterItem = {
+      ...existing,
+      isDone: nextDone,
+      updatedAt: new Date().toISOString(),
+    };
+    const adapter = getPlatformAdapter();
+    await adapter.upsertChapter?.(updated);
+    set((s) => ({
+      chapters: s.chapters.map((c) => (c.id === id ? updated : c)),
+    }));
+    return nextDone;
+  },
+
+  async resolveOrCreateChapter(subject: string, rawChapterName: string) {
+    const canonicalSubject = normalizeChapterSubjectCode(subject);
+    const trimmed = (rawChapterName || '').trim();
+    if (!trimmed) return null;
+
+    const existing = matchChapterInSubject(
+      get().chapters,
+      canonicalSubject,
+      trimmed,
+    );
+    if (existing) return existing;
+
+    return get().addChapter(canonicalSubject, trimmed);
   },
 
   async setActiveVideoDuration(
@@ -856,6 +1144,10 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
         id,
         name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : 'Untitled Session',
         subject: typeof raw.subject === 'string' && raw.subject.trim() ? raw.subject.trim() : 'General',
+        chapter:
+          typeof raw.chapter === 'string' && raw.chapter.trim()
+            ? raw.chapter.trim()
+            : null,
         date: dateKey,
         startedAt: String(raw.startedAt ?? raw.started_at ?? nowIso),
         endedAt: String(raw.endedAt ?? raw.ended_at ?? nowIso),
@@ -898,6 +1190,45 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     return importedCount;
   },
 
+  async importChapters(rawChapters: unknown[]) {
+    if (!Array.isArray(rawChapters) || rawChapters.length === 0) return 0;
+    const adapter = getPlatformAdapter();
+    const nowIso = new Date().toISOString();
+    let importedCount = 0;
+
+    for (const item of rawChapters) {
+      if (!item || typeof item !== 'object') continue;
+      const raw = item as Record<string, any>;
+      const rawName = typeof raw.name === 'string' ? raw.name.trim() : '';
+      if (!rawName) continue;
+      const subject = normalizeChapterSubjectCode(
+        typeof raw.subject === 'string' ? raw.subject : 'General',
+      );
+      const chapter: ChapterItem = {
+        id:
+          typeof raw.id === 'string' && raw.id.trim()
+            ? raw.id.trim()
+            : buildDeterministicChapterId(subject, rawName),
+        subject,
+        name: rawName,
+        isDone: Boolean(raw.isDone ?? raw.is_done),
+        sortOrder: Number.isFinite(Number(raw.sortOrder ?? raw.sort_order))
+          ? Math.round(Number(raw.sortOrder ?? raw.sort_order))
+          : importedCount + 1,
+        createdAt: String(raw.createdAt ?? raw.created_at ?? nowIso),
+        updatedAt: String(raw.updatedAt ?? raw.updated_at ?? nowIso),
+      };
+      await adapter.upsertChapter?.(chapter);
+      importedCount += 1;
+    }
+
+    if (importedCount > 0 && adapter.getChapters) {
+      const nextChapters = await adapter.getChapters();
+      set({ chapters: nextChapters });
+    }
+    return importedCount;
+  },
+
   async setActiveTag(tag: string, nowMs: number = Date.now()) {
     const state = get();
     const timer = state.activeTimer;
@@ -913,10 +1244,27 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
             needle.includes(t.label.toLowerCase())),
       );
     const resolvedSubject = matched?.code || tag.trim() || 'General';
+    const subjectChanged =
+      normalizeChapterSubjectCode(resolvedSubject).toLowerCase() !==
+      normalizeChapterSubjectCode(timer.subject).toLowerCase();
+
+    let nextChapter: string | null =
+      typeof timer.chapter === 'string' && timer.chapter.trim()
+        ? timer.chapter.trim()
+        : null;
+    if (subjectChanged && nextChapter) {
+      const compatible = matchChapterInSubject(
+        state.chapters,
+        resolvedSubject,
+        nextChapter,
+      );
+      nextChapter = compatible ? compatible.name : null;
+    }
 
     const nextTimer: ActiveTimerState = {
       ...timer,
       subject: resolvedSubject,
+      chapter: nextChapter,
       version: timer.version + 1,
       updatedAtEpochMs: nowMs,
       updatedByDeviceId: state.deviceId,
@@ -977,10 +1325,19 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     if (timer.status === 'running') {
       if (lectureName !== undefined || explicitSubject !== undefined) {
         const nextSubject = explicitSubject ?? timer.subject;
+        const subjectChanged =
+          normalizeChapterSubjectCode(nextSubject).toLowerCase() !==
+          normalizeChapterSubjectCode(timer.subject).toLowerCase();
+        const nextChapter =
+          subjectChanged && timer.chapter
+            ? matchChapterInSubject(state.chapters, nextSubject, timer.chapter)
+                ?.name ?? null
+            : timer.chapter ?? null;
         const nextTimer: ActiveTimerState = {
           ...timer,
           lectureName: lectureName ?? timer.lectureName,
           subject: nextSubject,
+          chapter: nextChapter,
           version: timer.version + 1,
           updatedAtEpochMs: nowMs,
           updatedByDeviceId: state.deviceId,
@@ -997,11 +1354,20 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
 
     if (timer.status === 'paused') {
       const nextSubject = explicitSubject ?? timer.subject;
+      const subjectChanged =
+        normalizeChapterSubjectCode(nextSubject).toLowerCase() !==
+        normalizeChapterSubjectCode(timer.subject).toLowerCase();
+      const nextChapter =
+        subjectChanged && timer.chapter
+          ? matchChapterInSubject(state.chapters, nextSubject, timer.chapter)
+              ?.name ?? null
+          : timer.chapter ?? null;
       const nextTimer: ActiveTimerState = {
         ...timer,
         status: 'running',
         lectureName: lectureName ?? timer.lectureName,
         subject: nextSubject,
+        chapter: nextChapter,
         startedAtEpochMs: nowMs,
         version: timer.version + 1,
         updatedAtEpochMs: nowMs,
@@ -1021,11 +1387,22 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       (timer.subject && timer.subject !== 'General'
         ? timer.subject
         : state.settings.last_subject || 'General');
+    const subjectChangedFromTimer =
+      normalizeChapterSubjectCode(resolvedSubject).toLowerCase() !==
+      normalizeChapterSubjectCode(timer.subject).toLowerCase();
+    const preservedChapter =
+      typeof timer.chapter === 'string' && timer.chapter.trim()
+        ? subjectChangedFromTimer
+          ? matchChapterInSubject(state.chapters, resolvedSubject, timer.chapter)
+              ?.name ?? null
+          : timer.chapter.trim()
+        : null;
     const nextTimer: ActiveTimerState = {
       status: 'running',
       sessionId: uuidv4(),
       lectureName: lectureName ?? timer.lectureName,
       subject: resolvedSubject,
+      chapter: preservedChapter,
       note: timer.note,
       videoDurationSeconds: normalizeVideoDurationSeconds(
         timer.videoDurationSeconds,
@@ -1253,6 +1630,17 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       sessionId: uuidv4(),
       lectureName: nextLectureName,
       subject: resolvedSubject,
+      chapter:
+        typeof timer.chapter === 'string' && timer.chapter.trim()
+          ? normalizeChapterSubjectCode(resolvedSubject).toLowerCase() ===
+            normalizeChapterSubjectCode(timer.subject).toLowerCase()
+            ? timer.chapter.trim()
+            : matchChapterInSubject(
+                state.chapters,
+                resolvedSubject,
+                timer.chapter,
+              )?.name ?? null
+          : null,
       note: '',
       videoDurationSeconds: null,
       startedAtEpochMs: nowMs,
@@ -1454,6 +1842,10 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       sessionId: uuidv4(),
       lectureName: restoredTitle,
       subject: resolvedSubject,
+      chapter:
+        typeof target.chapter === 'string' && target.chapter.trim()
+          ? target.chapter.trim()
+          : null,
       note: target.note || '',
       videoDurationSeconds: normalizeVideoDurationSeconds(
         target.videoDurationSeconds,
@@ -1490,6 +1882,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     patch: {
       name?: string;
       subject?: string;
+      chapter?: string | null;
       note?: string;
       totalMs?: number;
       videoDurationSeconds?: number | null;
@@ -1504,6 +1897,12 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
 
     if (patch.name !== undefined) updatePatch.name = patch.name;
     if (patch.subject !== undefined) updatePatch.subject = patch.subject;
+    if (patch.chapter !== undefined) {
+      updatePatch.chapter =
+        typeof patch.chapter === 'string' && patch.chapter.trim()
+          ? patch.chapter.trim()
+          : null;
+    }
     if (patch.note !== undefined) updatePatch.note = patch.note;
     if (patch.videoDurationSeconds !== undefined) {
       updatePatch.videoDurationSeconds = normalizeVideoDurationSeconds(
@@ -2453,17 +2852,25 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
           (get().settings.voice_wake_word || 'timer').trim() || 'timer',
         getCommandContext: () => {
           const cur = get();
+          const activeSub =
+            cur.activeTimer.status === 'idle' &&
+            cur.activeTimer.subject === 'General'
+              ? cur.settings.last_subject || 'General'
+              : cur.activeTimer.subject || 'General';
           return {
             wakeStage: cur.voiceWakeStage,
             activeTimer: {
               status: cur.activeTimer.status,
               lectureName: cur.activeTimer.lectureName,
-              subject: cur.activeTimer.subject || 'General',
+              subject: activeSub,
               netMinutes: Math.round(
                 computeNetElapsedMs(cur.activeTimer) / 60_000,
               ),
             },
             tags: getActiveTagsFromSettings(cur.settings.custom_tags_json),
+            subjectChapters: getChaptersForSubject(cur.chapters, activeSub)
+              .slice(0, 20)
+              .map((c) => c.name),
             canUndoDiscard: Boolean(
               cur.lastDiscardUndo &&
                 Date.now() <= cur.lastDiscardUndo.expiresAtMs,

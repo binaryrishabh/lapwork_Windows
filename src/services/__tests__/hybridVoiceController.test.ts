@@ -1417,4 +1417,174 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
     useStudyStore.getState().clearDiscardUndo();
     useStudyStore.setState({ voiceStatus: 'off', voiceWakeStage: 'off' });
   });
+
+  test('v3.5.0 features: chapter voice intents (set_chapter, mark_chapter_done, chapter query_stats) & chained execution', async () => {
+    // 1. Parse Gemini actions: set_chapter (active, last_saved, clear null), mark_chapter_done, query_stats(chapter), and chained set_tag+set_chapter+start
+    expect(
+      parseGeminiVoiceActions(
+        '{"transcript":"chapter linear algebra kar do","actions":[{"intent":"set_chapter","chapter":"Linear Algebra","target":"active"}]}',
+        ALL_BUILTIN_TAGS,
+      ).actions,
+    ).toEqual([
+      {
+        type: 'set_chapter',
+        chapter: 'Linear Algebra',
+        target: 'active',
+        transcript: 'chapter linear algebra kar do',
+      },
+    ]);
+
+    expect(
+      parseGeminiVoiceActions(
+        '{"transcript":"pichle session ka chapter CPU Scheduling kar do","actions":[{"intent":"set_chapter","chapter":"CPU Scheduling","target":"last_saved"}]}',
+        ALL_BUILTIN_TAGS,
+      ).actions,
+    ).toEqual([
+      {
+        type: 'set_chapter',
+        chapter: 'CPU Scheduling',
+        target: 'last_saved',
+        transcript: 'pichle session ka chapter CPU Scheduling kar do',
+      },
+    ]);
+
+    expect(
+      parseGeminiVoiceActions(
+        '{"transcript":"chapter hata do","actions":[{"intent":"set_chapter","chapter":null,"target":"active"}]}',
+        ALL_BUILTIN_TAGS,
+      ).actions,
+    ).toEqual([
+      {
+        type: 'set_chapter',
+        chapter: null,
+        target: 'active',
+        transcript: 'chapter hata do',
+      },
+    ]);
+
+    const parsedChain = parseGeminiVoiceActions(
+      '{"transcript":"OS mein CPU Scheduling shuru karo","actions":[{"intent":"set_tag","tag":"OS"},{"intent":"set_chapter","chapter":"cpu scheduling","target":"active"},{"intent":"start","title":"","tag":null}]}',
+      ALL_BUILTIN_TAGS,
+    );
+    expect(parsedChain.actions).toEqual([
+      {
+        type: 'set_tag',
+        subject: 'OS',
+        transcript: 'OS mein CPU Scheduling shuru karo',
+      },
+      {
+        type: 'set_chapter',
+        chapter: 'cpu scheduling',
+        target: 'active',
+        transcript: 'OS mein CPU Scheduling shuru karo',
+      },
+      {
+        type: 'start',
+        lectureName: '',
+        transcript: 'OS mein CPU Scheduling shuru karo',
+      },
+    ]);
+
+    expect(
+      parseGeminiVoiceActions(
+        '{"transcript":"linear algebra done mark kar do","actions":[{"intent":"mark_chapter_done","chapter":"Linear Algebra","done":true}]}',
+        ALL_BUILTIN_TAGS,
+      ).actions,
+    ).toEqual([
+      {
+        type: 'mark_chapter_done',
+        chapter: 'Linear Algebra',
+        done: true,
+        transcript: 'linear algebra done mark kar do',
+      },
+    ]);
+
+    expect(
+      parseGeminiVoiceActions(
+        '{"transcript":"linear algebra undone kar do","actions":[{"intent":"mark_chapter_done","chapter":"Linear Algebra","done":false}]}',
+        ALL_BUILTIN_TAGS,
+      ).actions,
+    ).toEqual([
+      {
+        type: 'mark_chapter_done',
+        chapter: 'Linear Algebra',
+        done: false,
+        transcript: 'linear algebra undone kar do',
+      },
+    ]);
+
+    expect(
+      parseGeminiVoiceActions(
+        '{"transcript":"linear algebra mein kitne ghante lage","actions":[{"intent":"query_stats","scope":"chapter","chapter":"Linear Algebra"}]}',
+        ALL_BUILTIN_TAGS,
+      ).actions,
+    ).toEqual([
+      {
+        type: 'query_stats',
+        scope: 'chapter',
+        chapter: 'Linear Algebra',
+        transcript: 'linear algebra mein kitne ghante lage',
+      },
+    ]);
+
+    // 2. Store end-to-end execution of chained set_tag + set_chapter + start, mark_chapter_done, and query_stats(chapter)
+    setPlatformAdapter(webFallbackAdapter);
+    await useStudyStore.getState().hydrate();
+    await useStudyStore.getState().resetTimer();
+    await useStudyStore.getState().setSetting('voice_tts_enabled', 'false');
+    useStudyStore.setState({ voiceStatus: 'listening', voiceWakeStage: 'awake' });
+
+    const t0 = Date.now() - 400_000;
+    const execChain = await useStudyStore
+      .getState()
+      .processParsedVoiceCommands(parsedChain.actions, parsedChain.transcript, {
+        ignoreEchoSuppression: true,
+        nowMs: t0,
+      });
+    expect(execChain.result.executed).toBe(true);
+    expect(useStudyStore.getState().activeTimer.status).toBe('running');
+    expect(useStudyStore.getState().activeTimer.subject).toBe('OS');
+    expect(useStudyStore.getState().activeTimer.chapter).toBe('CPU Scheduling');
+
+    // Add 15m and query active chapter stats
+    await useStudyStore.getState().adjustActiveTimerByMs(15 * 60_000, t0);
+    const statRes = await executeVoiceCommand(
+      { type: 'query_stats', scope: 'chapter', chapter: null },
+      useStudyStore.getState(),
+      { ttsEnabled: false, ignoreEchoSuppression: true, nowMs: t0 },
+    );
+    expect(statRes.executed).toBe(true);
+    expect(statRes.feedbackText).toContain('CPU Scheduling');
+    expect(statRes.toastMessage).toContain('15m');
+
+    // Mark active chapter done + undone
+    const doneRes = await executeVoiceCommand(
+      { type: 'mark_chapter_done', chapter: null, done: true },
+      useStudyStore.getState(),
+      { ttsEnabled: false, ignoreEchoSuppression: true, nowMs: t0 },
+    );
+    expect(doneRes.executed).toBe(true);
+    const cpuChap = useStudyStore
+      .getState()
+      .chapters.find((c) => c.subject === 'OS' && c.name === 'CPU Scheduling');
+    expect(cpuChap?.isDone).toBe(true);
+
+    const undoneRes = await executeVoiceCommand(
+      { type: 'mark_chapter_done', chapter: 'CPU Scheduling', done: false },
+      useStudyStore.getState(),
+      { ttsEnabled: false, ignoreEchoSuppression: true, nowMs: t0 },
+    );
+    expect(undoneRes.executed).toBe(true);
+    expect(
+      useStudyStore
+        .getState()
+        .chapters.find((c) => c.id === cpuChap?.id)?.isDone,
+    ).toBe(false);
+
+    // Cleanup cleanly
+    await useStudyStore.getState().resetTimer();
+    await useStudyStore.getState().setSetting('last_subject', 'General');
+    useStudyStore.getState().clearDiscardUndo();
+    useStudyStore.setState({ voiceStatus: 'off', voiceWakeStage: 'off' });
+  });
 });

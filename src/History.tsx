@@ -64,7 +64,7 @@ function History() {
         return false;
       }
       if (q) {
-        const hay = `${s.name} ${s.note} ${s.subject}`.toLowerCase();
+        const hay = `${s.name} ${s.note} ${s.subject} ${s.chapter || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;

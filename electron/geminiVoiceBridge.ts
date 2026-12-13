@@ -47,6 +47,7 @@ export interface GeminiInterpretRequest {
     netMinutes: number;
   };
   tags: Array<{ code: string; label: string }>;
+  subjectChapters?: string[];
   canUndoDiscard?: boolean;
 }
 
@@ -455,16 +456,22 @@ function buildGeminiVoicePrompt(req: GeminiInterpretRequest): string {
     .map((t) => `${t.code} (${t.label})`)
     .join(", ");
 
+  const chaptersLine =
+    Array.isArray(req.subjectChapters) && req.subjectChapters.length > 0
+      ? `Active subject (${req.activeTimer.subject || "General"}) chapters: ${req.subjectChapters.slice(0, 20).join(", ")}.`
+      : "";
+
   const undoLine = req.canUndoDiscard
     ? "A recent discard can currently be undone with undo_discard if the user says undo / wapas lao / restore."
     : "";
 
   return [
     "You are the strict, app-wide voice intent router for Lapwork, a desktop & mobile focus studio.",
-    "The user may speak English, Hindi, or Hinglish naturally (including phonetic slips like 'स्टार्टस' -> analytics, 'टॉपिक' -> topic/tag, 'लेक्चर' -> Lecture).",
+    "The user may speak English, Hindi, or Hinglish naturally (including phonetic slips like 'स्टार्टस' -> analytics, 'टॉपिक' -> topic/tag, 'लेक्चर' -> Lecture, 'लीनियर अलजेब्रा' -> Linear Algebra).",
     `Wake word: "${req.wakeWord}". Current voice stage: "${req.wakeStage}".`,
     `Current timer state: status="${req.activeTimer.status}", currentTitle="${req.activeTimer.lectureName}", currentTag="${req.activeTimer.subject}", netMinutes=${req.activeTimer.netMinutes}.`,
     `Available tag codes: ${tagList || "General (General)"}.`,
+    chaptersLine,
     undoLine,
     "",
     "CRITICAL WAKE-WORD RULE:",
@@ -500,6 +507,8 @@ function buildGeminiVoicePrompt(req: GeminiInterpretRequest): string {
     '- "save": save and finish current session.',
     '- "next": save current session and start next (optional `title` and `tag`).',
     '- "set_tag": change active Topic/Subject dropdown ONLY (`tag` matched strictly from Available tag codes).',
+    '- "set_chapter": assign or clear Chapter (`chapter`: clean name in English matching Active subject chapters when close or `null` to clear, optional `subject`: tag code if also mentioned, `target`: "active"|"last_saved"). Examples: "चैप्टर लीनियर अलजेब्रा कर दो" -> `{"intent":"set_chapter","chapter":"Linear Algebra","target":"active"}`; "पिछले सेशन का चैप्टर CPU Scheduling कर दो" -> `{"intent":"set_chapter","chapter":"CPU Scheduling","target":"last_saved"}`; "चैप्टर हटा दो" -> `{"intent":"set_chapter","chapter":null,"target":"active"}`. Chainable: "OS में CPU Scheduling शुरू करो" -> `[{"intent":"set_tag","tag":"OS"},{"intent":"set_chapter","chapter":"CPU Scheduling","target":"active"},{"intent":"start","title":"","tag":null}]`.',
+    '- "mark_chapter_done": toggle completion check (`chapter`?: clean name or `null` for active chapter, `subject`?: tag code or `null`, `done`: boolean). Examples: "लीनियर अलजेब्रा डन मार्क कर दो" -> `{"intent":"mark_chapter_done","chapter":"Linear Algebra","done":true}`; "ये चैप्टर पूरा हो गया" -> `{"intent":"mark_chapter_done","chapter":null,"done":true}`; "लीनियर अलजेब्रा अनडन कर दो" -> `{"intent":"mark_chapter_done","chapter":"Linear Algebra","done":false}`.',
     '- "rename": change active session title ONLY (cleaned `title`, `tag: null` unless explicitly spoken).',
     '- "set_video_length": log or clear lecture video duration (`durationSeconds`: integer seconds or `null` to clear, `target`: "active"|"last_saved"). Examples: "इस लेक्चर की वीडियो लेंथ 1 घंटा 45 मिनट डाल दो" -> `{"intent":"set_video_length","durationSeconds":6300,"target":"active"}`; "वीडियो लेंथ 90 मिनट कर दो" -> `5400`; "ये वीडियो 2 घंटे 10 मिनट की है" -> `7800`; "पिछले लेक्चर की वीडियो लेंथ 1 घंटा 20 मिनट कर दो" -> `{"intent":"set_video_length","durationSeconds":4800,"target":"last_saved"}`; "वीडियो लेंथ हटा दो" -> `{"intent":"set_video_length","durationSeconds":null,"target":"active"}`. Chainable with start/rename/set_tag!',
     '- "discard": discard/delete active running or paused session ("delete", "delete the session", "discard", "isko delete kar do", "hata do").',
@@ -507,7 +516,7 @@ function buildGeminiVoicePrompt(req: GeminiInterpretRequest): string {
     '- "navigate": open screen/tab (`target`: "focus"|"history"|"analytics"|"settings", optional `settingsTab`: "general"|"voice"|"guard"|"sync"|"updates"). E.g. "स्टार्टस / स्टैट्स ओपन करो" -> target:"analytics"; "वॉइस सेटिंग्स खोलो" -> target:"settings", settingsTab:"voice".',
     '- "set_theme": switch appearance (`theme`: "dark"|"light"|"toggle"). E.g. "डार्क मोड से लाइट मोड कर दो" -> theme:"light".',
     '- "app_action": global action (`action`: "sync_now"|"open_mini_window"|"close_mini_window"|"toggle_mini_window"|"camera_guard_on"|"camera_guard_off"|"mute_tts"|"unmute_tts"). E.g. "mini window kholo" / "मिनी विंडो खोलो" -> "open_mini_window"; "mini window band karo" / "main window kholo" / "बड़ी विंडो खोलो" -> "close_mini_window".',
-    '- "query_stats": speak live stats without leaving screen (`scope`: "today"|"week"|"streak"|"active"). E.g. "आज कितनी पढ़ाई हुई?" -> scope:"today"; "मेरी स्ट्रीक कितनी है?" -> scope:"streak"; "अभी कितना टाइम हो गया?" -> scope:"active".',
+    '- "query_stats": speak live stats without leaving screen (`scope`: "today"|"week"|"streak"|"active"|"chapter", optional `chapter`: string | null). E.g. "आज कितनी पढ़ाई हुई?" -> scope:"today"; "मेरी स्ट्रीक कितनी है?" -> scope:"streak"; "अभी कितना टाइम हो गया?" -> scope:"active"; "लीनियर अलजेब्रा में कितने घंटे लगे?" -> `{"intent":"query_stats","scope":"chapter","chapter":"Linear Algebra"}`; "इस चैप्टर में कितना टाइम हो गया?" -> `{"intent":"query_stats","scope":"chapter","chapter":null}`.',
     '- "open_window": restore/maximize main desktop window.',
     '- "hide_window": hide/minimize app to System Tray.',
     '- "sleep_voice": return voice assistant to Standby.',

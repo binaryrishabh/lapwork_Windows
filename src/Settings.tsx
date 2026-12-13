@@ -86,6 +86,7 @@ function buildSessionsCsv(sessions: StudySession[]): string {
   const header = [
     'Date',
     'Tag',
+    'Chapter',
     'Session',
     'StartedAt',
     'EndedAt',
@@ -111,6 +112,7 @@ function buildSessionsCsv(sessions: StudySession[]): string {
       return [
         escapeCsvCell(s.date),
         escapeCsvCell(s.subject || 'General'),
+        escapeCsvCell(s.chapter || ''),
         escapeCsvCell(s.name),
         escapeCsvCell(s.startedAt || ''),
         escapeCsvCell(s.endedAt || ''),
@@ -171,7 +173,9 @@ function Settings() {
   const voiceError = useStudyStore((s) => s.voiceError);
 
   const setSetting = useStudyStore((s) => s.setSetting);
+  const chapters = useStudyStore((s) => s.chapters);
   const importSessions = useStudyStore((s) => s.importSessions);
+  const importChapters = useStudyStore((s) => s.importChapters);
   const testSheetsConnection = useStudyStore((s) => s.testSheetsConnection);
   const syncDateToSheetsNow = useStudyStore((s) => s.syncDateToSheetsNow);
   const syncRecentDaysToSheets = useStudyStore((s) => s.syncRecentDaysToSheets);
@@ -1196,12 +1200,21 @@ function Settings() {
   const handleExportJson = () => {
     const dateKey = getLocalDateKey();
     const active = sessions.filter((s) => !s.deletedAt);
+    const payload = {
+      version: 2,
+      exportedAt: new Date().toISOString(),
+      sessions: active,
+      chapters,
+    };
     downloadBlobFile(
       `lapwork-sessions-${dateKey}.json`,
-      JSON.stringify(active, null, 2),
+      JSON.stringify(payload, null, 2),
       'application/json;charset=utf-8',
     );
-    showToast(`Exported ${active.length} sessions to JSON`, 'success');
+    showToast(
+      `Exported ${active.length} sessions & ${chapters.length} chapters to JSON`,
+      'success',
+    );
   };
 
   const handleExportCsv = () => {
@@ -1236,7 +1249,15 @@ function Settings() {
         return;
       }
       const imported = await importSessions(list);
-      showToast(`Imported ${imported} session${imported === 1 ? '' : 's'}`, 'success');
+      const importedChapCount = Array.isArray(parsed?.chapters)
+        ? await importChapters(parsed.chapters)
+        : 0;
+      showToast(
+        importedChapCount > 0
+          ? `Imported ${imported} session${imported === 1 ? '' : 's'} & ${importedChapCount} chapters`
+          : `Imported ${imported} session${imported === 1 ? '' : 's'}`,
+        'success',
+      );
     } catch {
       showToast('Could not parse JSON backup file', 'error');
     }

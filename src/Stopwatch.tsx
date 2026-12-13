@@ -26,6 +26,7 @@ import { formatVideoLength, parseVideoLengthInput } from './utils/videoLength';
 import { triggerAndroidHaptic } from './services/androidBridge';
 import FocusRing from './Components/FocusRing';
 import SubjectPicker from './Components/SubjectPicker';
+import ChapterPicker from './Components/ChapterPicker';
 import SessionRowCard from './Components/SessionRowCard';
 import VoiceMicMeter from './Components/VoiceMicMeter';
 import { showToast } from './Components/Toast';
@@ -74,6 +75,7 @@ function Stopwatch() {
   );
 
   const setLectureMeta = useStudyStore((s) => s.setLectureMeta);
+  const setActiveChapter = useStudyStore((s) => s.setActiveChapter);
   const setActiveVideoDuration = useStudyStore((s) => s.setActiveVideoDuration);
   const setSetting = useStudyStore((s) => s.setSetting);
   const start = useStudyStore((s) => s.start);
@@ -855,6 +857,12 @@ function Stopwatch() {
             <SubjectPicker
               value={selectedSubject}
               onChange={(code) => void handleSubjectChange(code)}
+            />
+
+            <ChapterPicker
+              subject={selectedSubject}
+              value={activeTimer.chapter ?? null}
+              onChange={(ch) => void setActiveChapter(ch)}
             />
 
               <input

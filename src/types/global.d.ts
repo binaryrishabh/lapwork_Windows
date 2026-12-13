@@ -2,6 +2,7 @@
 
 import type {
   ActiveTimerState,
+  ChapterItem,
   SessionUpdatePatch,
   StudySession,
 } from './study';
@@ -79,6 +80,7 @@ export interface GeminiInterpretRequestPayload {
     netMinutes: number;
   };
   tags: Array<{ code: string; label: string }>;
+  subjectChapters?: string[];
   canUndoDiscard?: boolean;
 }
 
@@ -163,6 +165,10 @@ export interface ElectronAPI {
   markSessionsSynced: (ids: string[]) => Promise<IpcResult>;
   getSettings: () => Promise<Record<string, string>>;
   setSetting: (key: string, value: string) => Promise<IpcResult>;
+  getChapters: () => Promise<ChapterItem[]>;
+  upsertChapter: (chapter: ChapterItem) => Promise<IpcResult>;
+  saveChaptersBulk: (chapters: ChapterItem[]) => Promise<IpcResult>;
+  deleteChapter: (id: string) => Promise<IpcResult>;
   getTimerState: () => Promise<ActiveTimerState | null>;
   saveTimerState: (payload: ActiveTimerState) => Promise<IpcResult>;
 

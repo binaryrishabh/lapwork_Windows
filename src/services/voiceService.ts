@@ -7,10 +7,15 @@ import {
 import { getLocalDateKey, type StudyTag } from '../types/study';
 import { formatMs } from '../utils/formatTime';
 import {
+  computeSingleChapterStats,
   computeStudyStreaks,
   extractDateKey,
   shiftLocalDateKey,
 } from '../utils/studyMetrics';
+import {
+  matchChapterAcrossCatalog,
+  normalizeChapterSubjectCode,
+} from '../utils/gateChapters';
 import type { VoiceModelProgressPayload } from '../types/global';
 import { getLapworkVoicePlugin, isAndroidNative } from './androidBridge';
 import {
@@ -76,6 +81,7 @@ export interface VoiceController {
           netMinutes: number;
         };
         tags: StudyTag[];
+        subjectChapters?: string[];
         canUndoDiscard: boolean;
       };
       onHybridNotify?: (
@@ -101,11 +107,17 @@ export type VoiceCommandStoreSlice = Pick<
   StudyStoreState,
   | 'activeTimer'
   | 'sessions'
+  | 'chapters'
   | 'settings'
   | 'start'
   | 'pause'
   | 'resume'
   | 'setActiveTag'
+  | 'setActiveChapter'
+  | 'setLastSavedChapter'
+  | 'addChapter'
+  | 'toggleChapterDone'
+  | 'resolveOrCreateChapter'
   | 'renameActiveSession'
   | 'setActiveVideoDuration'
   | 'setLastSavedVideoDuration'
@@ -522,6 +534,120 @@ export async function executeVoiceCommand(
       break;
     }
 
+    case 'set_chapter': {
+      if (command.target === 'last_saved') {
+        const updated = await store.setLastSavedChapter(command.chapter);
+        if (!updated) {
+          result = {
+            executed: false,
+            feedbackText: 'No saved session found',
+            toastMessage: 'No saved session to update',
+            tone: 'warning',
+          };
+        } else if (updated.chapter) {
+          result = {
+            executed: true,
+            feedbackText: `Last session chapter set to ${updated.chapter}`,
+            toastMessage: `Last chapter: "${updated.chapter}"`,
+            tone: 'info',
+          };
+        } else {
+          result = {
+            executed: true,
+            feedbackText: 'Cleared last session chapter',
+            toastMessage: 'Cleared last session chapter',
+            tone: 'info',
+          };
+        }
+      } else {
+        let activeSub =
+          store.activeTimer.status === 'idle' &&
+          store.activeTimer.subject === 'General'
+            ? store.settings.last_subject || 'General'
+            : store.activeTimer.subject || 'General';
+        if (command.subject) {
+          activeSub = await store.setActiveTag(command.subject, nowMs);
+        }
+        if (command.chapter === null) {
+          await store.setActiveChapter(null, nowMs);
+          result = {
+            executed: true,
+            feedbackText: 'Cleared chapter',
+            toastMessage: 'Cleared active chapter',
+            tone: 'info',
+          };
+        } else {
+          const item = await store.resolveOrCreateChapter(
+            activeSub,
+            command.chapter,
+          );
+          const resolvedName = item?.name || command.chapter;
+          await store.setActiveChapter(resolvedName, nowMs);
+          result = {
+            executed: true,
+            feedbackText: `Chapter set to ${resolvedName}`,
+            toastMessage: `Chapter: "${resolvedName}"`,
+            tone: 'info',
+          };
+        }
+      }
+      break;
+    }
+
+    case 'mark_chapter_done': {
+      const activeSub =
+        command.subject ||
+        (store.activeTimer.status === 'idle' &&
+        store.activeTimer.subject === 'General'
+          ? store.settings.last_subject || 'General'
+          : store.activeTimer.subject || 'General');
+      const queryChapter = (
+        command.chapter ||
+        store.activeTimer.chapter ||
+        ''
+      ).trim();
+
+      if (!queryChapter) {
+        result = {
+          executed: false,
+          feedbackText: 'Select or say the chapter name first',
+          toastMessage: 'No chapter specified',
+          tone: 'warning',
+        };
+        break;
+      }
+
+      let targetItem = command.subject
+        ? await store.resolveOrCreateChapter(activeSub, queryChapter)
+        : matchChapterAcrossCatalog(store.chapters, activeSub, queryChapter);
+      if (!targetItem) {
+        targetItem = await store.resolveOrCreateChapter(activeSub, queryChapter);
+      }
+
+      if (!targetItem) {
+        result = {
+          executed: false,
+          feedbackText: 'Could not find chapter',
+          toastMessage: 'Could not find chapter',
+          tone: 'warning',
+        };
+        break;
+      }
+
+      await store.toggleChapterDone(targetItem.id, command.done);
+      result = {
+        executed: true,
+        feedbackText: command.done
+          ? `Marked ${targetItem.name} as done`
+          : `Marked ${targetItem.name} as not done`,
+        toastMessage: command.done
+          ? `✓ ${targetItem.name} marked done`
+          : `Unmarked ${targetItem.name}`,
+        tone: 'success',
+      };
+      break;
+    }
+
     case 'rename': {
       const updated = await store.renameActiveSession(
         command.lectureName,
@@ -849,6 +975,54 @@ export async function executeVoiceCommand(
           toastMessage: `Streak: ${streaks.currentStreak}d (Best ${streaks.longestStreak}d)`,
           tone: 'info',
         };
+      } else if (command.scope === 'chapter') {
+        const activeSub =
+          store.activeTimer.status === 'idle' &&
+          store.activeTimer.subject === 'General'
+            ? store.settings.last_subject || 'General'
+            : store.activeTimer.subject || 'General';
+        const queryChap = (
+          command.chapter ||
+          store.activeTimer.chapter ||
+          ''
+        ).trim();
+        if (!queryChap) {
+          result = {
+            executed: false,
+            feedbackText: 'No chapter selected',
+            toastMessage: 'Select or name a chapter first',
+            tone: 'warning',
+          };
+          break;
+        }
+        const matchedCat = matchChapterAcrossCatalog(
+          store.chapters,
+          activeSub,
+          queryChap,
+        );
+        const resolvedName = matchedCat?.name || queryChap;
+        const resolvedSub = matchedCat
+          ? normalizeChapterSubjectCode(matchedCat.subject)
+          : null;
+        const stats = computeSingleChapterStats(
+          store.sessions,
+          store.chapters,
+          resolvedName,
+          resolvedSub,
+          store.activeTimer,
+          nowMs,
+        );
+        const speechDur = formatDurationForSpeech(stats.totalStudyMs);
+        const formattedDur = formatMs(stats.totalStudyMs, true);
+        result = {
+          executed: true,
+          feedbackText:
+            stats.sessionCount === 0
+              ? `No sessions logged on ${stats.chapterName} yet`
+              : `${stats.chapterName} has ${speechDur} across ${stats.sessionCount} session${stats.sessionCount === 1 ? '' : 's'}`,
+          toastMessage: `${stats.chapterName}: ${formattedDur} (${stats.sessionCount} session${stats.sessionCount === 1 ? '' : 's'})`,
+          tone: 'info',
+        };
       } else {
         const speechElapsed = formatDurationForSpeech(activeNetMs);
         const label = store.activeTimer.lectureName || store.activeTimer.subject || 'Session';
@@ -908,6 +1082,9 @@ export async function executeVoiceCommand(
       command.type === 'subtract' ||
       command.type === 'add' ||
       command.type === 'set_tag' ||
+      command.type === 'set_chapter' ||
+      command.type === 'mark_chapter_done' ||
+      command.type === 'set_video_length' ||
       command.type === 'rename' ||
       command.type === 'discard' ||
       command.type === 'undo_discard' ||
@@ -1033,6 +1210,7 @@ class ElectronHybridSpeechController implements VoiceController {
           netMinutes: number;
         };
         tags: StudyTag[];
+        subjectChapters?: string[];
         canUndoDiscard: boolean;
       };
       onHybridNotify?: (

@@ -31,6 +31,11 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.invoke("db:mark-sessions-synced", ids),
   getSettings: () => ipcRenderer.invoke("settings:get-all"),
   setSetting: (key, value) => ipcRenderer.invoke("settings:set", key, value),
+  getChapters: () => ipcRenderer.invoke("chapters:get-all"),
+  upsertChapter: (chapter) => ipcRenderer.invoke("chapters:upsert", chapter),
+  saveChaptersBulk: (chapters) =>
+    ipcRenderer.invoke("chapters:save-bulk", chapters),
+  deleteChapter: (id) => ipcRenderer.invoke("chapters:delete", id),
   getTimerState: () => ipcRenderer.invoke("timer-state:get"),
   saveTimerState: (payload) => ipcRenderer.invoke("timer-state:save", payload),
 

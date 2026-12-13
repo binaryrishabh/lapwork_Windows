@@ -146,6 +146,7 @@ function normalizeStatsScope(raw: unknown): VoiceStatsScope {
   if (clean === 'week' || clean === 'weekly') return 'week';
   if (clean === 'streak') return 'streak';
   if (clean === 'active' || clean === 'current') return 'active';
+  if (clean === 'chapter' || clean === 'topic_hours') return 'chapter';
   return 'today';
 }
 
@@ -293,6 +294,41 @@ function parseSingleActionObject(
         subject: resolvedTag,
       });
     }
+    case 'set_chapter': {
+      const target: 'active' | 'last_saved' =
+        obj.target === 'last_saved' || obj.target === 'last'
+          ? 'last_saved'
+          : 'active';
+      const rawChap = obj.chapter;
+      const chapter =
+        rawChap === null || rawChap === 'null'
+          ? null
+          : typeof rawChap === 'string' && rawChap.trim()
+            ? rawChap.trim()
+            : null;
+      return attachTranscript({
+        type: 'set_chapter',
+        chapter,
+        ...(subject ? { subject } : {}),
+        target,
+      });
+    }
+    case 'mark_chapter_done': {
+      const rawChap = obj.chapter;
+      const chapter =
+        rawChap === null || rawChap === 'null'
+          ? null
+          : typeof rawChap === 'string' && rawChap.trim()
+            ? rawChap.trim()
+            : null;
+      const done = obj.done === undefined ? true : Boolean(obj.done);
+      return attachTranscript({
+        type: 'mark_chapter_done',
+        chapter,
+        ...(subject ? { subject } : {}),
+        done,
+      });
+    }
     case 'rename':
       if (!lectureName && !subject) {
         return {
@@ -418,7 +454,16 @@ function parseSingleActionObject(
     }
     case 'query_stats': {
       const scope = normalizeStatsScope(obj.scope);
-      return attachTranscript({ type: 'query_stats', scope });
+      const rawChap = obj.chapter;
+      const chapter =
+        typeof rawChap === 'string' && rawChap.trim()
+          ? rawChap.trim()
+          : null;
+      return attachTranscript({
+        type: 'query_stats',
+        scope,
+        ...(scope === 'chapter' ? { chapter } : {}),
+      });
     }
     case 'open_window':
       return attachTranscript({ type: 'open_window' });
@@ -536,6 +581,7 @@ export async function interpretWithGeminiBridge(params: {
     netMinutes: number;
   };
   tags: Array<{ code: string; label: string }>;
+  subjectChapters?: string[];
   canUndoDiscard?: boolean;
 }) {
   if (
@@ -555,6 +601,7 @@ export async function interpretWithGeminiBridge(params: {
     wakeStage: params.wakeStage,
     activeTimer: params.activeTimer,
     tags: params.tags,
+    subjectChapters: params.subjectChapters,
     canUndoDiscard: params.canUndoDiscard,
   });
 

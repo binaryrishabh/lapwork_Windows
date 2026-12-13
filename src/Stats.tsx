@@ -6,12 +6,25 @@ import {
 } from './store/useStudyStore';
 import { getLocalDateKey, type StudySession } from './types/study';
 import { formatFullDate, formatMs } from './utils/formatTime';
-import { computeStudyStreaks, extractDateKey } from './utils/studyMetrics';
+import {
+  computeStudyStreaks,
+  computeSubjectChapterStats,
+  extractDateKey,
+} from './utils/studyMetrics';
 import { getActiveTagsFromSettings, getSubjectMeta } from './utils/subjects';
 import { formatVideoLength } from './utils/videoLength';
 import StatsCards, { type AnalyticsSummary } from './Components/StatsCards';
 import TimeChart, { type ChartBarPoint } from './Components/TimeChart';
-import { IconVideo } from './Components/icons';
+import { showToast } from './Components/Toast';
+import {
+  IconCheck,
+  IconChevronDown,
+  IconEdit,
+  IconPlus,
+  IconTrash,
+  IconVideo,
+  IconX,
+} from './Components/icons';
 
 type AnalyticsPeriod = 'week' | 'month' | 'year';
 
@@ -32,8 +45,62 @@ const MONTH_NAMES = [
 
 function Stats() {
   const sessions = useStudyStore((s) => s.sessions);
+  const chapters = useStudyStore((s) => s.chapters);
   const settings = useStudyStore((s) => s.settings);
+  const toggleChapterDone = useStudyStore((s) => s.toggleChapterDone);
+  const addChapter = useStudyStore((s) => s.addChapter);
+  const renameChapter = useStudyStore((s) => s.renameChapter);
+  const deleteChapter = useStudyStore((s) => s.deleteChapter);
   const [period, setPeriod] = useState<AnalyticsPeriod>('week');
+  const [expandedSubjects, setExpandedSubjects] = useState<Record<string, boolean>>({});
+  const [newChapterDrafts, setNewChapterDrafts] = useState<Record<string, string>>({});
+  const [editingChapterId, setEditingChapterId] = useState<string | null>(null);
+  const [editingChapterName, setEditingChapterName] = useState('');
+
+  const chapterGroups = useMemo(
+    () => computeSubjectChapterStats(sessions, chapters, settings.custom_tags_json),
+    [sessions, chapters, settings.custom_tags_json],
+  );
+
+  const toggleSubjectExpanded = (subject: string) => {
+    setExpandedSubjects((prev) => ({
+      ...prev,
+      [subject]: !prev[subject],
+    }));
+  };
+
+  const handleToggleChapterDoneClick = async (
+    chapterId: string | null,
+    subject: string,
+    name: string,
+  ) => {
+    if (chapterId) {
+      await toggleChapterDone(chapterId);
+      return;
+    }
+    const created = await addChapter(subject, name);
+    if (created) {
+      await toggleChapterDone(created.id, true);
+    }
+  };
+
+  const handleAddChapterSubmit = async (subject: string) => {
+    const draft = (newChapterDrafts[subject] || '').trim();
+    if (!draft) return;
+    const created = await addChapter(subject, draft);
+    setNewChapterDrafts((prev) => ({ ...prev, [subject]: '' }));
+    if (created) {
+      showToast(`Added "${created.name}" to ${subject}`, 'success');
+    }
+  };
+
+  const handleSaveChapterRename = async (id: string) => {
+    const clean = editingChapterName.trim();
+    setEditingChapterId(null);
+    if (!clean) return;
+    await renameChapter(id, clean);
+    showToast('Chapter renamed', 'success');
+  };
 
   const weekdayGoalHours =
     Number(settings.weekday_goal_hours ?? DEFAULT_WEEKDAY_GOAL_HOURS) ||
@@ -348,6 +415,228 @@ function Stats() {
           )}
         </section>
       </div>
+
+      {/* Collapsible Subject -> Chapter Hours Breakdown */}
+      {chapterGroups.length > 0 && (
+        <section className="surface-card chapter-progress-card">
+          <div className="time-chart-header" style={{ marginBottom: 4 }}>
+            <div>
+              <h3 className="card-heading">Subject → Chapter Hours</h3>
+              <p className="card-subheading">
+                Cumulative hours logged per chapter and optional completion check
+              </p>
+            </div>
+          </div>
+
+          <div className="chapter-accordion-list">
+            {chapterGroups.map((group, idx) => {
+              const isExpanded =
+                expandedSubjects[group.subject] !== undefined
+                  ? expandedSubjects[group.subject]
+                  : idx === 0 && group.totalStudyMs > 0;
+
+              return (
+                <div key={group.subject} className="chapter-subject-group">
+                  <button
+                    type="button"
+                    className="chapter-subject-header"
+                    aria-expanded={isExpanded}
+                    onClick={() => toggleSubjectExpanded(group.subject)}
+                  >
+                    <div className="chapter-subject-left">
+                      <span
+                        className="subject-pill"
+                        data-subject={group.meta.colorToken}
+                      >
+                        <span className="subject-dot" />
+                        {group.meta.code}
+                      </span>
+                      <span className="chapter-subject-title">
+                        {group.meta.label}
+                      </span>
+                    </div>
+
+                    <div className="chapter-subject-right mono">
+                      {group.totalChaptersCount > 0 && (
+                        <span>
+                          {group.doneCount}/{group.totalChaptersCount} done
+                        </span>
+                      )}
+                      <strong>{formatMs(group.totalStudyMs, true)}</strong>
+                      <IconChevronDown
+                        size={14}
+                        className={`chapter-subject-chevron ${isExpanded ? 'open' : ''}`}
+                      />
+                    </div>
+                  </button>
+
+                  {isExpanded && (
+                    <div className="chapter-rows-body">
+                      {group.chapters.map((row) => (
+                        <div key={row.key} className="chapter-stat-row">
+                          <div className="chapter-stat-left">
+                            {!row.isUnassigned ? (
+                              <button
+                                type="button"
+                                className={`chapter-done-check ${row.isDone ? 'checked' : ''}`}
+                                aria-label={
+                                  row.isDone
+                                    ? `Mark ${row.name} not done`
+                                    : `Mark ${row.name} done`
+                                }
+                                title={row.isDone ? 'Done' : 'Mark Done'}
+                                onClick={() =>
+                                  void handleToggleChapterDoneClick(
+                                    row.chapterId,
+                                    row.subject,
+                                    row.name,
+                                  )
+                                }
+                              >
+                                <IconCheck size={11} />
+                              </button>
+                            ) : (
+                              <span
+                                className="chapter-done-check disabled"
+                                aria-hidden="true"
+                              />
+                            )}
+
+                            {editingChapterId &&
+                            editingChapterId === row.chapterId ? (
+                              <form
+                                className="chapter-inline-edit"
+                                onSubmit={(e) => {
+                                  e.preventDefault();
+                                  void handleSaveChapterRename(row.chapterId!);
+                                }}
+                              >
+                                <input
+                                  type="text"
+                                  className="input-field input-sm"
+                                  value={editingChapterName}
+                                  onChange={(e) =>
+                                    setEditingChapterName(e.target.value)
+                                  }
+                                  autoFocus
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Escape') {
+                                      setEditingChapterId(null);
+                                    }
+                                  }}
+                                />
+                                <button
+                                  type="submit"
+                                  className="icon-btn"
+                                  title="Save chapter name"
+                                >
+                                  <IconCheck size={13} />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="icon-btn"
+                                  title="Cancel"
+                                  onClick={() => setEditingChapterId(null)}
+                                >
+                                  <IconX size={13} />
+                                </button>
+                              </form>
+                            ) : (
+                              <span
+                                className={`chapter-row-name ${
+                                  row.isDone ? 'is-done' : ''
+                                } ${row.isUnassigned ? 'is-unassigned' : ''}`}
+                                title={row.name}
+                              >
+                                {row.name}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="chapter-row-right">
+                            {!row.isUnassigned &&
+                              row.chapterId &&
+                              editingChapterId !== row.chapterId && (
+                                <div className="chapter-row-actions">
+                                  <button
+                                    type="button"
+                                    className="icon-btn"
+                                    title="Rename chapter"
+                                    onClick={() => {
+                                      setEditingChapterId(row.chapterId);
+                                      setEditingChapterName(row.name);
+                                    }}
+                                  >
+                                    <IconEdit size={12} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="icon-btn danger"
+                                    title="Remove chapter from catalog"
+                                    onClick={() => {
+                                      void deleteChapter(row.chapterId!);
+                                      showToast(
+                                        `Removed "${row.name}" from ${group.subject}`,
+                                        'info',
+                                      );
+                                    }}
+                                  >
+                                    <IconTrash size={12} />
+                                  </button>
+                                </div>
+                              )}
+
+                            <span className="chapter-row-meta mono">
+                              {row.sessionCount} session
+                              {row.sessionCount === 1 ? '' : 's'}
+                              {row.totalVideoSeconds > 0 && row.paceRatio !== null
+                                ? ` · Video ${formatVideoLength(row.totalVideoSeconds)} (${row.paceRatio.toFixed(2)}×)`
+                                : ''}
+                            </span>
+
+                            <span className="chapter-row-hours mono">
+                              {formatMs(row.totalStudyMs, true)}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+
+                      <form
+                        className="chapter-add-row"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          void handleAddChapterSubmit(group.subject);
+                        }}
+                      >
+                        <input
+                          type="text"
+                          className="input-field input-sm"
+                          placeholder={`+ Add ${group.subject} chapter...`}
+                          value={newChapterDrafts[group.subject] || ''}
+                          onChange={(e) =>
+                            setNewChapterDrafts((prev) => ({
+                              ...prev,
+                              [group.subject]: e.target.value,
+                            }))
+                          }
+                          maxLength={80}
+                        />
+                        <button
+                          type="submit"
+                          className="btn btn-sm btn-surface"
+                          disabled={!(newChapterDrafts[group.subject] || '').trim()}
+                        >
+                          <IconPlus size={12} /> Add Chapter
+                        </button>
+                      </form>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
     </div>
   );
 }

@@ -463,6 +463,7 @@ async function initDatabase() {
     ["sync_status", "TEXT NOT NULL DEFAULT 'pending'"],
     ["device_id", "TEXT NOT NULL DEFAULT ''"],
     ["video_duration_seconds", "INTEGER DEFAULT NULL"],
+    ["chapter", "TEXT DEFAULT NULL"],
   ];
 
   for (const [col, def] of sessionMigrations) {
@@ -486,6 +487,24 @@ async function initDatabase() {
       payload TEXT NOT NULL,
       updated_at TEXT NOT NULL
     )`);
+
+  db.run(`CREATE TABLE IF NOT EXISTS chapters (
+      id TEXT PRIMARY KEY,
+      subject TEXT NOT NULL,
+      name TEXT NOT NULL,
+      is_done INTEGER NOT NULL DEFAULT 0,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`);
+
+  try {
+    db.run(
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_chapters_subject_name_ci ON chapters (LOWER(subject), LOWER(name))`,
+    );
+  } catch {
+    // ignore if pre-existing duplicates prevent index creation
+  }
 
   try {
     const nudgeStmt = db.prepare(
@@ -675,9 +694,15 @@ function mapSessionRow(s: Record<string, any>) {
       ? Math.min(86400, Math.round(Number(rawVideoSec)))
       : null;
 
+  const cleanChapter =
+    typeof s.chapter === "string" && s.chapter.trim()
+      ? s.chapter.trim()
+      : null;
+
   const session: Record<string, any> = {
     ...s,
     subject: typeof s.subject === "string" && s.subject ? s.subject : "General",
+    chapter: cleanChapter,
     startedAt: typeof s.started_at === "string" ? s.started_at : "",
     endedAt: typeof s.ended_at === "string" ? s.ended_at : "",
     rawMs,
@@ -792,16 +817,22 @@ function upsertSessionRecord(session: any) {
         ? Math.min(86400, Math.round(Number(rawVideoSec)))
         : null;
 
+    const cleanChapter =
+      typeof session.chapter === "string" && session.chapter.trim()
+        ? session.chapter.trim()
+        : null;
+
     db.run(
       `INSERT OR REPLACE INTO sessions (
-        id, name, subject, date, started_at, ended_at,
+        id, name, subject, chapter, date, started_at, ended_at,
         raw_ms, subtracted_ms, total_ms, note, video_duration_seconds,
         created_at, updated_at, deleted_at, sync_status, device_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         session.id,
         session.name || "Untitled Session",
         session.subject || "General",
+        cleanChapter,
         session.date,
         session.startedAt ?? session.started_at ?? "",
         session.endedAt ?? session.ended_at ?? "",
@@ -906,6 +937,14 @@ function setupIpcHandlers() {
         if (patch.subject !== undefined) {
           updates.push("subject = ?");
           params.push(String(patch.subject));
+        }
+        if (patch.chapter !== undefined) {
+          const cleanChap =
+            typeof patch.chapter === "string" && patch.chapter.trim()
+              ? patch.chapter.trim()
+              : null;
+          updates.push("chapter = ?");
+          params.push(cleanChap);
         }
         if (patch.note !== undefined) {
           updates.push("note = ?");
@@ -1034,6 +1073,114 @@ function setupIpcHandlers() {
         "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)",
         [k, v, nowIso],
       );
+      saveDatabase();
+      return { success: true };
+    } catch (error: any) {
+      return { success: false, error: error.message };
+    }
+  });
+
+  ipcMain.handle("chapters:get-all", () => {
+    if (!db) return [];
+    let stmt: any = null;
+    try {
+      const rows: any[] = [];
+      stmt = db.prepare(
+        "SELECT id, subject, name, is_done, sort_order, created_at, updated_at FROM chapters ORDER BY subject ASC, sort_order ASC, created_at ASC",
+      );
+      while (stmt.step()) {
+        const r = stmt.getAsObject();
+        rows.push({
+          id: String(r.id),
+          subject: String(r.subject || "General"),
+          name: String(r.name || ""),
+          isDone: Number(r.is_done ?? 0) === 1,
+          sortOrder: Number(r.sort_order ?? 0),
+          createdAt: String(r.created_at ?? ""),
+          updatedAt: String(r.updated_at ?? ""),
+        });
+      }
+      return rows.filter((c) => c.name.trim().length > 0);
+    } catch (error: any) {
+      writeCrashLog(`chapters:get-all failed: ${error?.stack || String(error)}`);
+      return [];
+    } finally {
+      if (stmt) stmt.free();
+    }
+  });
+
+  ipcMain.handle("chapters:upsert", (_event, chapter: any) => {
+    if (!db) return { success: false, error: "Database not initialized" };
+    if (!chapter || !chapter.id || !chapter.name) {
+      return { success: false, error: "Invalid chapter payload" };
+    }
+    try {
+      const nowIso = new Date().toISOString();
+      const subject = String(chapter.subject || "General").trim() || "General";
+      const name = String(chapter.name).trim();
+      db.run(
+        `DELETE FROM chapters WHERE LOWER(subject) = LOWER(?) AND LOWER(name) = LOWER(?) AND id != ?`,
+        [subject, name, String(chapter.id)],
+      );
+      db.run(
+        `INSERT OR REPLACE INTO chapters (id, subject, name, is_done, sort_order, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [
+          String(chapter.id),
+          subject,
+          name,
+          chapter.isDone ? 1 : 0,
+          Math.round(Number(chapter.sortOrder ?? 0)),
+          String(chapter.createdAt || nowIso),
+          String(chapter.updatedAt || nowIso),
+        ],
+      );
+      saveDatabase();
+      return { success: true };
+    } catch (error: any) {
+      return { success: false, error: error.message };
+    }
+  });
+
+  ipcMain.handle("chapters:save-bulk", (_event, list: any[]) => {
+    if (!db) return { success: false, error: "Database not initialized" };
+    if (!Array.isArray(list) || list.length === 0) return { success: true };
+    try {
+      const nowIso = new Date().toISOString();
+      db.run("BEGIN TRANSACTION");
+      for (const chapter of list) {
+        if (!chapter || !chapter.id || !chapter.name) continue;
+        const subject = String(chapter.subject || "General").trim() || "General";
+        const name = String(chapter.name).trim();
+        db.run(
+          `INSERT OR IGNORE INTO chapters (id, subject, name, is_done, sort_order, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          [
+            String(chapter.id),
+            subject,
+            name,
+            chapter.isDone ? 1 : 0,
+            Math.round(Number(chapter.sortOrder ?? 0)),
+            String(chapter.createdAt || nowIso),
+            String(chapter.updatedAt || nowIso),
+          ],
+        );
+      }
+      db.run("COMMIT");
+      saveDatabase();
+      return { success: true };
+    } catch (error: any) {
+      try {
+        db.run("ROLLBACK");
+      } catch {}
+      return { success: false, error: error.message };
+    }
+  });
+
+  ipcMain.handle("chapters:delete", (_event, id: string) => {
+    if (!db) return { success: false, error: "Database not initialized" };
+    try {
+      db.run("DELETE FROM chapters WHERE id = ?", [String(id)]);
       saveDatabase();
       return { success: true };
     } catch (error: any) {

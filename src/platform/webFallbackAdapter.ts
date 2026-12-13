@@ -1,6 +1,7 @@
 import { v4 as uuidv4 } from 'uuid';
 import type {
   ActiveTimerState,
+  ChapterItem,
   SessionUpdatePatch,
   StudySession,
 } from '../types/study';
@@ -9,6 +10,7 @@ import type { PlatformAdapter } from './types';
 const SESSIONS_KEY = 'lapwork:v3:sessions';
 const ACTIVE_TIMER_KEY = 'lapwork:v3:activeTimer';
 const SETTINGS_KEY = 'lapwork:v3:settings';
+const CHAPTERS_KEY = 'lapwork:v3:chapters';
 const DEVICE_ID_KEY = 'lapwork:v3:deviceId';
 
 const memoryStorage = new Map<string, string>();
@@ -111,6 +113,7 @@ export const webFallbackAdapter: PlatformAdapter = {
       ...existing,
       ...(patch.name !== undefined ? { name: patch.name } : {}),
       ...(patch.subject !== undefined ? { subject: patch.subject } : {}),
+      ...(patch.chapter !== undefined ? { chapter: patch.chapter ?? null } : {}),
       ...(patch.note !== undefined ? { note: patch.note } : {}),
       ...(patch.totalMs !== undefined ? { totalMs: Math.max(0, Math.round(patch.totalMs)) } : {}),
       ...(patch.rawMs !== undefined ? { rawMs: Math.max(0, Math.round(patch.rawMs)) } : {}),
@@ -183,5 +186,49 @@ export const webFallbackAdapter: PlatformAdapter = {
       writeRaw(DEVICE_ID_KEY, id);
     }
     return id;
+  },
+
+  async getChapters(): Promise<ChapterItem[]> {
+    return readJson<ChapterItem[]>(CHAPTERS_KEY, []);
+  },
+
+  async upsertChapter(chapter: ChapterItem): Promise<void> {
+    const all = readJson<ChapterItem[]>(CHAPTERS_KEY, []);
+    const filtered = all.filter(
+      (c) =>
+        c.id !== chapter.id &&
+        !(
+          c.subject.toLowerCase() === chapter.subject.toLowerCase() &&
+          c.name.trim().toLowerCase() === chapter.name.trim().toLowerCase()
+        ),
+    );
+    filtered.push(chapter);
+    writeJson(CHAPTERS_KEY, filtered);
+  },
+
+  async saveChaptersBulk(chapters: ChapterItem[]): Promise<void> {
+    if (chapters.length === 0) return;
+    const all = readJson<ChapterItem[]>(CHAPTERS_KEY, []);
+    const seen = new Set(
+      all.map(
+        (c) => `${c.subject.toLowerCase()}::${c.name.trim().toLowerCase()}`,
+      ),
+    );
+    for (const c of chapters) {
+      const k = `${c.subject.toLowerCase()}::${c.name.trim().toLowerCase()}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        all.push(c);
+      }
+    }
+    writeJson(CHAPTERS_KEY, all);
+  },
+
+  async deleteChapter(id: string): Promise<void> {
+    const all = readJson<ChapterItem[]>(CHAPTERS_KEY, []);
+    writeJson(
+      CHAPTERS_KEY,
+      all.filter((c) => c.id !== id),
+    );
   },
 };

@@ -45,12 +45,19 @@ function normalizeVideoSecField(raw: unknown): number | null {
   return Math.min(86400, Math.round(n));
 }
 
+function normalizeChapterField(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 function serializeTimerForFirestore(timer: ActiveTimerState): Record<string, unknown> {
   return {
     status: timer.status,
     sessionId: timer.sessionId ?? null,
     lectureName: timer.lectureName ?? '',
     subject: timer.subject || 'General',
+    chapter: normalizeChapterField(timer.chapter),
     note: timer.note ?? '',
     videoDurationSeconds: normalizeVideoSecField(timer.videoDurationSeconds),
     startedAtEpochMs: timer.startedAtEpochMs ?? null,
@@ -68,6 +75,7 @@ function serializeSessionForFirestore(session: StudySession): Record<string, unk
     id: session.id,
     name: session.name || 'Untitled Session',
     subject: session.subject || 'General',
+    chapter: normalizeChapterField(session.chapter),
     date: session.date,
     startedAt: session.startedAt || '',
     endedAt: session.endedAt || '',
@@ -95,6 +103,7 @@ function normalizeRemoteTimer(raw: Record<string, unknown>): ActiveTimerState | 
     sessionId: typeof raw.sessionId === 'string' ? raw.sessionId : null,
     lectureName: typeof raw.lectureName === 'string' ? raw.lectureName : '',
     subject: typeof raw.subject === 'string' && raw.subject ? raw.subject : 'General',
+    chapter: normalizeChapterField(raw.chapter),
     note: typeof raw.note === 'string' ? raw.note : '',
     videoDurationSeconds: normalizeVideoSecField(
       raw.videoDurationSeconds ?? raw.video_duration_seconds,
@@ -121,6 +130,7 @@ function normalizeRemoteSession(
     name: typeof raw.name === 'string' ? raw.name : 'Untitled Session',
     subject:
       typeof raw.subject === 'string' && raw.subject ? raw.subject : 'General',
+    chapter: normalizeChapterField(raw.chapter),
     date: typeof raw.date === 'string' ? raw.date : '',
     startedAt: typeof raw.startedAt === 'string' ? raw.startedAt : '',
     endedAt: typeof raw.endedAt === 'string' ? raw.endedAt : '',
