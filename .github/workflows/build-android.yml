@@ -11,6 +11,7 @@ on:
       - 'android/**'
       - 'package.json'
       - 'capacitor.config.ts'
+      - '.github/workflows/build-android.yml'
 
 jobs:
   build-android:
@@ -28,7 +29,9 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '21'
-          cache: 'gradle'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -47,41 +50,32 @@ jobs:
         run: |
           mkdir -p "$HOME/.gradle/init.d"
           cat > "$HOME/.gradle/init.d/maven-central-mirror.gradle" << 'EOF'
-          def prioritizeMirror = { repos ->
-              if (repos.findByName('GoogleMavenCentralMirror') == null) {
-                  repos.maven {
-                      name = 'GoogleMavenCentralMirror'
-                      url = uri('https://maven-central.storage-download.googleapis.com/maven2/')
+          def mirrorUrl = "https://maven-central.storage-download.googleapis.com/maven2/"
+
+          def rewriteMavenCentral = { repos ->
+              repos.all { repo ->
+                  if (repo instanceof MavenArtifactRepository) {
+                      def u = repo.url?.toString()
+                      if (u != null && (u.startsWith("https://repo.maven.apache.org/maven2") || u.startsWith("http://repo.maven.apache.org/maven2") || u.startsWith("https://repo1.maven.org/maven2"))) {
+                          repo.setUrl(mirrorUrl)
+                      }
                   }
-              }
-              def mirror = repos.findByName('GoogleMavenCentralMirror')
-              if (mirror != null) {
-                  repos.remove(mirror)
-                  repos.add(0, mirror)
-              }
-              if (repos.findByName('MavenRepo') == null) {
-                  repos.mavenCentral()
-              } else {
-                  def central = repos.findByName('MavenRepo')
-                  repos.remove(central)
-                  repos.add(central)
               }
           }
 
           settingsEvaluated { settings ->
-              prioritizeMirror(settings.pluginManagement.repositories)
+              rewriteMavenCentral(settings.pluginManagement.repositories)
+              rewriteMavenCentral(settings.dependencyResolutionManagement.repositories)
           }
 
-          allprojects {
-              buildscript {
-                  prioritizeMirror(repositories)
-              }
-              prioritizeMirror(repositories)
+          allprojects { project ->
+              rewriteMavenCentral(project.buildscript.repositories)
+              rewriteMavenCentral(project.repositories)
           }
           EOF
 
       - name: Build Debug APK
-        run: cd android && chmod +x gradlew && ./gradlew assembleDebug
+        run: cd android && chmod +x gradlew && ./gradlew assembleDebug --no-daemon
 
       - name: Upload Lapwork Android APK
         uses: actions/upload-artifact@v4
