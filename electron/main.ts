@@ -462,6 +462,7 @@ async function initDatabase() {
     ["deleted_at", "TEXT DEFAULT NULL"],
     ["sync_status", "TEXT NOT NULL DEFAULT 'pending'"],
     ["device_id", "TEXT NOT NULL DEFAULT ''"],
+    ["video_duration_seconds", "INTEGER DEFAULT NULL"],
   ];
 
   for (const [col, def] of sessionMigrations) {
@@ -556,6 +557,49 @@ function restoreMainWindowState() {
   mainWindow.focus();
 }
 
+async function enterMiniWindowMode(options?: {
+  focus?: boolean;
+}): Promise<boolean> {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isVisible() && !mainWindow.isMinimized()) {
+      wasMainWindowMaximized = mainWindow.isMaximized();
+    }
+    mainWindow.hide();
+  }
+  if (!miniWindow || miniWindow.isDestroyed()) {
+    await createMiniWindow({ focus: options?.focus ?? false });
+  } else if (!miniWindow.isVisible()) {
+    if (options?.focus) {
+      miniWindow.show();
+      miniWindow.focus();
+    } else {
+      miniWindow.showInactive();
+    }
+  }
+  return true;
+}
+
+function exitMiniWindowMode(): boolean {
+  restoreMainWindowState();
+  return false;
+}
+
+async function setMiniWindowMode(
+  enabled: boolean,
+  options?: { focus?: boolean },
+): Promise<boolean> {
+  return enabled ? enterMiniWindowMode(options) : exitMiniWindowMode();
+}
+
+async function toggleMiniWindowMode(options?: {
+  focus?: boolean;
+}): Promise<boolean> {
+  const isMiniOpen = Boolean(
+    miniWindow && !miniWindow.isDestroyed() && miniWindow.isVisible(),
+  );
+  return setMiniWindowMode(!isMiniOpen, options);
+}
+
 // ===== TRAY =====
 function createTray() {
   try {
@@ -621,6 +665,16 @@ function mapSessionRow(s: Record<string, any>) {
     Number(s.raw_ms ?? 0) > 0 || subtractedMs < 0 || totalMs === 0
       ? Number(s.raw_ms ?? 0)
       : totalMs;
+  const rawVideoSec = s.video_duration_seconds ?? s.videoDurationSeconds;
+  const parsedVideoSec =
+    rawVideoSec !== null &&
+    rawVideoSec !== undefined &&
+    rawVideoSec !== "" &&
+    Number.isFinite(Number(rawVideoSec)) &&
+    Number(rawVideoSec) > 0
+      ? Math.min(86400, Math.round(Number(rawVideoSec)))
+      : null;
+
   const session: Record<string, any> = {
     ...s,
     subject: typeof s.subject === "string" && s.subject ? s.subject : "General",
@@ -629,6 +683,8 @@ function mapSessionRow(s: Record<string, any>) {
     rawMs,
     subtractedMs: Number(s.subtracted_ms ?? 0),
     totalMs,
+    videoDurationSeconds: parsedVideoSec,
+    video_duration_seconds: parsedVideoSec,
     createdAt: typeof s.created_at === "string" ? s.created_at : "",
     updatedAt: typeof s.updated_at === "string" ? s.updated_at : "",
     deletedAt: s.deleted_at ?? null,
@@ -725,12 +781,23 @@ function upsertSessionRecord(session: any) {
       db.run("DELETE FROM distractions WHERE session_id = ?", [session.id]);
     }
 
+    const rawVideoSec =
+      session.videoDurationSeconds ?? session.video_duration_seconds;
+    const videoDurationSeconds =
+      rawVideoSec !== null &&
+      rawVideoSec !== undefined &&
+      rawVideoSec !== "" &&
+      Number.isFinite(Number(rawVideoSec)) &&
+      Number(rawVideoSec) > 0
+        ? Math.min(86400, Math.round(Number(rawVideoSec)))
+        : null;
+
     db.run(
       `INSERT OR REPLACE INTO sessions (
         id, name, subject, date, started_at, ended_at,
-        raw_ms, subtracted_ms, total_ms, note,
+        raw_ms, subtracted_ms, total_ms, note, video_duration_seconds,
         created_at, updated_at, deleted_at, sync_status, device_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         session.id,
         session.name || "Untitled Session",
@@ -742,6 +809,7 @@ function upsertSessionRecord(session: any) {
         subtractedMs,
         totalMs,
         session.note || "",
+        videoDurationSeconds,
         session.createdAt || session.created_at || nowIso,
         session.updatedAt || session.updated_at || nowIso,
         session.deletedAt ?? session.deleted_at ?? null,
@@ -857,6 +925,22 @@ function setupIpcHandlers() {
         if (subtractedMs !== undefined) {
           updates.push("subtracted_ms = ?");
           params.push(Math.round(Number(subtractedMs) || 0));
+        }
+        const hasVideoPatch =
+          patch.videoDurationSeconds !== undefined ||
+          patch.video_duration_seconds !== undefined;
+        if (hasVideoPatch) {
+          const rawVid =
+            patch.videoDurationSeconds ?? patch.video_duration_seconds;
+          const cleanVid =
+            rawVid !== null &&
+            rawVid !== "" &&
+            Number.isFinite(Number(rawVid)) &&
+            Number(rawVid) > 0
+              ? Math.min(86400, Math.round(Number(rawVid)))
+              : null;
+          updates.push("video_duration_seconds = ?");
+          params.push(cleanVid);
         }
 
         updates.push("updated_at = ?");
@@ -1117,7 +1201,7 @@ function setupIpcHandlers() {
   );
 
   ipcMain.handle("restore-main-window", () => {
-    restoreMainWindowState();
+    exitMiniWindowMode();
   });
   ipcMain.handle("mini-minimize-to-taskbar", () => {
     suppressMiniOnMinimize = true;
@@ -1617,16 +1701,13 @@ function setupIpcHandlers() {
   });
 
   ipcMain.handle("app:toggle-mini-window", async () => {
-    if (miniWindow && !miniWindow.isDestroyed() && miniWindow.isVisible()) {
-      miniWindow.close();
-      return { visible: false };
-    }
-    if (!miniWindow || miniWindow.isDestroyed()) {
-      await createMiniWindow({ focus: false });
-    } else if (!miniWindow.isVisible()) {
-      miniWindow.showInactive();
-    }
-    return { visible: true };
+    const visible = await toggleMiniWindowMode({ focus: false });
+    return { visible };
+  });
+
+  ipcMain.handle("app:set-mini-window-mode", async (_event, enabled: boolean) => {
+    const visible = await setMiniWindowMode(Boolean(enabled), { focus: false });
+    return { visible };
   });
 
   ipcMain.handle("app:get-version", () => app.getVersion());
@@ -1927,8 +2008,7 @@ function createWindow() {
       isMinimizingFromMini = false;
       return;
     }
-    createMiniWindow();
-    mainWindow?.hide();
+    void enterMiniWindowMode({ focus: false });
   });
 
   mainWindow.on("close", (event) => {

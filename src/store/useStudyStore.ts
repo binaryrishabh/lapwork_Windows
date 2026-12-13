@@ -24,6 +24,7 @@ import {
   type VoiceEngineMode,
 } from '../services/hybridVoiceController';
 import {
+  filterCommandsForStandbyWake,
   parseVoiceTranscript,
   type VoiceCommand,
 } from '../services/voiceCommandParser';
@@ -59,6 +60,7 @@ import {
 import { extractDateKey, shiftLocalDateKey } from '../utils/studyMetrics';
 import { playSleepChime, playWakeChime } from '../utils/chime';
 import { getActiveTagsFromSettings, getPresetPackTags } from '../utils/subjects';
+import { normalizeVideoDurationSeconds } from '../utils/videoLength';
 
 export type SheetsSyncStatus =
   | 'unconfigured'
@@ -321,6 +323,7 @@ export function createIdleTimerState(
     lectureName: '',
     subject: 'General',
     note: '',
+    videoDurationSeconds: null,
     startedAtEpochMs: null,
     sessionStartedAtIso: null,
     accumulatedMs: 0,
@@ -400,13 +403,26 @@ export interface StudyStoreState {
 
   hydrate: () => Promise<void>;
   refreshTodayBucket: (nowMs?: number) => boolean;
-  setLectureMeta: (name: string, subject: string, note?: string) => Promise<void>;
+  setLectureMeta: (
+    name: string,
+    subject: string,
+    note?: string,
+    videoDurationSeconds?: number | null,
+  ) => Promise<void>;
   setActiveTag: (tag: string, nowMs?: number) => Promise<string>;
   renameActiveSession: (
     newName: string,
     subject?: string,
     nowMs?: number,
   ) => Promise<{ lectureName: string; subject: string }>;
+  setActiveVideoDuration: (
+    seconds: number | null,
+    nowMs?: number,
+  ) => Promise<number | null>;
+  setLastSavedVideoDuration: (
+    seconds: number | null,
+  ) => Promise<StudySession | null>;
+  importSessions: (rawSessions: unknown[]) => Promise<number>;
   start: (lectureName?: string, subject?: string, nowMs?: number) => Promise<void>;
   pause: (nowMs?: number) => Promise<void>;
   resume: (nowMs?: number) => Promise<void>;
@@ -432,7 +448,13 @@ export interface StudyStoreState {
   ) => Promise<{ ok: boolean; session?: StudySession; message?: string }>;
   editSavedSession: (
     id: string,
-    patch: { name?: string; subject?: string; note?: string; totalMs?: number },
+    patch: {
+      name?: string;
+      subject?: string;
+      note?: string;
+      totalMs?: number;
+      videoDurationSeconds?: number | null;
+    },
   ) => Promise<void>;
   adjustSavedSessionByMs: (id: string, deltaMs: number) => Promise<AdjustResult>;
   subtractFromSavedSession: (
@@ -521,6 +543,9 @@ function buildSavedSession(
     subtractedMs: Math.round(timer.subtractedMs),
     totalMs: netMs,
     note: timer.note || '',
+    videoDurationSeconds: normalizeVideoDurationSeconds(
+      timer.videoDurationSeconds,
+    ),
     laps: [],
     distractions: [],
     createdAt: nowIso,
@@ -631,10 +656,25 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
         adapter.getSettings(),
       ]);
 
-    const cleanSessions = allSessions.filter((s) => !s.deletedAt);
+    const cleanSessions = allSessions
+      .filter((s) => !s.deletedAt)
+      .map((s) => ({
+        ...s,
+        videoDurationSeconds: normalizeVideoDurationSeconds(
+          s.videoDurationSeconds ?? (s as any).video_duration_seconds,
+        ),
+      }));
+    const normalizedToday = todayFromAdapter
+      .filter((s) => !s.deletedAt)
+      .map((s) => ({
+        ...s,
+        videoDurationSeconds: normalizeVideoDurationSeconds(
+          s.videoDurationSeconds ?? (s as any).video_duration_seconds,
+        ),
+      }));
     const todaySessions =
-      todayFromAdapter.length > 0
-        ? todayFromAdapter.filter((s) => !s.deletedAt)
+      normalizedToday.length > 0
+        ? normalizedToday
         : filterSessionsForDate(cleanSessions, todayKey);
 
     const pendingSheetDates = parsePendingDates(
@@ -665,9 +705,19 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     await hybrid.refreshElectronState();
     hybrid.setEngineMode(engineMode);
 
+    const hydratedTimer: ActiveTimerState = remoteTimer
+      ? {
+          ...remoteTimer,
+          videoDurationSeconds: normalizeVideoDurationSeconds(
+            remoteTimer.videoDurationSeconds ??
+              (remoteTimer as any).video_duration_seconds,
+          ),
+        }
+      : createIdleTimerState(deviceId, 0);
+
     set({
       deviceId,
-      activeTimer: remoteTimer ?? createIdleTimerState(deviceId, 0),
+      activeTimer: hydratedTimer,
       sessions: cleanSessions,
       todaySessions,
       currentDateKey: todayKey,
@@ -701,15 +751,25 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     return true;
   },
 
-  async setLectureMeta(name: string, subject: string, note?: string) {
+  async setLectureMeta(
+    name: string,
+    subject: string,
+    note?: string,
+    videoDurationSeconds?: number | null,
+  ) {
     const nowMs = Date.now();
     const state = get();
     const timer = state.activeTimer;
+    const nextVideo =
+      videoDurationSeconds !== undefined
+        ? normalizeVideoDurationSeconds(videoDurationSeconds)
+        : normalizeVideoDurationSeconds(timer.videoDurationSeconds);
     const nextTimer: ActiveTimerState = {
       ...timer,
       lectureName: name,
       subject: subject || 'General',
       note: note !== undefined ? note : timer.note,
+      videoDurationSeconds: nextVideo,
       version: timer.version + 1,
       updatedAtEpochMs: nowMs,
       updatedByDeviceId: state.deviceId,
@@ -718,6 +778,124 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     set({ activeTimer: nextTimer });
     await getPlatformAdapter().saveActiveTimerState(nextTimer);
     pushTimerIfConnected(nextTimer);
+  },
+
+  async setActiveVideoDuration(
+    seconds: number | null,
+    nowMs: number = Date.now(),
+  ) {
+    const state = get();
+    const timer = state.activeTimer;
+    const cleanSeconds = normalizeVideoDurationSeconds(seconds);
+    const nextTimer: ActiveTimerState = {
+      ...timer,
+      videoDurationSeconds: cleanSeconds,
+      version: timer.version + 1,
+      updatedAtEpochMs: nowMs,
+      updatedByDeviceId: state.deviceId,
+    };
+
+    set({ activeTimer: nextTimer });
+    await getPlatformAdapter().saveActiveTimerState(nextTimer);
+    pushTimerIfConnected(nextTimer);
+    return cleanSeconds;
+  },
+
+  async setLastSavedVideoDuration(seconds: number | null) {
+    const state = get();
+    const sortNewestFirst = (list: StudySession[]) =>
+      list
+        .filter((s) => !s.deletedAt)
+        .slice()
+        .sort((a, b) =>
+          (b.endedAt || b.updatedAt || b.createdAt || '').localeCompare(
+            a.endedAt || a.updatedAt || a.createdAt || '',
+          ),
+        );
+    const target =
+      sortNewestFirst(state.todaySessions)[0] ||
+      sortNewestFirst(state.sessions)[0];
+    if (!target) return null;
+
+    const cleanSeconds = normalizeVideoDurationSeconds(seconds);
+    await get().editSavedSession(target.id, {
+      videoDurationSeconds: cleanSeconds,
+    });
+    return (
+      get().sessions.find((s) => s.id === target.id) ?? {
+        ...target,
+        videoDurationSeconds: cleanSeconds,
+      }
+    );
+  },
+
+  async importSessions(rawSessions: unknown[]) {
+    if (!Array.isArray(rawSessions) || rawSessions.length === 0) return 0;
+    const state = get();
+    const adapter = getPlatformAdapter();
+    const nowIso = new Date().toISOString();
+    let importedCount = 0;
+
+    for (const item of rawSessions) {
+      if (!item || typeof item !== 'object') continue;
+      const raw = item as Record<string, any>;
+      const id =
+        typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : uuidv4();
+      const totalMs = Math.max(0, Math.round(Number(raw.totalMs ?? raw.total_ms ?? 0) || 0));
+      const subtractedMs = Math.round(Number(raw.subtractedMs ?? raw.subtracted_ms ?? 0) || 0);
+      const rawMsVal = Number(raw.rawMs ?? raw.raw_ms);
+      const rawMs =
+        Number.isFinite(rawMsVal) && rawMsVal > 0 ? Math.round(rawMsVal) : Math.max(0, totalMs + subtractedMs);
+      const dateKey =
+        extractDateKey(raw.date) ||
+        extractDateKey(raw.startedAt || raw.started_at) ||
+        extractDateKey(raw.createdAt || raw.created_at) ||
+        getLocalDateKey();
+
+      const normalized: StudySession = {
+        id,
+        name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : 'Untitled Session',
+        subject: typeof raw.subject === 'string' && raw.subject.trim() ? raw.subject.trim() : 'General',
+        date: dateKey,
+        startedAt: String(raw.startedAt ?? raw.started_at ?? nowIso),
+        endedAt: String(raw.endedAt ?? raw.ended_at ?? nowIso),
+        rawMs,
+        subtractedMs,
+        totalMs,
+        note: String(raw.note ?? ''),
+        videoDurationSeconds: normalizeVideoDurationSeconds(
+          raw.videoDurationSeconds ?? raw.video_duration_seconds,
+        ),
+        laps: Array.isArray(raw.laps) ? raw.laps : [],
+        distractions: Array.isArray(raw.distractions) ? raw.distractions : [],
+        createdAt: String(raw.createdAt ?? raw.created_at ?? nowIso),
+        updatedAt: nowIso,
+        deletedAt: null,
+        syncStatus: 'pending',
+        deviceId: String(raw.deviceId ?? raw.device_id ?? state.deviceId ?? ''),
+      };
+
+      await adapter.upsertSession(normalized);
+      importedCount += 1;
+    }
+
+    if (importedCount > 0) {
+      const refreshed = (await adapter.getSessions())
+        .filter((s) => !s.deletedAt)
+        .map((s) => ({
+          ...s,
+          videoDurationSeconds: normalizeVideoDurationSeconds(
+            s.videoDurationSeconds ?? (s as any).video_duration_seconds,
+          ),
+        }));
+      const todayKey = getLocalDateKey();
+      set({
+        sessions: refreshed,
+        todaySessions: filterSessionsForDate(refreshed, todayKey),
+        currentDateKey: todayKey,
+      });
+    }
+    return importedCount;
   },
 
   async setActiveTag(tag: string, nowMs: number = Date.now()) {
@@ -849,6 +1027,9 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       lectureName: lectureName ?? timer.lectureName,
       subject: resolvedSubject,
       note: timer.note,
+      videoDurationSeconds: normalizeVideoDurationSeconds(
+        timer.videoDurationSeconds,
+      ),
       startedAtEpochMs: nowMs,
       sessionStartedAtIso: new Date(nowMs).toISOString(),
       accumulatedMs: 0,
@@ -1073,6 +1254,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       lectureName: nextLectureName,
       subject: resolvedSubject,
       note: '',
+      videoDurationSeconds: null,
       startedAtEpochMs: nowMs,
       sessionStartedAtIso: new Date(nowMs).toISOString(),
       accumulatedMs: 0,
@@ -1273,6 +1455,9 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       lectureName: restoredTitle,
       subject: resolvedSubject,
       note: target.note || '',
+      videoDurationSeconds: normalizeVideoDurationSeconds(
+        target.videoDurationSeconds,
+      ),
       startedAtEpochMs: nowMs,
       sessionStartedAtIso: target.startedAt || new Date(nowMs).toISOString(),
       accumulatedMs: Math.max(0, Math.round(target.totalMs || 0)),
@@ -1302,7 +1487,13 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
 
   async editSavedSession(
     id: string,
-    patch: { name?: string; subject?: string; note?: string; totalMs?: number },
+    patch: {
+      name?: string;
+      subject?: string;
+      note?: string;
+      totalMs?: number;
+      videoDurationSeconds?: number | null;
+    },
   ) {
     const state = get();
     const existing = state.sessions.find((s) => s.id === id);
@@ -1314,6 +1505,11 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     if (patch.name !== undefined) updatePatch.name = patch.name;
     if (patch.subject !== undefined) updatePatch.subject = patch.subject;
     if (patch.note !== undefined) updatePatch.note = patch.note;
+    if (patch.videoDurationSeconds !== undefined) {
+      updatePatch.videoDurationSeconds = normalizeVideoDurationSeconds(
+        patch.videoDurationSeconds,
+      );
+    }
 
     if (patch.totalMs !== undefined) {
       const nextTotalMs = Math.max(0, Math.round(patch.totalMs));
@@ -2418,6 +2614,34 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     }
 
     const isAwake = state.voiceWakeStage === 'awake';
+
+    // HARD CODE GUARD IN STANDBY: block any parsed commands without wake word
+    // (or standalone "undo" strictly inside an active 15s undo window).
+    if (state.voiceWakeStage === 'standby') {
+      const nowForUndo = options?.nowMs ?? Date.now();
+      const hasLiveUndo = Boolean(
+        state.lastDiscardUndo && nowForUndo <= state.lastDiscardUndo.expiresAtMs,
+      );
+      const wakeWord =
+        (state.settings.voice_wake_word || 'timer').trim() || 'timer';
+      const gate = filterCommandsForStandbyWake(
+        commands,
+        transcript,
+        wakeWord,
+        hasLiveUndo,
+      );
+      if (!gate.allowed) {
+        return {
+          command: gate.commands[0],
+          result: {
+            executed: false,
+            feedbackText: '',
+            toastMessage: '',
+            tone: 'info' as const,
+          },
+        };
+      }
+    }
 
     const scheduleRollingAwake = (latestSettings: Record<string, string>) => {
       clearAwakeWindowTimer();

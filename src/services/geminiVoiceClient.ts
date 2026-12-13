@@ -1,3 +1,7 @@
+import {
+  normalizeVideoDurationSeconds,
+  parseVideoLengthInput,
+} from '../utils/videoLength';
 import type {
   VoiceAppActionKind,
   VoiceAppTarget,
@@ -125,6 +129,8 @@ function normalizeAppAction(raw: unknown): VoiceAppActionKind | null {
   switch (clean) {
     case 'sync_now':
     case 'toggle_mini_window':
+    case 'open_mini_window':
+    case 'close_mini_window':
     case 'camera_guard_on':
     case 'camera_guard_off':
     case 'mute_tts':
@@ -301,6 +307,61 @@ function parseSingleActionObject(
         lectureName,
         ...(subject ? { subject } : {}),
       });
+    case 'set_video_length': {
+      const target: 'active' | 'last_saved' =
+        obj.target === 'last_saved' || obj.target === 'last'
+          ? 'last_saved'
+          : 'active';
+      const rawSec =
+        obj.durationSeconds !== undefined ? obj.durationSeconds : obj.seconds;
+      let durationSeconds: number | null = null;
+
+      if (
+        rawSec === null ||
+        rawSec === 0 ||
+        obj.minutes === null ||
+        obj.minutes === 0
+      ) {
+        durationSeconds = null;
+      } else if (rawSec !== undefined) {
+        if (typeof rawSec === 'string') {
+          durationSeconds =
+            parseVideoLengthInput(rawSec) ?? normalizeVideoDurationSeconds(rawSec);
+        } else {
+          durationSeconds = normalizeVideoDurationSeconds(rawSec);
+        }
+      } else if (obj.minutes !== undefined) {
+        const mins = Number(obj.minutes);
+        durationSeconds =
+          Number.isFinite(mins) && mins > 0
+            ? normalizeVideoDurationSeconds(mins * 60)
+            : null;
+      } else if (typeof obj.duration === 'string') {
+        durationSeconds = parseVideoLengthInput(obj.duration);
+      }
+
+      const explicitlyCleared =
+        rawSec === null ||
+        rawSec === 0 ||
+        obj.minutes === null ||
+        obj.minutes === 0 ||
+        rawSec === 'null';
+      if (durationSeconds === null && !explicitlyCleared) {
+        // Still allow explicit set_video_length clear when duration fields are omitted cleanly if clear action
+        if (
+          rawSec === undefined &&
+          obj.minutes === undefined &&
+          obj.duration === undefined
+        ) {
+          durationSeconds = null;
+        }
+      }
+      return attachTranscript({
+        type: 'set_video_length',
+        durationSeconds,
+        target,
+      });
+    }
     case 'discard':
     case 'delete':
     case 'delete_session':

@@ -36,7 +36,10 @@ import {
   shouldDiscardStandbySpeech,
   SileroVadEngine,
 } from '../sileroVadEngine';
-import { parseVoiceTranscript } from '../voiceCommandParser';
+import {
+  filterCommandsForStandbyWake,
+  parseVoiceTranscript,
+} from '../voiceCommandParser';
 import { executeVoiceCommand } from '../voiceService';
 import { computeNetElapsedMs, UNDO_WINDOW_MS, useStudyStore } from '../../store/useStudyStore';
 import { ALL_BUILTIN_TAGS } from '../../utils/subjects';
@@ -884,13 +887,13 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
       voiceWakeStage: 'standby',
     });
 
-    // Start session with tag: null while idle & last_subject = 'OS' -> MUST keep 'OS' AND transition to 'awake'!
+    // One-shot "timer start the session" in Standby with last_subject = 'OS' -> MUST keep 'OS' AND transition to 'awake'!
     const t0 = 1_760_000_000_000;
     const startRes = await useStudyStore
       .getState()
       .processParsedVoiceCommands(
-        [{ type: 'start', lectureName: '' }],
-        'start the session',
+        [{ type: 'wake' }, { type: 'start', lectureName: '' }],
+        'timer start the session',
         { ignoreEchoSuppression: true, nowMs: t0 },
       );
     expect(startRes.result.executed).toBe(true);
@@ -1134,5 +1137,284 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
     useStudyStore.getState().setActiveSettingsTab('general');
     useStudyStore.getState().setActiveNavTab('focus');
     useStudyStore.getState().clearDiscardUndo();
+  });
+
+  test('v3.4.9 features: strict Standby Timer wake-word guard, open/close mini-window intents, set_video_length voice & store persistence', async () => {
+    // 1. Strict Standby hard code guard (blocks non-wake background speech, allows Timer wake & one-shot Timer commands, allows Undo ONLY during 15s undo window)
+    expect(
+      filterCommandsForStandbyWake(
+        [{ type: 'pause' }],
+        'pause',
+        'timer',
+        false,
+      ).allowed,
+    ).toBe(false);
+    expect(
+      filterCommandsForStandbyWake(
+        [{ type: 'start', lectureName: '' }],
+        'start the session',
+        'timer',
+        false,
+      ).allowed,
+    ).toBe(false);
+    expect(
+      filterCommandsForStandbyWake(
+        [{ type: 'discard' }],
+        'delete the session',
+        'timer',
+        false,
+      ).allowed,
+    ).toBe(false);
+    expect(
+      filterCommandsForStandbyWake(
+        [{ type: 'wake' }],
+        'timer',
+        'timer',
+        false,
+      ).allowed,
+    ).toBe(true);
+    expect(
+      filterCommandsForStandbyWake(
+        [{ type: 'pause' }],
+        'टाइमर रुक जाओ',
+        'timer',
+        false,
+      ).allowed,
+    ).toBe(true);
+    expect(
+      filterCommandsForStandbyWake(
+        [{ type: 'undo_discard' }],
+        'undo',
+        'timer',
+        true,
+      ).allowed,
+    ).toBe(true);
+    expect(
+      filterCommandsForStandbyWake(
+        [{ type: 'undo_discard' }],
+        'undo',
+        'timer',
+        false,
+      ).allowed,
+    ).toBe(false);
+
+    // Verify Store enforces strict Standby wake gate cleanly
+    setPlatformAdapter(webFallbackAdapter);
+    await useStudyStore.getState().hydrate();
+    await useStudyStore.getState().resetTimer();
+    await useStudyStore.getState().setSetting('voice_tts_enabled', 'false');
+    await useStudyStore.getState().setSetting('voice_wake_word', 'timer');
+    useStudyStore.getState().clearDiscardUndo();
+
+    const t0 = Date.now() - 500_000;
+    await useStudyStore.getState().start('Algorithms Lec 4', 'Algo', t0);
+    useStudyStore.setState({
+      voiceStatus: 'listening',
+      voiceWakeStage: 'standby',
+    });
+
+    // Without "Timer" in Standby -> Pause / Start / Delete / Undo(expired) MUST be ignored & stage stays 'standby'
+    const noWakePause = await useStudyStore
+      .getState()
+      .processParsedVoiceCommands([{ type: 'pause' }], 'pause', {
+        ignoreEchoSuppression: true,
+        nowMs: t0 + 10_000,
+      });
+    expect(noWakePause.command.type).toBe('ignored');
+    expect(noWakePause.result.executed).toBe(false);
+    expect(useStudyStore.getState().voiceWakeStage).toBe('standby');
+    expect(useStudyStore.getState().activeTimer.status).toBe('running');
+
+    const noWakeDelete = await useStudyStore
+      .getState()
+      .processParsedVoiceCommands(
+        [{ type: 'discard' }],
+        'delete the session',
+        { ignoreEchoSuppression: true, nowMs: t0 + 12_000 },
+      );
+    expect(noWakeDelete.command.type).toBe('ignored');
+    expect(useStudyStore.getState().voiceWakeStage).toBe('standby');
+    expect(useStudyStore.getState().activeTimer.status).toBe('running');
+
+    // One-shot "Timer pause" in Standby executes & transitions to 'awake'
+    const oneShotPause = await useStudyStore
+      .getState()
+      .processParsedVoiceCommands(
+        [{ type: 'pause' }],
+        'timer pause',
+        { ignoreEchoSuppression: true, nowMs: t0 + 20_000 },
+      );
+    expect(oneShotPause.result.executed).toBe(true);
+    expect(useStudyStore.getState().activeTimer.status).toBe('paused');
+    expect(useStudyStore.getState().voiceWakeStage).toBe('awake');
+
+    // Reset to Standby, test "Timer" wake alone -> moves to 'awake'
+    await useStudyStore.getState().sleepVoiceToStandby();
+    expect(useStudyStore.getState().voiceWakeStage).toBe('standby');
+    await useStudyStore
+      .getState()
+      .processParsedVoiceCommands([{ type: 'wake' }], 'timer', {
+        ignoreEchoSuppression: true,
+        nowMs: t0 + 22_000,
+      });
+    expect(useStudyStore.getState().voiceWakeStage).toBe('awake');
+
+    // Put back in Standby, test Discard -> Undo allowed in Standby inside 15s window
+    await useStudyStore.getState().discardWithUndo(t0 + 25_000);
+    await useStudyStore.getState().sleepVoiceToStandby();
+    const standbyUndo = await useStudyStore
+      .getState()
+      .processParsedVoiceCommands([{ type: 'undo_discard' }], 'undo', {
+        ignoreEchoSuppression: true,
+        nowMs: t0 + 30_000,
+      });
+    expect(standbyUndo.result.executed).toBe(true);
+    expect(useStudyStore.getState().activeTimer.status).toBe('paused');
+
+    // Reset back to standby with no active undo & idle timer -> Start without Timer blocked
+    await useStudyStore.getState().resetTimer(t0 + 31_000);
+    useStudyStore.getState().clearDiscardUndo();
+    await useStudyStore.getState().sleepVoiceToStandby();
+    const noWakeStart = await useStudyStore
+      .getState()
+      .processParsedVoiceCommands(
+        [{ type: 'start', lectureName: '' }],
+        'start the session',
+        { ignoreEchoSuppression: true, nowMs: t0 + 32_000 },
+      );
+    expect(noWakeStart.result.executed).toBe(false);
+    expect(useStudyStore.getState().activeTimer.status).toBe('idle');
+    expect(useStudyStore.getState().voiceWakeStage).toBe('standby');
+
+    // 2. Gemini + offline parser coverage for set_video_length & mini window open/close
+    expect(
+      parseGeminiVoiceActions(
+        '{"transcript":"is lecture ki video length 1 ghanta 45 minute daal do","actions":[{"intent":"set_video_length","durationSeconds":6300,"target":"active"}]}',
+        ALL_BUILTIN_TAGS,
+      ).actions,
+    ).toEqual([
+      {
+        type: 'set_video_length',
+        durationSeconds: 6300,
+        target: 'active',
+        transcript: 'is lecture ki video length 1 ghanta 45 minute daal do',
+      },
+    ]);
+
+    expect(
+      parseGeminiVoiceActions(
+        '{"transcript":"pichle lecture ki video length 1 ghanta 20 minute kar do","actions":[{"intent":"set_video_length","durationSeconds":4800,"target":"last_saved"}]}',
+        ALL_BUILTIN_TAGS,
+      ).actions,
+    ).toEqual([
+      {
+        type: 'set_video_length',
+        durationSeconds: 4800,
+        target: 'last_saved',
+        transcript: 'pichle lecture ki video length 1 ghanta 20 minute kar do',
+      },
+    ]);
+
+    expect(
+      parseGeminiVoiceActions(
+        '{"transcript":"video length hata do","actions":[{"intent":"set_video_length","durationSeconds":null,"target":"active"}]}',
+        ALL_BUILTIN_TAGS,
+      ).actions,
+    ).toEqual([
+      {
+        type: 'set_video_length',
+        durationSeconds: null,
+        target: 'active',
+        transcript: 'video length hata do',
+      },
+    ]);
+
+    expect(
+      parseGeminiVoiceActions(
+        '{"transcript":"start lecture 8A and video length 90 minutes","actions":[{"intent":"start","title":"Lecture 8A","tag":null},{"intent":"set_video_length","minutes":90,"target":"active"}]}',
+        ALL_BUILTIN_TAGS,
+      ).actions,
+    ).toEqual([
+      {
+        type: 'start',
+        lectureName: 'Lecture 8A',
+        transcript: 'start lecture 8A and video length 90 minutes',
+      },
+      {
+        type: 'set_video_length',
+        durationSeconds: 5400,
+        target: 'active',
+        transcript: 'start lecture 8A and video length 90 minutes',
+      },
+    ]);
+
+    expect(
+      parseGeminiVoiceActions(
+        '{"transcript":"mini window kholo","actions":[{"intent":"app_action","action":"open_mini_window"}]}',
+        ALL_BUILTIN_TAGS,
+      ).actions,
+    ).toEqual([
+      {
+        type: 'app_action',
+        action: 'open_mini_window',
+        transcript: 'mini window kholo',
+      },
+    ]);
+    expect(
+      parseGeminiVoiceActions(
+        '{"transcript":"mini window band karo","actions":[{"intent":"app_action","action":"close_mini_window"}]}',
+        ALL_BUILTIN_TAGS,
+      ).actions,
+    ).toEqual([
+      {
+        type: 'app_action',
+        action: 'close_mini_window',
+        transcript: 'mini window band karo',
+      },
+    ]);
+    expect(parseVoiceTranscript('Timer mini window kholo')).toEqual({
+      type: 'app_action',
+      action: 'open_mini_window',
+    });
+    expect(parseVoiceTranscript('Timer mini window band karo')).toEqual({
+      type: 'app_action',
+      action: 'close_mini_window',
+    });
+
+    // 3. Store persistence of videoDurationSeconds across active -> save -> resumeLastSession -> setLastSavedVideoDuration
+    await useStudyStore.getState().setVoiceWakeStage('awake');
+    await useStudyStore.getState().start('Graphs Lec 8A', 'Algo', t0 + 40_000);
+    await useStudyStore.getState().setActiveVideoDuration(6300, t0 + 41_000);
+    expect(useStudyStore.getState().activeTimer.videoDurationSeconds).toBe(6300);
+
+    const savedWithVideo = await useStudyStore
+      .getState()
+      .saveAndReset(t0 + 100_000);
+    expect(savedWithVideo).not.toBeNull();
+    expect(savedWithVideo!.videoDurationSeconds).toBe(6300);
+
+    // Clear 15s save undo window & test resumeLastSession preserves videoDurationSeconds
+    useStudyStore.getState().clearDiscardUndo();
+    const resumedVid = await useStudyStore
+      .getState()
+      .resumeLastSession(t0 + 110_000);
+    expect(resumedVid.ok).toBe(true);
+    expect(useStudyStore.getState().activeTimer.videoDurationSeconds).toBe(6300);
+
+    // Save again and test setLastSavedVideoDuration on latest saved session
+    await useStudyStore.getState().saveAndReset(t0 + 170_000);
+    const updatedLast = await useStudyStore
+      .getState()
+      .setLastSavedVideoDuration(4800);
+    expect(updatedLast).not.toBeNull();
+    expect(updatedLast!.videoDurationSeconds).toBe(4800);
+
+    // Cleanup cleanly
+    await useStudyStore.getState().resetTimer();
+    await useStudyStore.getState().setSetting('last_subject', 'General');
+    useStudyStore.getState().setActiveSettingsTab('general');
+    useStudyStore.getState().setActiveNavTab('focus');
+    useStudyStore.getState().clearDiscardUndo();
+    useStudyStore.setState({ voiceStatus: 'off', voiceWakeStage: 'off' });
   });
 });

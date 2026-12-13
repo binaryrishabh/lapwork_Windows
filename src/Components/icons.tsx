@@ -261,3 +261,17 @@ export const IconTag: React.FC<IconProps> = ({ size = 14, className, style }) =>
     <circle cx="7.5" cy="7.5" r=".5" fill="currentColor" />
   </svg>
 );
+
+export const IconVideo: React.FC<IconProps> = ({ size = 14, className, style }) => (
+  <svg width={size} height={size} {...baseProps} className={className} style={style}>
+    <rect x="2" y="6" width="14" height="12" rx="2" />
+    <path d="m16 10 6-3v10l-6-3z" />
+  </svg>
+);
+
+export const IconPictureInPicture: React.FC<IconProps> = ({ size = 14, className, style }) => (
+  <svg width={size} height={size} {...baseProps} className={className} style={style}>
+    <rect x="2" y="4" width="20" height="16" rx="2" />
+    <rect x="11" y="11" width="8" height="6" rx="1" fill="currentColor" stroke="none" />
+  </svg>
+);

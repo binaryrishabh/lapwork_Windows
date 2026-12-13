@@ -22,6 +22,7 @@ import {
   formatShortDate,
 } from './utils/formatTime';
 import { getSubjectMeta } from './utils/subjects';
+import { formatVideoLength, parseVideoLengthInput } from './utils/videoLength';
 import { triggerAndroidHaptic } from './services/androidBridge';
 import FocusRing from './Components/FocusRing';
 import SubjectPicker from './Components/SubjectPicker';
@@ -36,10 +37,12 @@ import {
   IconMic,
   IconMinimize,
   IconPause,
+  IconPictureInPicture,
   IconPlay,
   IconSave,
   IconSkipForward,
   IconTrash,
+  IconVideo,
   IconX,
 } from './Components/icons';
 
@@ -71,6 +74,7 @@ function Stopwatch() {
   );
 
   const setLectureMeta = useStudyStore((s) => s.setLectureMeta);
+  const setActiveVideoDuration = useStudyStore((s) => s.setActiveVideoDuration);
   const setSetting = useStudyStore((s) => s.setSetting);
   const start = useStudyStore((s) => s.start);
   const pause = useStudyStore((s) => s.pause);
@@ -119,6 +123,9 @@ function Stopwatch() {
   const [selectedSubject, setSelectedSubject] = useState(
     activeTimer.subject || 'General',
   );
+  const [videoLengthInput, setVideoLengthInput] = useState(
+    formatVideoLength(activeTimer.videoDurationSeconds),
+  );
 
   // Sync from store on hydration, session transitions, remote updates, OR any external local mutation (e.g. voice rename/start/discard/undo)
   const wasHydratedRef = useRef(false);
@@ -128,8 +135,12 @@ function Stopwatch() {
   const prevStoreTitleRef = useRef(activeTimer.lectureName);
   const prevStoreSubjectRef = useRef(activeTimer.subject);
   const prevStoreNoteRef = useRef(activeTimer.note);
+  const prevStoreVideoRef = useRef(activeTimer.videoDurationSeconds ?? null);
   const lastTypedTitleRef = useRef(activeTimer.lectureName);
   const lastTypedNoteRef = useRef(activeTimer.note);
+  const lastTypedVideoRef = useRef(
+    formatVideoLength(activeTimer.videoDurationSeconds),
+  );
   const metaDebounceRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -150,6 +161,9 @@ function Stopwatch() {
       activeTimer.note !== lastTypedNoteRef.current;
     const externalSubjectChanged =
       activeTimer.subject !== prevStoreSubjectRef.current;
+    const storeVideoSec = activeTimer.videoDurationSeconds ?? null;
+    const formattedStoreVideo = formatVideoLength(storeVideoSec);
+    const externalVideoChanged = storeVideoSec !== prevStoreVideoRef.current;
 
     if (justHydrated || sessionChanged || becameIdle || isRemoteUpdate) {
       if (metaDebounceRef.current) {
@@ -161,6 +175,8 @@ function Stopwatch() {
       setNoteInput(activeTimer.note);
       lastTypedNoteRef.current = activeTimer.note;
       setShowNoteField(Boolean(activeTimer.note));
+      setVideoLengthInput(formattedStoreVideo);
+      lastTypedVideoRef.current = formattedStoreVideo;
       if (activeTimer.status !== 'idle' || activeTimer.subject !== 'General') {
         setSelectedSubject(activeTimer.subject || 'General');
       } else if (settings.last_subject) {
@@ -183,6 +199,10 @@ function Stopwatch() {
       if (externalSubjectChanged) {
         setSelectedSubject(activeTimer.subject || 'General');
       }
+      if (externalVideoChanged) {
+        setVideoLengthInput(formattedStoreVideo);
+        lastTypedVideoRef.current = formattedStoreVideo;
+      }
     }
 
     if (isHydrated) wasHydratedRef.current = true;
@@ -192,6 +212,7 @@ function Stopwatch() {
     prevStoreTitleRef.current = activeTimer.lectureName;
     prevStoreSubjectRef.current = activeTimer.subject;
     prevStoreNoteRef.current = activeTimer.note;
+    prevStoreVideoRef.current = storeVideoSec;
   }, [
     activeTimer.version,
     activeTimer.sessionId,
@@ -199,6 +220,7 @@ function Stopwatch() {
     activeTimer.lectureName,
     activeTimer.note,
     activeTimer.subject,
+    activeTimer.videoDurationSeconds,
     activeTimer.updatedByDeviceId,
     deviceId,
     isHydrated,
@@ -227,25 +249,74 @@ function Stopwatch() {
     };
   }, []);
 
+  const commitVideoLengthInput = useCallback(
+    async (rawVal: string, showInvalidToast = false) => {
+      const trimmed = rawVal.trim();
+      const currentFormatted = formatVideoLength(
+        activeTimer.videoDurationSeconds,
+      );
+      if (!trimmed) {
+        setVideoLengthInput('');
+        lastTypedVideoRef.current = '';
+        if (activeTimer.videoDurationSeconds) {
+          await setActiveVideoDuration(null);
+        }
+        return;
+      }
+      const parsed = parseVideoLengthInput(trimmed);
+      if (parsed === null) {
+        setVideoLengthInput(currentFormatted);
+        lastTypedVideoRef.current = currentFormatted;
+        if (showInvalidToast) {
+          showToast('Use format like 1h 45m, 90m, or 1:45', 'info');
+        }
+        return;
+      }
+      const normalizedStr = formatVideoLength(parsed);
+      setVideoLengthInput(normalizedStr);
+      lastTypedVideoRef.current = normalizedStr;
+      if (parsed !== (activeTimer.videoDurationSeconds ?? null)) {
+        await setActiveVideoDuration(parsed);
+      }
+    },
+    [activeTimer.videoDurationSeconds, setActiveVideoDuration],
+  );
+
   const flushPendingMeta = useCallback(async () => {
     if (metaDebounceRef.current) {
       window.clearTimeout(metaDebounceRef.current);
       metaDebounceRef.current = null;
     }
+    const trimmedVid = videoLengthInput.trim();
+    const parsedVid = trimmedVid ? parseVideoLengthInput(trimmedVid) : null;
+    const resolvedVid =
+      trimmedVid === ''
+        ? null
+        : parsedVid !== null
+          ? parsedVid
+          : activeTimer.videoDurationSeconds ?? null;
+    const formattedVid = formatVideoLength(resolvedVid);
+    if (trimmedVid !== lastTypedVideoRef.current) {
+      setVideoLengthInput(formattedVid);
+      lastTypedVideoRef.current = formattedVid;
+    }
     if (
       lectureInput !== activeTimer.lectureName ||
       selectedSubject !== activeTimer.subject ||
-      noteInput !== activeTimer.note
+      noteInput !== activeTimer.note ||
+      resolvedVid !== (activeTimer.videoDurationSeconds ?? null)
     ) {
-      await setLectureMeta(lectureInput, selectedSubject, noteInput);
+      await setLectureMeta(lectureInput, selectedSubject, noteInput, resolvedVid);
     }
   }, [
     lectureInput,
     selectedSubject,
     noteInput,
+    videoLengthInput,
     activeTimer.lectureName,
     activeTimer.subject,
     activeTimer.note,
+    activeTimer.videoDurationSeconds,
     setLectureMeta,
   ]);
 
@@ -361,6 +432,20 @@ function Stopwatch() {
       showToast(
         `Saved "${saved.name}" (${formatMs(saved.totalMs, true)})`,
         'success',
+        {
+          durationMs: UNDO_WINDOW_MS,
+          action: {
+            label: 'Undo',
+            onClick: () => {
+              void useStudyStore
+                .getState()
+                .undoLastDiscard()
+                .then((restored) => {
+                  if (restored) showToast('Saved session restored', 'success');
+                });
+            },
+          },
+        },
       );
     } else {
       showToast('Track at least 1 second before saving', 'error');
@@ -652,6 +737,19 @@ function Stopwatch() {
               <strong>{formatMs(liveTodayTotalMs, true)}</strong>
             </div>
 
+            {typeof window !== 'undefined' &&
+              typeof window.electronAPI?.appToggleMiniWindow === 'function' && (
+                <button
+                  type="button"
+                  className="meta-pill meta-pill-btn"
+                  onClick={() => void window.electronAPI.appToggleMiniWindow()}
+                  title="Switch to floating Mini Timer (hides main window)"
+                >
+                  <IconPictureInPicture size={13} />
+                  <span>Mini</span>
+                </button>
+              )}
+
             <button
               type="button"
               className={`meta-pill meta-pill-btn zen-toggle-btn ${
@@ -772,6 +870,58 @@ function Stopwatch() {
                 }}
                 onBlur={() => void flushPendingMeta()}
               />
+
+            <div
+              className={`video-length-chip ${
+                videoLengthInput.trim() ? 'has-value' : ''
+              }`}
+              title="Lecture video duration (e.g. 1h 45m, 90m, 1:45)"
+            >
+              <IconVideo size={13} />
+              <input
+                type="text"
+                className="video-length-input mono"
+                placeholder="Video 1h 45m"
+                aria-label="Lecture video length"
+                value={videoLengthInput}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  lastTypedVideoRef.current = v;
+                  setVideoLengthInput(v);
+                }}
+                onBlur={() => void commitVideoLengthInput(videoLengthInput, true)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void commitVideoLengthInput(videoLengthInput, true);
+                    e.currentTarget.blur();
+                  } else if (e.key === 'Escape') {
+                    const revert = formatVideoLength(
+                      activeTimer.videoDurationSeconds,
+                    );
+                    setVideoLengthInput(revert);
+                    lastTypedVideoRef.current = revert;
+                    e.currentTarget.blur();
+                  }
+                }}
+              />
+              {videoLengthInput.trim() && (
+                <button
+                  type="button"
+                  className="video-length-clear"
+                  aria-label="Clear video length"
+                  title="Clear video length"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    setVideoLengthInput('');
+                    lastTypedVideoRef.current = '';
+                    void setActiveVideoDuration(null);
+                  }}
+                >
+                  <IconX size={11} />
+                </button>
+              )}
+            </div>
 
             <button
               type="button"

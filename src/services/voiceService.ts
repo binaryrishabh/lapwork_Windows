@@ -22,6 +22,10 @@ import {
   isSpeaking,
   speakFeedback,
 } from './ttsService';
+import {
+  formatVideoLength,
+  formatVideoLengthForSpeech,
+} from '../utils/videoLength';
 import type { VoiceCommand } from './voiceCommandParser';
 import {
   type VoiceMicSensitivity,
@@ -103,6 +107,8 @@ export type VoiceCommandStoreSlice = Pick<
   | 'resume'
   | 'setActiveTag'
   | 'renameActiveSession'
+  | 'setActiveVideoDuration'
+  | 'setLastSavedVideoDuration'
   | 'adjustActiveTimerByMs'
   | 'subtractActiveTime'
   | 'subtractFromSavedSession'
@@ -536,6 +542,58 @@ export async function executeVoiceCommand(
       break;
     }
 
+    case 'set_video_length': {
+      if (command.target === 'last_saved') {
+        const updated = await store.setLastSavedVideoDuration(
+          command.durationSeconds,
+        );
+        if (!updated) {
+          result = {
+            executed: false,
+            feedbackText: 'No saved session found',
+            toastMessage: 'No saved session to update',
+            tone: 'warning',
+          };
+        } else if (command.durationSeconds) {
+          const disp = formatVideoLength(command.durationSeconds);
+          const spk = formatVideoLengthForSpeech(command.durationSeconds);
+          result = {
+            executed: true,
+            feedbackText: `Set last lecture video length to ${spk}`,
+            toastMessage: `Last lecture video: ${disp}`,
+            tone: 'info',
+          };
+        } else {
+          result = {
+            executed: true,
+            feedbackText: 'Cleared last lecture video length',
+            toastMessage: 'Cleared last lecture video length',
+            tone: 'info',
+          };
+        }
+      } else {
+        await store.setActiveVideoDuration(command.durationSeconds, nowMs);
+        if (command.durationSeconds) {
+          const disp = formatVideoLength(command.durationSeconds);
+          const spk = formatVideoLengthForSpeech(command.durationSeconds);
+          result = {
+            executed: true,
+            feedbackText: `Video length set to ${spk}`,
+            toastMessage: `Video length: ${disp}`,
+            tone: 'info',
+          };
+        } else {
+          result = {
+            executed: true,
+            feedbackText: 'Cleared video length',
+            toastMessage: 'Cleared video length',
+            tone: 'info',
+          };
+        }
+      }
+      break;
+    }
+
     case 'discard': {
       const discarded = await store.discardWithUndo(nowMs);
       if (discarded) {
@@ -650,13 +708,36 @@ export async function executeVoiceCommand(
           }
           break;
         }
+        case 'open_mini_window':
+        case 'close_mini_window':
         case 'toggle_mini_window': {
+          const api =
+            typeof window !== 'undefined' ? window.electronAPI : undefined;
           if (
-            typeof window !== 'undefined' &&
-            typeof window.electronAPI?.appToggleMiniWindow === 'function'
+            command.action === 'toggle_mini_window' &&
+            typeof api?.appToggleMiniWindow === 'function'
           ) {
-            const res = await window.electronAPI.appToggleMiniWindow();
-            const label = res.visible ? 'Mini timer opened' : 'Mini timer closed';
+            const res = await api.appToggleMiniWindow();
+            const label = res.visible ? 'Mini timer opened' : 'Main window restored';
+            result = {
+              executed: true,
+              feedbackText: label,
+              toastMessage: label,
+              tone: 'info',
+            };
+          } else if (typeof api?.appSetMiniWindowMode === 'function') {
+            const wantOpen = command.action === 'open_mini_window';
+            const res = await api.appSetMiniWindowMode(wantOpen);
+            const label = res.visible ? 'Mini timer opened' : 'Main window restored';
+            result = {
+              executed: true,
+              feedbackText: label,
+              toastMessage: label,
+              tone: 'info',
+            };
+          } else if (typeof api?.appToggleMiniWindow === 'function') {
+            const res = await api.appToggleMiniWindow();
+            const label = res.visible ? 'Mini timer opened' : 'Main window restored';
             result = {
               executed: true,
               feedbackText: label,

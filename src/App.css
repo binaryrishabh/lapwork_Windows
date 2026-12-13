@@ -965,6 +965,63 @@ textarea.input-field {
   color: var(--text-primary);
 }
 
+.video-length-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  flex-shrink: 0;
+  transition: border-color var(--duration-fast) var(--ease-ui),
+    color var(--duration-fast) var(--ease-ui);
+}
+
+.video-length-chip:focus-within,
+.video-length-chip.has-value {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.video-length-input {
+  width: 82px;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  outline: none;
+}
+
+.video-length-chip.has-value .video-length-input {
+  width: 64px;
+}
+
+.video-length-input::placeholder {
+  color: var(--text-muted);
+}
+
+.video-length-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.video-length-clear:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
 .lecture-note-bar {
   width: 100%;
   margin-top: -10px;
@@ -1709,6 +1766,26 @@ textarea.input-field {
   background: var(--accent-running-soft);
 }
 
+.session-video-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  font-size: 10.5px;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.session-video-edit-input {
+  max-width: 132px;
+  min-width: 112px !important;
+  flex: 0 0 auto !important;
+}
+
 .session-row-note {
   white-space: nowrap;
   overflow: hidden;
@@ -2296,6 +2373,47 @@ textarea.input-field {
 .analytics-kpi-sub {
   font-size: 11.5px;
   color: var(--text-muted);
+}
+
+.video-coverage-banner {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  flex-wrap: wrap;
+  padding: 14px 18px;
+}
+
+.video-coverage-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.video-coverage-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.video-coverage-value {
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+}
+
+.video-coverage-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.video-coverage-divider {
+  width: 1px;
+  height: 36px;
+  background: var(--border-hairline);
 }
 
 .analytics-main-grid {
@@ -3210,6 +3328,16 @@ textarea.input-field {
     width: calc(100% - 24px);
     max-width: 420px;
     animation: none;
+  }
+}
+
+@media (max-width: 540px) {
+  .lecture-context-bar {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  .lecture-title-input {
+    min-width: 140px;
   }
 }
 

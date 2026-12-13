@@ -175,6 +175,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
   appHideToTrayFromVoice: () =>
     ipcRenderer.invoke("app:hide-to-tray-from-voice"),
   appToggleMiniWindow: () => ipcRenderer.invoke("app:toggle-mini-window"),
+  appSetMiniWindowMode: (enabled) =>
+    ipcRenderer.invoke("app:set-mini-window-mode", enabled),
   appGetCloseToTray: () => ipcRenderer.invoke("app:get-close-to-tray"),
   appSetCloseToTray: (enabled) =>
     ipcRenderer.invoke("app:set-close-to-tray", enabled),

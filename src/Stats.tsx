@@ -8,8 +8,10 @@ import { getLocalDateKey, type StudySession } from './types/study';
 import { formatFullDate, formatMs } from './utils/formatTime';
 import { computeStudyStreaks, extractDateKey } from './utils/studyMetrics';
 import { getActiveTagsFromSettings, getSubjectMeta } from './utils/subjects';
+import { formatVideoLength } from './utils/videoLength';
 import StatsCards, { type AnalyticsSummary } from './Components/StatsCards';
 import TimeChart, { type ChartBarPoint } from './Components/TimeChart';
+import { IconVideo } from './Components/icons';
 
 type AnalyticsPeriod = 'week' | 'month' | 'year';
 
@@ -37,7 +39,7 @@ function Stats() {
     Number(settings.weekday_goal_hours ?? DEFAULT_WEEKDAY_GOAL_HOURS) ||
     DEFAULT_WEEKDAY_GOAL_HOURS;
 
-  const { summary, chartPoints, subjectBreakdown, periodLabel } = useMemo(() => {
+  const { summary, chartPoints, subjectBreakdown, periodLabel, videoCoverage } = useMemo(() => {
     const now = new Date();
     now.setHours(0, 0, 0, 0);
     const streaks = computeStudyStreaks(sessions, now);
@@ -195,11 +197,31 @@ function Stats() {
           ? 'Last 30 local days'
           : `${now.getFullYear()} monthly breakdown`;
 
+    let totalVideoSeconds = 0;
+    let studiedVideoMs = 0;
+    let videoSessionsCount = 0;
+    for (const s of periodSessions) {
+      const vidSec = Number(s.videoDurationSeconds || 0);
+      if (Number.isFinite(vidSec) && vidSec > 0) {
+        totalVideoSeconds += vidSec;
+        studiedVideoMs += Math.max(0, s.totalMs);
+        videoSessionsCount += 1;
+      }
+    }
+    const paceRatio =
+      totalVideoSeconds > 0 ? studiedVideoMs / 1000 / totalVideoSeconds : 0;
+
     return {
       summary: summaryObj,
       chartPoints: points,
       subjectBreakdown: breakdown,
       periodLabel: label,
+      videoCoverage: {
+        count: videoSessionsCount,
+        totalVideoSeconds,
+        studiedVideoMs,
+        paceRatio,
+      },
     };
   }, [sessions, settings, period]);
 
@@ -236,6 +258,36 @@ function Stats() {
       </header>
 
       <StatsCards summary={summary} />
+
+      {videoCoverage.count > 0 && (
+        <section className="surface-card video-coverage-banner">
+          <div className="video-coverage-item">
+            <span className="video-coverage-label">
+              <IconVideo size={14} /> Total Video Covered
+            </span>
+            <strong className="video-coverage-value mono">
+              {formatVideoLength(videoCoverage.totalVideoSeconds)}
+            </strong>
+            <span className="video-coverage-sub">
+              Across {videoCoverage.count} logged lecture
+              {videoCoverage.count === 1 ? '' : 's'}
+            </span>
+          </div>
+
+          <div className="video-coverage-divider" aria-hidden="true" />
+
+          <div className="video-coverage-item">
+            <span className="video-coverage-label">Study-to-Video Pace</span>
+            <strong className="video-coverage-value mono">
+              {videoCoverage.paceRatio.toFixed(2)}×
+            </strong>
+            <span className="video-coverage-sub">
+              Studied {formatMs(videoCoverage.studiedVideoMs, true)} vs{' '}
+              {formatVideoLength(videoCoverage.totalVideoSeconds)} video
+            </span>
+          </div>
+        </section>
+      )}
 
       <div className="analytics-main-grid">
         <section className="surface-card">

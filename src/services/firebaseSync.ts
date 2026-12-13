@@ -38,6 +38,13 @@ export interface FirebaseSyncCallbacks {
 const SYNC_APP_NAME = 'lapwork-sync';
 const TEST_APP_NAME = 'lapwork-sync-test';
 
+function normalizeVideoSecField(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return Math.min(86400, Math.round(n));
+}
+
 function serializeTimerForFirestore(timer: ActiveTimerState): Record<string, unknown> {
   return {
     status: timer.status,
@@ -45,6 +52,7 @@ function serializeTimerForFirestore(timer: ActiveTimerState): Record<string, unk
     lectureName: timer.lectureName ?? '',
     subject: timer.subject || 'General',
     note: timer.note ?? '',
+    videoDurationSeconds: normalizeVideoSecField(timer.videoDurationSeconds),
     startedAtEpochMs: timer.startedAtEpochMs ?? null,
     sessionStartedAtIso: timer.sessionStartedAtIso ?? null,
     accumulatedMs: Math.round(timer.accumulatedMs || 0),
@@ -67,6 +75,7 @@ function serializeSessionForFirestore(session: StudySession): Record<string, unk
     subtractedMs: Math.round(session.subtractedMs || 0),
     totalMs: Math.round(session.totalMs || 0),
     note: session.note || '',
+    videoDurationSeconds: normalizeVideoSecField(session.videoDurationSeconds),
     laps: session.laps ?? [],
     distractions: session.distractions ?? [],
     createdAt: session.createdAt || '',
@@ -87,6 +96,9 @@ function normalizeRemoteTimer(raw: Record<string, unknown>): ActiveTimerState | 
     lectureName: typeof raw.lectureName === 'string' ? raw.lectureName : '',
     subject: typeof raw.subject === 'string' && raw.subject ? raw.subject : 'General',
     note: typeof raw.note === 'string' ? raw.note : '',
+    videoDurationSeconds: normalizeVideoSecField(
+      raw.videoDurationSeconds ?? raw.video_duration_seconds,
+    ),
     startedAtEpochMs:
       typeof raw.startedAtEpochMs === 'number' ? raw.startedAtEpochMs : null,
     sessionStartedAtIso:
@@ -116,6 +128,9 @@ function normalizeRemoteSession(
     subtractedMs: Number(raw.subtractedMs || 0),
     totalMs: Number(raw.totalMs || 0),
     note: typeof raw.note === 'string' ? raw.note : '',
+    videoDurationSeconds: normalizeVideoSecField(
+      raw.videoDurationSeconds ?? raw.video_duration_seconds,
+    ),
     laps: Array.isArray(raw.laps) ? (raw.laps as StudySession['laps']) : [],
     distractions: Array.isArray(raw.distractions)
       ? (raw.distractions as StudySession['distractions'])

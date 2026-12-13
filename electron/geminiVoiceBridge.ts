@@ -469,14 +469,14 @@ function buildGeminiVoicePrompt(req: GeminiInterpretRequest): string {
     "",
     "CRITICAL WAKE-WORD RULE:",
     req.wakeStage === "standby"
-      ? `- Voice stage is STANDBY. Execute commands when the speaker addresses "${req.wakeWord}" (or slight ASR variant like "tymer"/"hey ${req.wakeWord}") OR clearly issues a direct Lapwork command ("start the session", "pause", "resume", "delete the session", "undo", "wapas lao", "galti se ho gaya", "resume last session", "open settings", "light mode", "dark mode", "aaj kitni padhai hui", etc.).`
+      ? `- Voice stage is STANDBY. Wake word is "${req.wakeWord}" (English "Timer", Hindi "टाइमर", or tiny ASR slip "tymer"). You MUST ONLY execute commands when the speaker EXPLICITLY spoke the wake word "${req.wakeWord}" / "टाइमर" (either standalone "${req.wakeWord}" -> [{"intent":"wake"}], OR one-shot "${req.wakeWord} <command>" in the same utterance -> [{"intent":"wake"}, ...actions])${req.canUndoDiscard ? `, OR explicitly said "undo" / "वापस लाओ" / "ग़लती से हो गया" to restore the active undo snapshot` : ""}.`
       : `- Voice stage is AWAKE. The user is actively giving a command and does NOT need to repeat "${req.wakeWord}".`,
     req.wakeStage === "standby"
-      ? `- If speech is standby wake-word ONLY (e.g. "${req.wakeWord}", "hey ${req.wakeWord}"), output intent "wake".`
+      ? `- STRICT STANDBY BLOCK: If the speaker did NOT actually say "${req.wakeWord}" / "टाइमर" in this audio clip${req.canUndoDiscard ? " (and did not say undo)" : ""}, NEVER output wake, start, pause, resume, rename, set_tag, set_video_length, navigate, set_theme, app_action, or any executable command — even if background speech or lecture audio contains words like "start", "pause", "stop", "lecture", "delete", or "save". You MUST return {"transcript":"...","actions":[{"intent":"none","reason":"no-wake-word"}]}.`
       : `- If speech is just "${req.wakeWord}" alone, output intent "wake".`,
-    req.wakeStage === "standby"
-      ? "- If audio is background lecture speech (YouTube, teacher explaining topics, unrelated conversation, noise) with NO app command, MUST return {\"transcript\":\"...\",\"actions\":[{\"intent\":\"none\"}]} (or intent \"ignored\" reason \"no-wake-word\")."
-      : "- If audio is silence, noise, or clearly unrelated background speech with NO app command, return {\"transcript\":\"...\",\"actions\":[{\"intent\":\"none\"}]}.",
+    req.wakeStage === "awake"
+      ? "- If audio is silence, noise, or clearly unrelated background speech with NO app command, return {\"transcript\":\"...\",\"actions\":[{\"intent\":\"none\"}]}."
+      : "",
     "",
     "CRITICAL SEPARATION: TOPIC/TAG (`set_tag`) VS SESSION TITLE (`rename`):",
     '- Use `"set_tag"` (`{"intent":"set_tag","tag":"CODE"}`) when changing ONLY the Subject/Topic dropdown (e.g. "change topic to Engineering Mathematics", "टॉपिक इंजीनियरिंग मैथमेटिक्स कर दो", "सब्जेक्ट OS लगा दो", "switch tag to DSA"). NEVER overwrite session title for a topic/subject change!',
@@ -501,17 +501,18 @@ function buildGeminiVoicePrompt(req: GeminiInterpretRequest): string {
     '- "next": save current session and start next (optional `title` and `tag`).',
     '- "set_tag": change active Topic/Subject dropdown ONLY (`tag` matched strictly from Available tag codes).',
     '- "rename": change active session title ONLY (cleaned `title`, `tag: null` unless explicitly spoken).',
+    '- "set_video_length": log or clear lecture video duration (`durationSeconds`: integer seconds or `null` to clear, `target`: "active"|"last_saved"). Examples: "इस लेक्चर की वीडियो लेंथ 1 घंटा 45 मिनट डाल दो" -> `{"intent":"set_video_length","durationSeconds":6300,"target":"active"}`; "वीडियो लेंथ 90 मिनट कर दो" -> `5400`; "ये वीडियो 2 घंटे 10 मिनट की है" -> `7800`; "पिछले लेक्चर की वीडियो लेंथ 1 घंटा 20 मिनट कर दो" -> `{"intent":"set_video_length","durationSeconds":4800,"target":"last_saved"}`; "वीडियो लेंथ हटा दो" -> `{"intent":"set_video_length","durationSeconds":null,"target":"active"}`. Chainable with start/rename/set_tag!',
     '- "discard": discard/delete active running or paused session ("delete", "delete the session", "discard", "isko delete kar do", "hata do").',
     '- "undo_discard": undo recent discard OR accidental save in Standby or Awake ("undo", "वापस लाओ", "ग़लती से हो गया", "restore").',
     '- "navigate": open screen/tab (`target`: "focus"|"history"|"analytics"|"settings", optional `settingsTab`: "general"|"voice"|"guard"|"sync"|"updates"). E.g. "स्टार्टस / स्टैट्स ओपन करो" -> target:"analytics"; "वॉइस सेटिंग्स खोलो" -> target:"settings", settingsTab:"voice".',
     '- "set_theme": switch appearance (`theme`: "dark"|"light"|"toggle"). E.g. "डार्क मोड से लाइट मोड कर दो" -> theme:"light".',
-    '- "app_action": global action (`action`: "sync_now"|"toggle_mini_window"|"camera_guard_on"|"camera_guard_off"|"mute_tts"|"unmute_tts").',
+    '- "app_action": global action (`action`: "sync_now"|"open_mini_window"|"close_mini_window"|"toggle_mini_window"|"camera_guard_on"|"camera_guard_off"|"mute_tts"|"unmute_tts"). E.g. "mini window kholo" / "मिनी विंडो खोलो" -> "open_mini_window"; "mini window band karo" / "main window kholo" / "बड़ी विंडो खोलो" -> "close_mini_window".',
     '- "query_stats": speak live stats without leaving screen (`scope`: "today"|"week"|"streak"|"active"). E.g. "आज कितनी पढ़ाई हुई?" -> scope:"today"; "मेरी स्ट्रीक कितनी है?" -> scope:"streak"; "अभी कितना टाइम हो गया?" -> scope:"active".',
     '- "open_window": restore/maximize main desktop window.',
     '- "hide_window": hide/minimize app to System Tray.',
     '- "sleep_voice": return voice assistant to Standby.',
     '- "mic_off": turn voice microphone off completely.',
-    '- "none": speech is not an app command (use cleanly for background speech).',
+    '- "none": speech is not an app command (use strictly for Standby speech without wake word or background speech).',
     "",
     "OUTPUT FORMAT (JSON ONLY):",
     '- Single OR multi-step chained request: {"transcript":"exact words heard in clean English/Latin script","actions":[{"intent":"..."}]}',

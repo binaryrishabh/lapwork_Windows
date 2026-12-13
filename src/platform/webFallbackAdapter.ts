@@ -117,6 +117,16 @@ export const webFallbackAdapter: PlatformAdapter = {
       ...(patch.subtractedMs !== undefined
         ? { subtractedMs: Math.round(patch.subtractedMs) }
         : {}),
+      ...(patch.videoDurationSeconds !== undefined
+        ? {
+            videoDurationSeconds:
+              patch.videoDurationSeconds !== null &&
+              Number.isFinite(patch.videoDurationSeconds) &&
+              patch.videoDurationSeconds > 0
+                ? Math.min(86400, Math.round(patch.videoDurationSeconds))
+                : null,
+          }
+        : {}),
       updatedAt: nowIso,
       syncStatus: 'pending',
     };

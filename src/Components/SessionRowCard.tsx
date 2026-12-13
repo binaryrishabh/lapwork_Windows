@@ -6,10 +6,19 @@ import {
   formatMs,
   formatTimeRange,
 } from '../utils/formatTime';
+import { formatVideoLength, parseVideoLengthInput } from '../utils/videoLength';
 import { getSubjectMeta } from '../utils/subjects';
 import SubjectPicker from './SubjectPicker';
 import { showToast } from './Toast';
-import { IconCheck, IconEdit, IconMinus, IconPlay, IconTrash, IconX } from './icons';
+import {
+  IconCheck,
+  IconEdit,
+  IconMinus,
+  IconPlay,
+  IconTrash,
+  IconVideo,
+  IconX,
+} from './icons';
 
 interface SessionRowCardProps {
   session: StudySession;
@@ -20,7 +29,13 @@ interface SessionRowCardProps {
   ) => Promise<{ deltaMs: number; remainingMs: number }>;
   onEdit: (
     id: string,
-    patch: { name?: string; subject?: string; note?: string; totalMs?: number },
+    patch: {
+      name?: string;
+      subject?: string;
+      note?: string;
+      totalMs?: number;
+      videoDurationSeconds?: number | null;
+    },
   ) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
   onResumeSession?: (id: string) => void;
@@ -43,6 +58,9 @@ const SessionRowCard: React.FC<SessionRowCardProps> = React.memo(
   );
   const [editMinutes, setEditMinutes] = useState(
     String(Math.floor((session.totalMs % 3_600_000) / 60_000)),
+  );
+  const [editVideoLength, setEditVideoLength] = useState(
+    formatVideoLength(session.videoDurationSeconds),
   );
 
   const customTagsJson = useStudyStore((s) => s.settings.custom_tags_json);
@@ -70,6 +88,7 @@ const SessionRowCard: React.FC<SessionRowCardProps> = React.memo(
     const totalMins = Math.round(session.totalMs / 60_000);
     setEditHours(String(Math.floor(totalMins / 60)));
     setEditMinutes(String(totalMins % 60));
+    setEditVideoLength(formatVideoLength(session.videoDurationSeconds));
     setSubMenuOpen(false);
     setConfirmDelete(false);
     setIsEditing(true);
@@ -119,11 +138,22 @@ const SessionRowCard: React.FC<SessionRowCardProps> = React.memo(
     const m = Math.max(0, Number.parseInt(editMinutes || '0', 10) || 0);
     const nextTotalMs = (h * 60 + m) * 60_000;
 
+    const trimmedVideo = editVideoLength.trim();
+    let parsedVideoSeconds: number | null = null;
+    if (trimmedVideo) {
+      parsedVideoSeconds = parseVideoLengthInput(trimmedVideo);
+      if (parsedVideoSeconds === null) {
+        showToast('Enter video length like 1h 45m, 90m, or 1:45', 'error');
+        return;
+      }
+    }
+
     await onEdit(session.id, {
       name: editName.trim() || 'Untitled Session',
       subject: editSubject,
       note: editNote.trim(),
       totalMs: nextTotalMs,
+      videoDurationSeconds: parsedVideoSeconds,
     });
     setIsEditing(false);
     showToast('Session updated', 'success');
@@ -177,6 +207,15 @@ const SessionRowCard: React.FC<SessionRowCardProps> = React.memo(
                   {session.subtractedMs > 0
                     ? `−${formatMinutesRounded(session.subtractedMs)} adj`
                     : `+${formatMinutesRounded(Math.abs(session.subtractedMs))} added`}
+                </span>
+              )}
+              {(session.videoDurationSeconds ?? 0) > 0 && (
+                <span
+                  className="session-video-pill mono"
+                  title="Lecture video length"
+                >
+                  <IconVideo size={11} />
+                  Video {formatVideoLength(session.videoDurationSeconds)}
                 </span>
               )}
               {session.note && (
@@ -344,6 +383,15 @@ const SessionRowCard: React.FC<SessionRowCardProps> = React.memo(
                 <span>m</span>
               </label>
             </div>
+
+            <input
+              type="text"
+              className="input-field input-sm session-video-edit-input mono"
+              value={editVideoLength}
+              onChange={(e) => setEditVideoLength(e.target.value)}
+              placeholder="Video len (1h 45m)"
+              title="Lecture video length (e.g. 1h 45m, 90m, 1:45, or blank to clear)"
+            />
 
             <input
               type="text"

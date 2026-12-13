@@ -70,6 +70,7 @@ export interface StudySession {
   subtractedMs: number;
   totalMs: number;
   note: string;
+  videoDurationSeconds?: number | null;
   laps?: StudyLap[];
   distractions?: StudyDistraction[];
   createdAt: string;
@@ -87,6 +88,7 @@ export interface ActiveTimerState {
   lectureName: string;
   subject: string;
   note: string;
+  videoDurationSeconds?: number | null;
   startedAtEpochMs: number | null;
   sessionStartedAtIso: string | null;
   accumulatedMs: number;
@@ -103,6 +105,7 @@ export interface SessionUpdatePatch {
   totalMs?: number;
   rawMs?: number;
   subtractedMs?: number;
+  videoDurationSeconds?: number | null;
 }
 
 /**

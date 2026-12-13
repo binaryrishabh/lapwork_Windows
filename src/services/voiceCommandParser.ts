@@ -1,3 +1,8 @@
+import {
+  normalizeVideoDurationSeconds,
+  parseVideoLengthInput,
+} from '../utils/videoLength';
+
 export type VoiceAppTarget = 'focus' | 'history' | 'analytics' | 'settings';
 export type VoiceSettingsTabTarget =
   | 'general'
@@ -8,6 +13,8 @@ export type VoiceSettingsTabTarget =
 export type VoiceAppActionKind =
   | 'sync_now'
   | 'toggle_mini_window'
+  | 'open_mini_window'
+  | 'close_mini_window'
   | 'camera_guard_on'
   | 'camera_guard_off'
   | 'mute_tts'
@@ -26,6 +33,11 @@ export type VoiceCommand =
   | { type: 'next'; lectureName: string; subject?: string }
   | { type: 'set_tag'; subject: string }
   | { type: 'rename'; lectureName: string; subject?: string }
+  | {
+      type: 'set_video_length';
+      durationSeconds: number | null;
+      target: 'active' | 'last_saved';
+    }
   | { type: 'discard' }
   | { type: 'undo_discard' }
   | { type: 'total' }
@@ -469,6 +481,80 @@ function normalizeLectureCode(rawRest: string): string {
   return source.charAt(0).toUpperCase() + source.slice(1);
 }
 
+export function transcriptContainsWakeWord(
+  transcript: string,
+  wakeWord: string = 'timer',
+): boolean {
+  const clean = normalizeText(transcript);
+  if (!clean) return false;
+  const normWake = normalizeText(wakeWord) || 'timer';
+
+  if (normWake === 'timer') {
+    if (/\b(?:timer|tymer)(?:'s|s)?\b/i.test(clean)) return true;
+    return /(?:^|[\s,.;:!?"'()[\]{}])टाइमर(?=$|[\s,.;:!?"'()[\]{}])/.test(clean);
+  }
+
+  const escaped = normWake.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const wordRe = new RegExp(
+    `(?:^|[\\s,.;:!?"'()[\\]{}])${escaped}(?:'s|s)?(?=$|[\\s,.;:!?"'()[\\]{}])`,
+    'i',
+  );
+  return wordRe.test(clean);
+}
+
+/**
+ * Hard code guard enforced whenever the voice engine is in Standby:
+ * blocks all commands UNLESS the batch explicitly contains a `wake` command,
+ * the transcript explicitly contains the wake word, OR the user said `undo`
+ * while an active 15s discard/save undo window is live.
+ */
+export function filterCommandsForStandbyWake(
+  commands: VoiceCommand[],
+  transcript: string,
+  wakeWord: string = 'timer',
+  canUndoDiscard: boolean = false,
+): {
+  allowed: boolean;
+  commands: VoiceCommand[];
+  blockedReason?: 'no-wake-word';
+} {
+  const nonIgnored = commands.filter((c) => c.type !== 'ignored');
+  if (nonIgnored.length === 0) {
+    const fallback =
+      commands.length > 0
+        ? commands
+        : ([
+            {
+              type: 'ignored',
+              reason: 'no-wake-word',
+              raw: transcript,
+            },
+          ] satisfies VoiceCommand[]);
+    return { allowed: false, commands: fallback, blockedReason: 'no-wake-word' };
+  }
+
+  const hasWakeCmd = nonIgnored.some((c) => c.type === 'wake');
+  const hasWakeTranscript = transcriptContainsWakeWord(transcript, wakeWord);
+  const isUndoOnly =
+    canUndoDiscard && nonIgnored.every((c) => c.type === 'undo_discard');
+
+  if (hasWakeCmd || hasWakeTranscript || isUndoOnly) {
+    return { allowed: true, commands: nonIgnored };
+  }
+
+  return {
+    allowed: false,
+    commands: [
+      {
+        type: 'ignored',
+        reason: 'no-wake-word',
+        raw: transcript,
+      },
+    ],
+    blockedReason: 'no-wake-word',
+  };
+}
+
 export function parseBareCommand(
   transcript: string,
   customTags?: VoiceCustomTagInput[],
@@ -670,7 +756,32 @@ export function parseVoiceTranscript(
   if (
     matchesRelaxedCommand(
       remainder,
-      ['toggle mini window', 'open mini window', 'close mini window', 'mini window'],
+      ['open mini window', 'show mini window', 'mini window kholo', 'mini window open karo', 'mini timer'],
+      [],
+    )
+  ) {
+    return { type: 'app_action', action: 'open_mini_window' };
+  }
+  if (
+    matchesRelaxedCommand(
+      remainder,
+      [
+        'close mini window',
+        'exit mini window',
+        'mini window band karo',
+        'restore main window',
+        'main window kholo',
+        'badi window kholo',
+      ],
+      [],
+    )
+  ) {
+    return { type: 'app_action', action: 'close_mini_window' };
+  }
+  if (
+    matchesRelaxedCommand(
+      remainder,
+      ['toggle mini window', 'mini window'],
       [],
     )
   ) {
@@ -687,6 +798,42 @@ export function parseVoiceTranscript(
   }
   if (matchesRelaxedCommand(remainder, ['unmute tts', 'unmute voice reply', 'unmute replies'], [])) {
     return { type: 'app_action', action: 'unmute_tts' };
+  }
+
+  // Lecture video length tracking (set / clear for active or last saved session)
+  if (
+    /\b(?:video\s*(?:length|len|duration)|वीडियो\s*लेंथ)\b/i.test(remainder)
+  ) {
+    const isLastTarget = /\b(?:last|previous|pichla|pichle|पिछले)\b/i.test(
+      remainder,
+    );
+    const target: 'active' | 'last_saved' = isLastTarget
+      ? 'last_saved'
+      : 'active';
+    if (/\b(?:remove|clear|delete|hata|reset)\b/i.test(remainder) || /हटा/.test(remainder)) {
+      return { type: 'set_video_length', durationSeconds: null, target };
+    }
+    const afterLabel = remainder
+      .replace(/^.*?\b(?:video\s*(?:length|len|duration)|वीडियो\s*लेंथ)\b/i, '')
+      .replace(/^(?:\s+(?:to|is|of|for|ko|ki|ka|set|daal do|dal do|kar do|rakh do))+/i, '')
+      .replace(/\s+(?:kar do|daal do|dal do|rakh do|hai|please|now)$/gi, '')
+      .trim();
+    const directSecs = parseVideoLengthInput(afterLabel);
+    if (directSecs !== null) {
+      return {
+        type: 'set_video_length',
+        durationSeconds: directSecs,
+        target,
+      };
+    }
+    const spokenMins = parseSpokenMinutes(afterLabel);
+    if (spokenMins !== null) {
+      return {
+        type: 'set_video_length',
+        durationSeconds: normalizeVideoDurationSeconds(spokenMins * 60),
+        target,
+      };
+    }
   }
 
   // App-wide Navigation

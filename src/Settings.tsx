@@ -28,6 +28,7 @@ import type {
 } from './types/global';
 import type { VoiceEngineMode } from './services/hybridVoiceController';
 import { formatMs } from './utils/formatTime';
+import { formatVideoLength } from './utils/videoLength';
 import { showToast } from './Components/Toast';
 import VoiceMicMeter from './Components/VoiceMicMeter';
 import {
@@ -91,6 +92,8 @@ function buildSessionsCsv(sessions: StudySession[]): string {
     'NetMinutes',
     'RawMinutes',
     'AdjustedMinutes',
+    'VideoLengthMinutes',
+    'VideoLength',
     'Note',
     'DeviceID',
   ].join(',');
@@ -101,6 +104,10 @@ function buildSessionsCsv(sessions: StudySession[]): string {
       const netMin = Math.round((Math.max(0, s.totalMs) / 60_000) * 100) / 100;
       const rawMin = Math.round((Math.max(0, s.rawMs) / 60_000) * 100) / 100;
       const adjMin = Math.round((-s.subtractedMs / 60_000) * 100) / 100;
+      const vidSec = Number(s.videoDurationSeconds || 0);
+      const vidMin =
+        vidSec > 0 ? Math.round((vidSec / 60) * 100) / 100 : '';
+      const vidFmt = vidSec > 0 ? formatVideoLength(vidSec) : '';
       return [
         escapeCsvCell(s.date),
         escapeCsvCell(s.subject || 'General'),
@@ -110,6 +117,8 @@ function buildSessionsCsv(sessions: StudySession[]): string {
         escapeCsvCell(netMin),
         escapeCsvCell(rawMin),
         escapeCsvCell(adjMin),
+        escapeCsvCell(vidMin),
+        escapeCsvCell(vidFmt),
         escapeCsvCell(s.note || ''),
         escapeCsvCell(s.deviceId || ''),
       ].join(',');
@@ -162,6 +171,7 @@ function Settings() {
   const voiceError = useStudyStore((s) => s.voiceError);
 
   const setSetting = useStudyStore((s) => s.setSetting);
+  const importSessions = useStudyStore((s) => s.importSessions);
   const testSheetsConnection = useStudyStore((s) => s.testSheetsConnection);
   const syncDateToSheetsNow = useStudyStore((s) => s.syncDateToSheetsNow);
   const syncRecentDaysToSheets = useStudyStore((s) => s.syncRecentDaysToSheets);
@@ -1203,6 +1213,33 @@ function Settings() {
       'text/csv;charset=utf-8',
     );
     showToast(`Exported ${active.length} sessions to CSV`, 'success');
+  };
+
+  const jsonImportRef = React.useRef<HTMLInputElement>(null);
+
+  const handleImportJsonFile = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const list = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.sessions)
+          ? parsed.sessions
+          : null;
+      if (!list) {
+        showToast('Expected a JSON array of Lapwork sessions', 'error');
+        return;
+      }
+      const imported = await importSessions(list);
+      showToast(`Imported ${imported} session${imported === 1 ? '' : 's'}`, 'success');
+    } catch {
+      showToast('Could not parse JSON backup file', 'error');
+    }
   };
 
   const isSheetsBusy =
@@ -2775,6 +2812,20 @@ function Settings() {
                   >
                     Export CSV
                   </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-surface"
+                    onClick={() => jsonImportRef.current?.click()}
+                  >
+                    Import JSON
+                  </button>
+                  <input
+                    ref={jsonImportRef}
+                    type="file"
+                    accept=".json,application/json"
+                    style={{ display: 'none' }}
+                    onChange={(e) => void handleImportJsonFile(e)}
+                  />
                 </div>
               </section>
             </>

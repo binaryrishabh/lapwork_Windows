@@ -340,6 +340,7 @@ export interface ElectronAPI {
   appOpenMainFromVoice: () => Promise<{ ok: boolean }>;
   appHideToTrayFromVoice: () => Promise<{ ok: boolean }>;
   appToggleMiniWindow: () => Promise<{ visible: boolean }>;
+  appSetMiniWindowMode: (enabled: boolean) => Promise<{ visible: boolean }>;
   appGetCloseToTray: () => Promise<{ enabled: boolean }>;
   appSetCloseToTray: (
     enabled: boolean,

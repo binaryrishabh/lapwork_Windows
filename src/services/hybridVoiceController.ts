@@ -4,7 +4,10 @@ import type {
   SileroVadEngine,
 } from './sileroVadEngine';
 import { isSpeaking, registerPlaybackMuteHandler } from './ttsService';
-import type { VoiceCommand } from './voiceCommandParser';
+import {
+  filterCommandsForStandbyWake,
+  type VoiceCommand,
+} from './voiceCommandParser';
 import {
   buildVoskGrammar,
   getVoskVoiceEngine,
@@ -859,16 +862,43 @@ export class ElectronHybridVoiceController {
 
       if (res.ok && res.command) {
         this.sm.onGeminiSuccess();
-        const commands = res.commands ?? [res.command];
-        const nextStage = this.sm.applyRecognizedCommandStage(commands);
+        const rawCommands = res.commands ?? [res.command];
+        const transcript = res.transcript || res.command.transcript || '';
+
+        if (cmdCtx.wakeStage !== 'awake') {
+          const gate = filterCommandsForStandbyWake(
+            rawCommands,
+            transcript,
+            activeWakeWord,
+            Boolean(cmdCtx.canUndoDiscard),
+          );
+          if (!gate.allowed) {
+            onEvent({ type: 'partial', text: '' });
+            return;
+          }
+          const nextStage = this.sm.applyRecognizedCommandStage(gate.commands);
+          if (nextStage) {
+            this.vad?.setStage(nextStage);
+          }
+          onEvent({
+            type: 'command',
+            command: gate.commands[0],
+            commands: gate.commands,
+            text: transcript,
+            ...(nextStage ? { stage: nextStage } : {}),
+          });
+          return;
+        }
+
+        const nextStage = this.sm.applyRecognizedCommandStage(rawCommands);
         if (nextStage) {
           this.vad?.setStage(nextStage);
         }
         onEvent({
           type: 'command',
           command: res.command,
-          commands,
-          text: res.transcript || res.command.transcript || '',
+          commands: rawCommands,
+          text: transcript,
           ...(nextStage ? { stage: nextStage } : {}),
         });
         return;
