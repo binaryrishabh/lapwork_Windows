@@ -40,6 +40,13 @@ export const GATE_SUBJECTS: readonly StudyTag[] = [
 
 export type SyncStatus = 'pending' | 'synced';
 
+export type SessionItemType =
+  | 'Lecture'
+  | 'Annotated Notes'
+  | 'PYQ'
+  | 'HW'
+  | 'Revision';
+
 export interface StudyLap {
   id: string;
   number: number;
@@ -79,9 +86,12 @@ export interface StudySession {
   endedAt: string;
   rawMs: number;
   subtractedMs: number;
+  subtractedSeconds?: number;
   totalMs: number;
   note: string;
   videoDurationSeconds?: number | null;
+  itemType?: SessionItemType | null;
+  notesDone?: boolean | null;
   laps?: StudyLap[];
   distractions?: StudyDistraction[];
   createdAt: string;
@@ -157,6 +167,9 @@ export interface ActiveTimerState {
   sessionStartedAtIso: string | null;
   accumulatedMs: number;
   subtractedMs: number;
+  subtractedSeconds?: number;
+  itemType?: SessionItemType | null;
+  notesDone?: boolean | null;
   version: number;
   updatedAtEpochMs: number;
   updatedByDeviceId: string;
@@ -170,7 +183,10 @@ export interface SessionUpdatePatch {
   totalMs?: number;
   rawMs?: number;
   subtractedMs?: number;
+  subtractedSeconds?: number;
   videoDurationSeconds?: number | null;
+  itemType?: SessionItemType | null;
+  notesDone?: boolean | null;
 }
 
 /**

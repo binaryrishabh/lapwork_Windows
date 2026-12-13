@@ -275,17 +275,25 @@ export type VoiceReplyKey =
   | 'nudge_off'
   | 'nudge_snooze'
   | 'tts_voice_set'
-  | 'today_total';
+  | 'today_total'
+  | 'staging_pushed'
+  | 'staging_error';
 
 export function formatVoiceReply(
   key: VoiceReplyKey,
-  params: { title?: string; duration?: string; minutes?: number } = {},
+  params: {
+    title?: string;
+    duration?: string;
+    minutes?: number;
+    count?: number;
+  } = {},
   lang: 'hindi' | 'english' = 'english',
 ): string {
   const isHi = lang === 'hindi';
   const title = (params.title || '').trim();
   const dur = (params.duration || '').trim();
   const mins = params.minutes ?? 0;
+  const count = params.count ?? 0;
 
   switch (key) {
     case 'started':
@@ -334,6 +342,16 @@ export function formatVoiceReply(
       return isHi ? 'आवाज़ अपडेट हो गई।' : 'Voice updated.';
     case 'today_total':
       return isHi ? `आज कुल ${dur} पढ़ाई हुई।` : `Today total is ${dur}.`;
+    case 'staging_pushed':
+      return isHi
+        ? count > 0
+          ? `आज के ${count} सेशन शीट में पुश कर दिए।`
+          : 'शीट में लॉग पुश हो गया।'
+        : count > 0
+          ? `Pushed ${count} saved session${count === 1 ? '' : 's'} to staging sheet.`
+          : 'Staging sheet updated.';
+    case 'staging_error':
+      return isHi ? 'शीट पुश नहीं हो पाया।' : 'Staging push failed.';
   }
 }
 

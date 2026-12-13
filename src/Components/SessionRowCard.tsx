@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useStudyStore } from '../store/useStudyStore';
-import type { StudySession } from '../types/study';
+import type { SessionItemType, StudySession } from '../types/study';
 import {
   formatMinutesRounded,
   formatMs,
@@ -38,6 +38,8 @@ interface SessionRowCardProps {
       note?: string;
       totalMs?: number;
       videoDurationSeconds?: number | null;
+      itemType?: SessionItemType | null;
+      notesDone?: boolean | null;
     },
   ) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
@@ -68,6 +70,12 @@ const SessionRowCard: React.FC<SessionRowCardProps> = React.memo(
   const [editVideoLength, setEditVideoLength] = useState(
     formatVideoLength(session.videoDurationSeconds),
   );
+  const [editItemType, setEditItemType] = useState<'' | SessionItemType>(
+    session.itemType ?? '',
+  );
+  const [editNotesDone, setEditNotesDone] = useState<'auto' | 'yes' | 'no'>(
+    session.notesDone === true ? 'yes' : session.notesDone === false ? 'no' : 'auto',
+  );
 
   const customTagsJson = useStudyStore((s) => s.settings.custom_tags_json);
   const chaptersCatalog = useStudyStore((s) => s.chapters);
@@ -97,6 +105,10 @@ const SessionRowCard: React.FC<SessionRowCardProps> = React.memo(
     setEditHours(String(Math.floor(totalMins / 60)));
     setEditMinutes(String(totalMins % 60));
     setEditVideoLength(formatVideoLength(session.videoDurationSeconds));
+    setEditItemType(session.itemType ?? '');
+    setEditNotesDone(
+      session.notesDone === true ? 'yes' : session.notesDone === false ? 'no' : 'auto',
+    );
     setSubMenuOpen(false);
     setConfirmDelete(false);
     setIsEditing(true);
@@ -163,6 +175,9 @@ const SessionRowCard: React.FC<SessionRowCardProps> = React.memo(
       note: editNote.trim(),
       totalMs: nextTotalMs,
       videoDurationSeconds: parsedVideoSeconds,
+      itemType: editItemType || null,
+      notesDone:
+        editNotesDone === 'yes' ? true : editNotesDone === 'no' ? false : null,
     });
     setIsEditing(false);
     showToast('Session updated', 'success');
@@ -425,6 +440,37 @@ const SessionRowCard: React.FC<SessionRowCardProps> = React.memo(
               placeholder="Video len (1h 45m)"
               title="Lecture video length (e.g. 1h 45m, 90m, 1:45, or blank to clear)"
             />
+
+            <select
+              className="input-field input-sm"
+              style={{ maxWidth: 145, flex: '0 0 auto' }}
+              value={editItemType}
+              onChange={(e) => setEditItemType(e.target.value as '' | SessionItemType)}
+              aria-label="Session item type"
+              title="Item type for GATE staging log"
+            >
+              <option value="">Type: Auto</option>
+              <option value="Lecture">Lecture</option>
+              <option value="Annotated Notes">Annotated Notes</option>
+              <option value="PYQ">PYQ</option>
+              <option value="HW">HW</option>
+              <option value="Revision">Revision</option>
+            </select>
+
+            <select
+              className="input-field input-sm"
+              style={{ maxWidth: 120, flex: '0 0 auto' }}
+              value={editNotesDone}
+              onChange={(e) =>
+                setEditNotesDone(e.target.value as 'auto' | 'yes' | 'no')
+              }
+              aria-label="Notes done"
+              title="Notes done status for GATE staging log"
+            >
+              <option value="auto">Notes: Auto</option>
+              <option value="yes">Notes: Yes</option>
+              <option value="no">Notes: No</option>
+            </select>
 
             <input
               type="text"

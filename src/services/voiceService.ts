@@ -1451,6 +1451,39 @@ export async function executeVoiceCommand(
       };
       break;
     }
+
+    case 'push_staging_log': {
+      if (
+        typeof window === 'undefined' ||
+        typeof window.electronAPI?.stagingPushDate !== 'function'
+      ) {
+        result = {
+          executed: false,
+          feedbackText: formatVoiceReply('staging_error', {}, replyLang),
+          toastMessage: 'Staging push is available on Windows desktop',
+          tone: 'warning',
+        };
+        break;
+      }
+      const res = await window.electronAPI.stagingPushDate(command.dateIst);
+      if (res.ok) {
+        const count = res.sessionsPushed ?? 0;
+        result = {
+          executed: true,
+          feedbackText: formatVoiceReply('staging_pushed', { count }, replyLang),
+          toastMessage: `Pushed ${count} saved session${count === 1 ? '' : 's'} to staging sheet${res.activeSessionRunning ? ' (active timer running)' : ''}`,
+          tone: 'success',
+        };
+      } else {
+        result = {
+          executed: false,
+          feedbackText: formatVoiceReply('staging_error', {}, replyLang),
+          toastMessage: res.error || 'Staging sheet push failed',
+          tone: 'warning',
+        };
+      }
+      break;
+    }
   }
 
   const effectiveTtsEnabled =

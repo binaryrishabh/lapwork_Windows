@@ -34,7 +34,9 @@ import {
 import type {
   GeminiConfigPayload,
   IdleNudgeLiveStatusPayload,
+  StagingStatusSnapshot,
 } from './types/global';
+import { formatDateIST } from './utils/gateStagingPayload';
 import type { VoiceEngineMode } from './services/hybridVoiceController';
 import {
   NEURAL_TTS_VOICE_OPTIONS,
@@ -357,6 +359,28 @@ function Settings() {
   >(null);
   const [sheetsDrawerOpen, setSheetsDrawerOpen] = useState(false);
 
+  // Nightly GATE CSE Auto-Log (Raw) Staging Push
+  const [stagingEnabled, setStagingEnabled] = useState(
+    settings.staging_sync_enabled === 'true',
+  );
+  const [stagingUrl, setStagingUrl] = useState(
+    settings.staging_webhook_url ?? '',
+  );
+  const [stagingPushTime, setStagingPushTime] = useState(
+    settings.staging_push_time_ist || '23:55',
+  );
+  const [stagingSecretInput, setStagingSecretInput] = useState('');
+  const [showStagingSecret, setShowStagingSecret] = useState(false);
+  const [stagingHasSecret, setStagingHasSecret] = useState(false);
+  const [stagingStatus, setStagingStatus] =
+    useState<StagingStatusSnapshot | null>(null);
+  const [stagingSpecificDate, setStagingSpecificDate] = useState(() =>
+    formatDateIST(Date.now()),
+  );
+  const [stagingBusyAction, setStagingBusyAction] = useState<
+    'save' | 'secret' | 'test' | 'today' | 'date' | null
+  >(null);
+
   const [firebaseEnabled, setFirebaseEnabled] = useState(
     settings.firebase_sync_enabled === 'true',
   );
@@ -440,6 +464,9 @@ function Settings() {
     setSheetsUrl(settings.sheets_webhook_url ?? '');
     setSheetsSecret(settings.sheets_webhook_secret ?? '');
     setSheetsAutoSync(settings.sheets_auto_sync !== 'false');
+    setStagingEnabled(settings.staging_sync_enabled === 'true');
+    setStagingUrl(settings.staging_webhook_url ?? '');
+    setStagingPushTime(settings.staging_push_time_ist || '23:55');
     setFirebaseEnabled(settings.firebase_sync_enabled === 'true');
     setFirebaseRoomId(settings.firebase_room_id ?? '');
     setFirebaseConfig(settings.firebase_config_json ?? '');
@@ -578,11 +605,31 @@ function Settings() {
       nudgePollTimer = window.setInterval(pollNudgeStatus, 5000);
     }
 
+    let unsubStaging: (() => void) | undefined;
+    if (window.electronAPI?.stagingGetStatus) {
+      void window.electronAPI
+        .stagingGetStatus()
+        .then((snap) => {
+          if (!active || !snap) return;
+          setStagingStatus(snap);
+          setStagingHasSecret(Boolean(snap.hasSecret));
+        })
+        .catch(() => {});
+      if (window.electronAPI.onStagingStatusUpdated) {
+        unsubStaging = window.electronAPI.onStagingStatusUpdated((ev) => {
+          if (!active || !ev?.status) return;
+          setStagingStatus(ev.status);
+          setStagingHasSecret(Boolean(ev.status.hasSecret));
+        });
+      }
+    }
+
     return () => {
       active = false;
       if (nudgePollTimer !== null) {
         window.clearInterval(nudgePollTimer);
       }
+      unsubStaging?.();
       navigator.mediaDevices?.removeEventListener?.(
         'devicechange',
         loadMediaDevices,
@@ -1080,6 +1127,108 @@ function Settings() {
     await setSetting('sheets_webhook_url', sheetsUrl.trim());
     await setSetting('sheets_webhook_secret', sheetsSecret);
     await setSetting('sheets_auto_sync', String(sheetsAutoSync));
+  };
+
+  const persistStagingSettings = async (enabledOverride?: boolean) => {
+    const cleanUrl = stagingUrl.trim();
+    const cleanTime = /^\d{2}:\d{2}$/.test(stagingPushTime.trim())
+      ? stagingPushTime.trim()
+      : '23:55';
+    await setSetting('staging_webhook_url', cleanUrl);
+    await setSetting('staging_push_time_ist', cleanTime);
+    await setSetting(
+      'staging_sync_enabled',
+      String(enabledOverride ?? stagingEnabled),
+    );
+    const snap = await window.electronAPI?.stagingGetStatus?.().catch(() => null);
+    if (snap) {
+      setStagingStatus(snap);
+      setStagingHasSecret(Boolean(snap.hasSecret));
+    }
+  };
+
+  const handleSaveStagingConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanUrl = stagingUrl.trim();
+    if (
+      cleanUrl &&
+      (!cleanUrl.startsWith('https://script.google.com/macros/s/') ||
+        !cleanUrl.endsWith('/exec'))
+    ) {
+      showToast(
+        'Webhook URL must start with https://script.google.com/macros/s/ and end with /exec',
+        'error',
+      );
+      return;
+    }
+    setStagingBusyAction('save');
+    try {
+      await persistStagingSettings();
+      showToast('Staging webhook & schedule saved', 'success');
+    } finally {
+      setStagingBusyAction(null);
+    }
+  };
+
+  const handleSaveStagingSecret = async () => {
+    if (!window.electronAPI?.stagingSaveSecret) return;
+    setStagingBusyAction('secret');
+    try {
+      const res = await window.electronAPI.stagingSaveSecret(
+        stagingSecretInput.trim(),
+      );
+      setStagingHasSecret(Boolean(res?.hasSecret));
+      setStagingSecretInput('');
+      showToast(
+        res?.hasSecret
+          ? 'Staging secret saved securely in local safeStorage'
+          : 'Staging secret cleared',
+        res?.hasSecret ? 'success' : 'info',
+      );
+    } finally {
+      setStagingBusyAction(null);
+    }
+  };
+
+  const handleTestStaging = async () => {
+    if (!window.electronAPI?.stagingTestConnection) return;
+    setStagingBusyAction('test');
+    try {
+      await persistStagingSettings();
+      const res = await window.electronAPI.stagingTestConnection();
+      if (res?.ok && res.pong) {
+        showToast('GATE CSE Auto-Log webhook connected (pong ok)!', 'success');
+      } else {
+        showToast(res?.error || 'Staging webhook test failed', 'error');
+      }
+    } finally {
+      setStagingBusyAction(null);
+    }
+  };
+
+  const handlePushStagingDate = async (dateIst?: string) => {
+    if (!window.electronAPI?.stagingPushDate) return;
+    const target = dateIst || formatDateIST(Date.now());
+    setStagingBusyAction(dateIst ? 'date' : 'today');
+    try {
+      await persistStagingSettings();
+      const res = await window.electronAPI.stagingPushDate(target);
+      const snap = await window.electronAPI?.stagingGetStatus?.().catch(() => null);
+      if (snap) setStagingStatus(snap);
+      if (res?.ok) {
+        const count = res.sessionsPushed ?? 0;
+        showToast(
+          `Pushed ${count} saved session${count === 1 ? '' : 's'} for ${res.date || target}${
+            res.activeSessionRunning ? ' (active timer left running)' : ''
+          }`,
+          'success',
+        );
+      } else {
+        showToast(res?.error || 'Staging push failed', 'error');
+      }
+    } finally {
+      setStagingBusyAction(null);
+    }
   };
 
   const handleSaveSheetsConfig = async (e: React.FormEvent) => {
@@ -2805,6 +2954,255 @@ function Settings() {
           {/* ── 4. SYNC & DATA ────────────────────────────────────────────── */}
           {activeTab === 'sync' && (
             <>
+              <form
+                className="surface-card settings-card"
+                onSubmit={handleSaveStagingConfig}
+              >
+                <div className="settings-card-header">
+                  <div>
+                    <h2 className="card-heading">
+                      GATE CSE Auto-Log (Raw) — Nightly Staging Push
+                    </h2>
+                    <p className="card-subheading">
+                      Non-interrupting {stagingPushTime || '23:55'} IST push to
+                      Session_Logs &amp; Daily_Summary with sleep/offline catch-up
+                    </p>
+                  </div>
+                  <span
+                    className={`status-tag ${
+                      stagingStatus?.lastError
+                        ? 'error'
+                        : stagingUrl.trim()
+                          ? 'configured'
+                          : ''
+                    }`}
+                  >
+                    {stagingStatus?.lastError
+                      ? 'Retry Queued'
+                      : stagingEnabled && stagingUrl.trim()
+                        ? `Auto ${stagingPushTime || '23:55'} IST`
+                        : stagingUrl.trim()
+                          ? 'Paused'
+                          : 'Not Configured'}
+                  </span>
+                </div>
+
+                {typeof window === 'undefined' ||
+                typeof window.electronAPI?.stagingPushDate !== 'function' ? (
+                  <p className="field-hint">
+                    Nightly 23:55 IST background scheduler runs on Windows Electron desktop.
+                  </p>
+                ) : (
+                  <>
+                    <label className="settings-toggle-row">
+                      <div>
+                        <strong>Enable Nightly Staging Auto-Push</strong>
+                        <span>
+                          Pushes saved sessions automatically at {stagingPushTime || '23:55'} IST and catches up missed days after sleep/boot
+                        </span>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={stagingEnabled}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          setStagingEnabled(checked);
+                          void setSetting('staging_sync_enabled', String(checked));
+                        }}
+                      />
+                    </label>
+
+                    <label className="settings-field">
+                      <span>Apps Script Web App URL (/exec)</span>
+                      <input
+                        type="url"
+                        className="input-field mono"
+                        value={stagingUrl}
+                        onChange={(e) => setStagingUrl(e.target.value)}
+                        placeholder="https://script.google.com/macros/s/.../exec"
+                      />
+                    </label>
+
+                    <div className="settings-field">
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                        }}
+                      >
+                        <span>Shared Secret (Local DPAPI encrypted, never cloud-synced)</span>
+                        {stagingHasSecret && (
+                          <span className="status-tag configured">Secret saved</span>
+                        )}
+                      </div>
+                      <div className="secret-input-wrap">
+                        <input
+                          type={showStagingSecret ? 'text' : 'password'}
+                          className="input-field mono"
+                          value={stagingSecretInput}
+                          onChange={(e) => setStagingSecretInput(e.target.value)}
+                          placeholder={
+                            stagingHasSecret
+                              ? '•••••••••••••••• (enter new secret to replace)'
+                              : 'Matches SHARED_SECRET in staging Apps Script'
+                          }
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          onClick={() => setShowStagingSecret((v) => !v)}
+                        >
+                          {showStagingSecret ? 'Hide' : 'Show'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-surface"
+                          disabled={stagingBusyAction !== null}
+                          onClick={() => void handleSaveStagingSecret()}
+                        >
+                          {stagingBusyAction === 'secret'
+                            ? 'Saving…'
+                            : 'Save Secret'}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="settings-field">
+                      <span>Daily Push Time (IST · Asia/Kolkata)</span>
+                      <div className="settings-actions sheets-btn-row">
+                        <select
+                          className="input-field"
+                          style={{ maxWidth: 200 }}
+                          value={
+                            stagingPushTime === '23:50' ||
+                            stagingPushTime === '23:55'
+                              ? stagingPushTime
+                              : '__custom__'
+                          }
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (val !== '__custom__') {
+                              setStagingPushTime(val);
+                              void setSetting('staging_push_time_ist', val);
+                            } else if (
+                              stagingPushTime === '23:50' ||
+                              stagingPushTime === '23:55'
+                            ) {
+                              setStagingPushTime('23:45');
+                            }
+                          }}
+                        >
+                          <option value="23:55">23:55 IST (Default)</option>
+                          <option value="23:50">23:50 IST</option>
+                          <option value="__custom__">Custom time…</option>
+                        </select>
+                        {stagingPushTime !== '23:50' &&
+                          stagingPushTime !== '23:55' && (
+                            <input
+                              type="time"
+                              className="input-field mono"
+                              style={{ maxWidth: 140 }}
+                              value={stagingPushTime}
+                              onChange={(e) => setStagingPushTime(e.target.value)}
+                            />
+                          )}
+                        <button
+                          type="submit"
+                          className="btn btn-sm btn-running"
+                          disabled={stagingBusyAction !== null}
+                        >
+                          {stagingBusyAction === 'save'
+                            ? 'Saving…'
+                            : 'Save URL & Schedule'}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="sheets-status-meta mono">
+                      <span>
+                        Last pushed:{' '}
+                        {stagingStatus?.lastPushedDate
+                          ? `${stagingStatus.lastPushedDate} (${stagingStatus.lastSessionsPushed} session${stagingStatus.lastSessionsPushed === 1 ? '' : 's'})`
+                          : 'Never'}
+                      </span>
+                      <span>
+                        Next scheduled:{' '}
+                        {stagingStatus?.nextScheduledPushIst || 'Paused'}
+                      </span>
+                    </div>
+
+                    {stagingStatus?.lastError && (
+                      <div className="sheets-error-inline">
+                        {stagingStatus.lastError}
+                      </div>
+                    )}
+
+                    <div className="settings-actions sheets-btn-row">
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-surface"
+                        disabled={stagingBusyAction !== null || !stagingUrl.trim()}
+                        onClick={() => void handleTestStaging()}
+                      >
+                        {stagingBusyAction === 'test'
+                          ? 'Testing…'
+                          : 'Test Connection'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-surface"
+                        disabled={stagingBusyAction !== null || !stagingUrl.trim()}
+                        onClick={() => void handlePushStagingDate()}
+                      >
+                        {stagingBusyAction === 'today'
+                          ? 'Pushing…'
+                          : 'Push Today Now'}
+                      </button>
+                    </div>
+                    <p className="field-hint">
+                      Pushes saved sessions only; any running focus timer is left completely untouched.
+                    </p>
+
+                    <div
+                      className="settings-actions sheets-btn-row"
+                      style={{ alignItems: 'center' }}
+                    >
+                      <span
+                        className="field-hint"
+                        style={{ margin: 0, marginRight: 4 }}
+                      >
+                        Backfill date (IST):
+                      </span>
+                      <input
+                        type="date"
+                        className="input-field mono"
+                        style={{ maxWidth: 165 }}
+                        value={stagingSpecificDate}
+                        onChange={(e) => setStagingSpecificDate(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-surface"
+                        disabled={
+                          stagingBusyAction !== null ||
+                          !stagingUrl.trim() ||
+                          !/^\d{4}-\d{2}-\d{2}$/.test(stagingSpecificDate)
+                        }
+                        onClick={() =>
+                          void handlePushStagingDate(stagingSpecificDate)
+                        }
+                      >
+                        {stagingBusyAction === 'date'
+                          ? 'Pushing…'
+                          : 'Push Specific Date'}
+                      </button>
+                    </div>
+                  </>
+                )}
+              </form>
+
               <form
                 className="surface-card settings-card"
                 onSubmit={handleSaveSheetsConfig}

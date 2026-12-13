@@ -53,6 +53,17 @@ import {
   synthesizeNeuralTts,
   type NeuralTtsSynthRequest,
 } from "./neuralTtsService";
+import {
+  STAGING_ENABLED_SETTING,
+  STAGING_PUSH_EMPTY_DAYS_SETTING,
+  STAGING_PUSH_TIME_SETTING,
+  STAGING_SECRET_SETTING,
+  STAGING_WEBHOOK_URL_SETTING,
+  StagingSyncScheduler,
+  type StagingPushLogRow,
+} from "./stagingSyncScheduler";
+
+let stagingSyncScheduler: StagingSyncScheduler | null = null;
 
 const isHiddenVoiceLaunch = process.argv.includes("--hidden-voice");
 
@@ -469,6 +480,9 @@ async function initDatabase() {
     ["device_id", "TEXT NOT NULL DEFAULT ''"],
     ["video_duration_seconds", "INTEGER DEFAULT NULL"],
     ["chapter", "TEXT DEFAULT NULL"],
+    ["subtracted_seconds", "INTEGER NOT NULL DEFAULT 0"],
+    ["item_type", "TEXT DEFAULT NULL"],
+    ["notes_done", "INTEGER DEFAULT NULL"],
   ];
 
   for (const [col, def] of sessionMigrations) {
@@ -480,6 +494,15 @@ async function initDatabase() {
   db.run(
     "UPDATE sessions SET raw_ms = total_ms WHERE raw_ms = 0 AND total_ms > 0",
   );
+
+  db.run(`CREATE TABLE IF NOT EXISTS staging_push_log (
+      date TEXT PRIMARY KEY,
+      status TEXT NOT NULL,
+      pushed_at TEXT,
+      sessions_pushed INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT,
+      pushed_session_ids TEXT
+    )`);
 
   db.run(`CREATE TABLE IF NOT EXISTS app_settings (
       key TEXT PRIMARY KEY,
@@ -704,6 +727,30 @@ function mapSessionRow(s: Record<string, any>) {
       ? s.chapter.trim()
       : null;
 
+  const VALID_ITEM_TYPES = new Set([
+    "Lecture",
+    "Annotated Notes",
+    "PYQ",
+    "HW",
+    "Revision",
+  ]);
+  const rawItemType = s.item_type ?? s.itemType;
+  const cleanItemType =
+    typeof rawItemType === "string" && VALID_ITEM_TYPES.has(rawItemType.trim())
+      ? rawItemType.trim()
+      : null;
+  const rawNotesDone = s.notes_done ?? s.notesDone;
+  const cleanNotesDone =
+    rawNotesDone === 1 || rawNotesDone === true
+      ? true
+      : rawNotesDone === 0 || rawNotesDone === false
+        ? false
+        : null;
+  const subtractedSeconds = Math.max(
+    0,
+    Math.round(Number(s.subtracted_seconds ?? s.subtractedSeconds ?? 0) || 0),
+  );
+
   const session: Record<string, any> = {
     ...s,
     subject: typeof s.subject === "string" && s.subject ? s.subject : "General",
@@ -712,9 +759,15 @@ function mapSessionRow(s: Record<string, any>) {
     endedAt: typeof s.ended_at === "string" ? s.ended_at : "",
     rawMs,
     subtractedMs: Number(s.subtracted_ms ?? 0),
+    subtractedSeconds,
+    subtracted_seconds: subtractedSeconds,
     totalMs,
     videoDurationSeconds: parsedVideoSec,
     video_duration_seconds: parsedVideoSec,
+    itemType: cleanItemType,
+    item_type: cleanItemType,
+    notesDone: cleanNotesDone,
+    notes_done: cleanNotesDone,
     createdAt: typeof s.created_at === "string" ? s.created_at : "",
     updatedAt: typeof s.updated_at === "string" ? s.updated_at : "",
     deletedAt: s.deleted_at ?? null,
@@ -827,12 +880,39 @@ function upsertSessionRecord(session: any) {
         ? session.chapter.trim()
         : null;
 
+    const subtractedSeconds = Math.max(
+      0,
+      Math.round(
+        Number(session.subtractedSeconds ?? session.subtracted_seconds ?? 0) || 0,
+      ),
+    );
+    const VALID_ITEM_TYPES = new Set([
+      "Lecture",
+      "Annotated Notes",
+      "PYQ",
+      "HW",
+      "Revision",
+    ]);
+    const rawItemType = session.itemType ?? session.item_type;
+    const itemType =
+      typeof rawItemType === "string" && VALID_ITEM_TYPES.has(rawItemType.trim())
+        ? rawItemType.trim()
+        : null;
+    const rawNotesDone = session.notesDone ?? session.notes_done;
+    const notesDone =
+      rawNotesDone === true || rawNotesDone === 1
+        ? 1
+        : rawNotesDone === false || rawNotesDone === 0
+          ? 0
+          : null;
+
     db.run(
       `INSERT OR REPLACE INTO sessions (
         id, name, subject, chapter, date, started_at, ended_at,
-        raw_ms, subtracted_ms, total_ms, note, video_duration_seconds,
+        raw_ms, subtracted_ms, subtracted_seconds, total_ms, note,
+        video_duration_seconds, item_type, notes_done,
         created_at, updated_at, deleted_at, sync_status, device_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         session.id,
         session.name || "Untitled Session",
@@ -843,9 +923,12 @@ function upsertSessionRecord(session: any) {
         session.endedAt ?? session.ended_at ?? "",
         rawMs,
         subtractedMs,
+        subtractedSeconds,
         totalMs,
         session.note || "",
         videoDurationSeconds,
+        itemType,
+        notesDone,
         session.createdAt || session.created_at || nowIso,
         session.updatedAt || session.updated_at || nowIso,
         session.deletedAt ?? session.deleted_at ?? null,
@@ -970,6 +1053,44 @@ function setupIpcHandlers() {
           updates.push("subtracted_ms = ?");
           params.push(Math.round(Number(subtractedMs) || 0));
         }
+        const subtractedSeconds =
+          patch.subtractedSeconds ?? patch.subtracted_seconds;
+        if (subtractedSeconds !== undefined) {
+          updates.push("subtracted_seconds = ?");
+          params.push(Math.max(0, Math.round(Number(subtractedSeconds) || 0)));
+        }
+        const hasItemTypePatch =
+          patch.itemType !== undefined || patch.item_type !== undefined;
+        if (hasItemTypePatch) {
+          const VALID_ITEM_TYPES = new Set([
+            "Lecture",
+            "Annotated Notes",
+            "PYQ",
+            "HW",
+            "Revision",
+          ]);
+          const rawItemType = patch.itemType ?? patch.item_type;
+          const cleanItemType =
+            typeof rawItemType === "string" &&
+            VALID_ITEM_TYPES.has(rawItemType.trim())
+              ? rawItemType.trim()
+              : null;
+          updates.push("item_type = ?");
+          params.push(cleanItemType);
+        }
+        const hasNotesDonePatch =
+          patch.notesDone !== undefined || patch.notes_done !== undefined;
+        if (hasNotesDonePatch) {
+          const rawNotesDone = patch.notesDone ?? patch.notes_done;
+          const cleanNotesDone =
+            rawNotesDone === true || rawNotesDone === 1
+              ? 1
+              : rawNotesDone === false || rawNotesDone === 0
+                ? 0
+                : null;
+          updates.push("notes_done = ?");
+          params.push(cleanNotesDone);
+        }
         const hasVideoPatch =
           patch.videoDurationSeconds !== undefined ||
           patch.video_duration_seconds !== undefined;
@@ -1046,7 +1167,11 @@ function setupIpcHandlers() {
       stmt = db.prepare("SELECT key, value FROM app_settings");
       while (stmt.step()) {
         const row = stmt.getAsObject();
-        if (typeof row.key === "string" && row.key !== GEMINI_KEY_SETTING) {
+        if (
+          typeof row.key === "string" &&
+          row.key !== GEMINI_KEY_SETTING &&
+          row.key !== STAGING_SECRET_SETTING
+        ) {
           settings[row.key] = String(row.value ?? "");
         }
       }
@@ -1079,6 +1204,22 @@ function setupIpcHandlers() {
         [k, v, nowIso],
       );
       saveDatabase();
+      if (
+        k === STAGING_ENABLED_SETTING ||
+        k === STAGING_WEBHOOK_URL_SETTING ||
+        k === STAGING_PUSH_TIME_SETTING ||
+        k === STAGING_PUSH_EMPTY_DAYS_SETTING
+      ) {
+        stagingSyncScheduler?.resetBackoff();
+        if (stagingSyncScheduler) {
+          safeSend(mainWindow, "staging:status-updated", {
+            status: stagingSyncScheduler.getStatus(),
+          });
+          if (k === STAGING_ENABLED_SETTING && v === "true") {
+            void stagingSyncScheduler.runTick("settings");
+          }
+        }
+      }
       return { success: true };
     } catch (error: any) {
       return { success: false, error: error.message };
@@ -1640,6 +1781,146 @@ function setupIpcHandlers() {
       return synthesizeNeuralTts(req);
     },
   );
+
+  const queryStagingLogs = (limit: number = 14): StagingPushLogRow[] => {
+    if (!db) return [];
+    let stmt: any = null;
+    try {
+      const rows: StagingPushLogRow[] = [];
+      stmt = db.prepare(
+        "SELECT date, status, pushed_at, sessions_pushed, last_error, pushed_session_ids FROM staging_push_log ORDER BY date DESC LIMIT ?",
+      );
+      stmt.bind([Math.max(1, Math.min(60, Math.round(limit)))]);
+      while (stmt.step()) {
+        const r = stmt.getAsObject();
+        let parsedIds: string[] = [];
+        if (typeof r.pushed_session_ids === "string" && r.pushed_session_ids) {
+          try {
+            const p = JSON.parse(r.pushed_session_ids);
+            if (Array.isArray(p)) parsedIds = p.map(String);
+          } catch {}
+        }
+        rows.push({
+          date: String(r.date ?? ""),
+          status: String(r.status ?? "failed"),
+          pushedAt: typeof r.pushed_at === "string" && r.pushed_at ? r.pushed_at : null,
+          sessionsPushed: Math.max(0, Math.round(Number(r.sessions_pushed ?? 0) || 0)),
+          lastError:
+            typeof r.last_error === "string" && r.last_error ? r.last_error : null,
+          pushedSessionIds: parsedIds,
+        });
+      }
+      return rows;
+    } catch (error: any) {
+      writeCrashLog(`queryStagingLogs failed: ${error?.stack || String(error)}`);
+      return [];
+    } finally {
+      if (stmt) stmt.free();
+    }
+  };
+
+  stagingSyncScheduler = new StagingSyncScheduler({
+    safeStorage,
+    getSetting: geminiDbHooks.getSetting,
+    setSetting: geminiDbHooks.setSetting,
+    deleteSetting: geminiDbHooks.deleteSetting,
+    getAllSessions: () =>
+      querySessions("deleted_at IS NULL", "created_at ASC", [], "staging:getAllSessions"),
+    getActiveSessionRunning: () => {
+      if (!db) return Boolean(isRunning);
+      let stmt: any = null;
+      try {
+        stmt = db.prepare("SELECT payload FROM active_timer_state WHERE id = 1");
+        if (stmt.step()) {
+          const row = stmt.getAsObject();
+          if (typeof row.payload === "string" && row.payload.trim()) {
+            const parsed = JSON.parse(row.payload);
+            if (parsed?.status === "running") return true;
+            if (parsed?.status === "idle" || parsed?.status === "paused") return false;
+          }
+        }
+      } catch {
+        // fallback to in-memory running flag
+      } finally {
+        if (stmt) stmt.free();
+      }
+      return Boolean(isRunning);
+    },
+    getPushLogs: queryStagingLogs,
+    upsertPushLog: (entry: StagingPushLogRow) => {
+      if (!db) return;
+      try {
+        db.run(
+          `INSERT OR REPLACE INTO staging_push_log (
+            date, status, pushed_at, sessions_pushed, last_error, pushed_session_ids
+          ) VALUES (?, ?, ?, ?, ?, ?)`,
+          [
+            entry.date,
+            entry.status,
+            entry.pushedAt ?? null,
+            Math.max(0, Math.round(entry.sessionsPushed || 0)),
+            entry.lastError ?? null,
+            JSON.stringify(entry.pushedSessionIds ?? []),
+          ],
+        );
+        saveDatabase();
+      } catch (error: any) {
+        writeCrashLog(`upsertPushLog failed: ${error?.stack || String(error)}`);
+      }
+    },
+    onStatusUpdated: (status, notify) => {
+      safeSend(mainWindow, "staging:status-updated", { status, notify });
+    },
+    logInfo: (msg) => {
+      console.log(msg);
+    },
+  });
+
+  ipcMain.handle("staging:test-connection", async () => {
+    if (!stagingSyncScheduler) {
+      return { ok: false, error: "Staging scheduler not initialized" };
+    }
+    return stagingSyncScheduler.testConnection();
+  });
+
+  ipcMain.handle("staging:push-date", async (_event, dateIst?: string) => {
+    if (!stagingSyncScheduler) {
+      return { ok: false, error: "Staging scheduler not initialized" };
+    }
+    return stagingSyncScheduler.pushDate(dateIst, { isAuto: false });
+  });
+
+  ipcMain.handle("staging:get-status", () => {
+    if (!stagingSyncScheduler) {
+      return {
+        enabled: false,
+        webhookUrl: "",
+        pushTimeIst: "23:55",
+        pushEmptyDays: false,
+        hasSecret: false,
+        nextScheduledPushIst: null,
+        lastPushedDate: null,
+        lastPushedAt: null,
+        lastSessionsPushed: 0,
+        lastError: null,
+        recentLogs: [],
+      };
+    }
+    return stagingSyncScheduler.getStatus();
+  });
+
+  ipcMain.handle("staging:save-secret", (_event, secret: string) => {
+    if (!stagingSyncScheduler) {
+      return { ok: false, hasSecret: false };
+    }
+    return stagingSyncScheduler.saveSecret(secret);
+  });
+
+  ipcMain.handle("staging:has-secret", () => {
+    return {
+      hasSecret: stagingSyncScheduler ? stagingSyncScheduler.hasSecret() : false,
+    };
+  });
 
   ipcMain.handle("presence:get-model-status", () => {
     return getPresenceModelStatus();
@@ -2273,6 +2554,7 @@ app.whenReady().then(async () => {
     createWindow();
     createTray();
     idleNudgeManager.start();
+    stagingSyncScheduler?.start();
 
     try {
       globalShortcut.register("CommandOrControl+Shift+V", () => {
@@ -2288,6 +2570,7 @@ app.whenReady().then(async () => {
       if (now - lastResumeSignalMs < 1500) return;
       lastResumeSignalMs = now;
       safeSend(mainWindow, "system:power-resume");
+      stagingSyncScheduler?.onPowerResume();
     };
     powerMonitor.on("resume", notifyPowerResume);
     powerMonitor.on("unlock-screen", notifyPowerResume);
@@ -2437,6 +2720,7 @@ app.whenReady().then(async () => {
 app.on("before-quit", () => {
   app.isQuitting = true;
   idleNudgeManager.stop();
+  stagingSyncScheduler?.stop();
   voiceEngine.forceStopSync();
   stopLocalModelServer();
   stopLocalPresenceServer();

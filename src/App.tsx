@@ -325,6 +325,21 @@ function App() {
     };
   }, [toggleVoiceListening]);
 
+  // Subtle non-interrupting toast when nightly 23:55 IST / catch-up staging push completes
+  useEffect(() => {
+    const unsub = window.electronAPI?.onStagingStatusUpdated?.((ev) => {
+      if (ev?.notify?.isAuto) {
+        showToast(
+          `GATE CSE Auto-Log synced · ${ev.notify.sessionsPushed} saved session${ev.notify.sessionsPushed === 1 ? '' : 's'} for ${ev.notify.date}`,
+          'success',
+        );
+      }
+    });
+    return () => {
+      unsub?.();
+    };
+  }, []);
+
   // Surface executed voice action & voice errors cleanly as toasts
   useEffect(() => {
     if (!lastVoiceToast) return;

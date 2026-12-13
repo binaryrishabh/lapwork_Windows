@@ -65,6 +65,7 @@ import {
   type MicroBreakSettings,
   type PomodoroConfig,
   type PomodoroPresetId,
+  type SessionItemType,
   type SessionUpdatePatch,
   type StudySession,
   type StudyTag,
@@ -361,6 +362,34 @@ export function computeRawElapsedMs(
   return Math.max(0, computeNetElapsedMs(timer, nowMs) + timer.subtractedMs);
 }
 
+const VALID_SESSION_ITEM_TYPES = new Set<SessionItemType>([
+  'Lecture',
+  'Annotated Notes',
+  'PYQ',
+  'HW',
+  'Revision',
+]);
+
+function normalizeItemTypeValue(raw: unknown): SessionItemType | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return VALID_SESSION_ITEM_TYPES.has(trimmed as SessionItemType)
+    ? (trimmed as SessionItemType)
+    : null;
+}
+
+function normalizeNotesDoneValue(raw: unknown): boolean | null {
+  if (raw === true || raw === 1 || raw === '1') return true;
+  if (raw === false || raw === 0 || raw === '0') return false;
+  return null;
+}
+
+function normalizeSubtractedSecondsValue(raw: unknown): number {
+  const n = Number(raw ?? 0);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.round(n);
+}
+
 export function createIdleTimerState(
   deviceId: string = '',
   version: number = 0,
@@ -378,6 +407,9 @@ export function createIdleTimerState(
     sessionStartedAtIso: null,
     accumulatedMs: 0,
     subtractedMs: 0,
+    subtractedSeconds: 0,
+    itemType: null,
+    notesDone: null,
     version,
     updatedAtEpochMs: nowMs,
     updatedByDeviceId: deviceId,
@@ -568,6 +600,8 @@ export interface StudyStoreState {
       note?: string;
       totalMs?: number;
       videoDurationSeconds?: number | null;
+      itemType?: SessionItemType | null;
+      notesDone?: boolean | null;
     },
   ) => Promise<void>;
   adjustSavedSessionByMs: (id: string, deltaMs: number) => Promise<AdjustResult>;
@@ -659,11 +693,14 @@ function buildSavedSession(
     endedAt: nowIso,
     rawMs,
     subtractedMs: Math.round(timer.subtractedMs),
+    subtractedSeconds: normalizeSubtractedSecondsValue(timer.subtractedSeconds),
     totalMs: netMs,
     note: timer.note || '',
     videoDurationSeconds: normalizeVideoDurationSeconds(
       timer.videoDurationSeconds,
     ),
+    itemType: normalizeItemTypeValue(timer.itemType),
+    notesDone: normalizeNotesDoneValue(timer.notesDone),
     laps: [],
     distractions: [],
     createdAt: nowIso,
@@ -1304,9 +1341,14 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
           typeof s.chapter === 'string' && s.chapter.trim()
             ? s.chapter.trim()
             : null,
+        subtractedSeconds: normalizeSubtractedSecondsValue(
+          s.subtractedSeconds ?? (s as any).subtracted_seconds,
+        ),
         videoDurationSeconds: normalizeVideoDurationSeconds(
           s.videoDurationSeconds ?? (s as any).video_duration_seconds,
         ),
+        itemType: normalizeItemTypeValue(s.itemType ?? (s as any).item_type),
+        notesDone: normalizeNotesDoneValue(s.notesDone ?? (s as any).notes_done),
       }));
     const normalizedToday = todayFromAdapter
       .filter((s) => !s.deletedAt)
@@ -1316,9 +1358,14 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
           typeof s.chapter === 'string' && s.chapter.trim()
             ? s.chapter.trim()
             : null,
+        subtractedSeconds: normalizeSubtractedSecondsValue(
+          s.subtractedSeconds ?? (s as any).subtracted_seconds,
+        ),
         videoDurationSeconds: normalizeVideoDurationSeconds(
           s.videoDurationSeconds ?? (s as any).video_duration_seconds,
         ),
+        itemType: normalizeItemTypeValue(s.itemType ?? (s as any).item_type),
+        notesDone: normalizeNotesDoneValue(s.notesDone ?? (s as any).notes_done),
       }));
     const todaySessions =
       normalizedToday.length > 0
@@ -1361,9 +1408,19 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
             remoteTimer.chapter.trim()
               ? remoteTimer.chapter.trim()
               : null,
+          subtractedSeconds: normalizeSubtractedSecondsValue(
+            remoteTimer.subtractedSeconds ??
+              (remoteTimer as any).subtracted_seconds,
+          ),
           videoDurationSeconds: normalizeVideoDurationSeconds(
             remoteTimer.videoDurationSeconds ??
               (remoteTimer as any).video_duration_seconds,
+          ),
+          itemType: normalizeItemTypeValue(
+            remoteTimer.itemType ?? (remoteTimer as any).item_type,
+          ),
+          notesDone: normalizeNotesDoneValue(
+            remoteTimer.notesDone ?? (remoteTimer as any).notes_done,
           ),
         }
       : createIdleTimerState(deviceId, 0);
@@ -1798,11 +1855,16 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
         endedAt: String(raw.endedAt ?? raw.ended_at ?? nowIso),
         rawMs,
         subtractedMs,
+        subtractedSeconds: normalizeSubtractedSecondsValue(
+          raw.subtractedSeconds ?? raw.subtracted_seconds,
+        ),
         totalMs,
         note: String(raw.note ?? ''),
         videoDurationSeconds: normalizeVideoDurationSeconds(
           raw.videoDurationSeconds ?? raw.video_duration_seconds,
         ),
+        itemType: normalizeItemTypeValue(raw.itemType ?? raw.item_type),
+        notesDone: normalizeNotesDoneValue(raw.notesDone ?? raw.notes_done),
         laps: Array.isArray(raw.laps) ? raw.laps : [],
         distractions: Array.isArray(raw.distractions) ? raw.distractions : [],
         createdAt: String(raw.createdAt ?? raw.created_at ?? nowIso),
@@ -2059,6 +2121,9 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       sessionStartedAtIso: new Date(nowMs).toISOString(),
       accumulatedMs: 0,
       subtractedMs: 0,
+      subtractedSeconds: 0,
+      itemType: normalizeItemTypeValue(timer.itemType),
+      notesDone: normalizeNotesDoneValue(timer.notesDone),
       version: timer.version + 1,
       updatedAtEpochMs: nowMs,
       updatedByDeviceId: state.deviceId,
@@ -2140,6 +2205,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
         sessionStartedAtIso: new Date(nowMs).toISOString(),
         accumulatedMs: addedMs,
         subtractedMs: -addedMs,
+        subtractedSeconds: 0,
         version: timer.version + 1,
         updatedAtEpochMs: nowMs,
         updatedByDeviceId: state.deviceId,
@@ -2158,12 +2224,20 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     const remainingMs = Math.max(0, currentNet + cappedDelta);
     const actualDelta = remainingMs - currentNet;
     const nextSubtractedMs = timer.subtractedMs - actualDelta;
+    const prevSubtractedSec = normalizeSubtractedSecondsValue(
+      timer.subtractedSeconds,
+    );
+    const nextSubtractedSeconds =
+      actualDelta < 0
+        ? prevSubtractedSec + Math.round(Math.abs(actualDelta) / 1000)
+        : prevSubtractedSec;
 
     const nextTimer: ActiveTimerState = {
       ...timer,
       accumulatedMs: remainingMs,
       startedAtEpochMs: timer.status === 'running' ? nowMs : null,
       subtractedMs: nextSubtractedMs,
+      subtractedSeconds: nextSubtractedSeconds,
       version: timer.version + 1,
       updatedAtEpochMs: nowMs,
       updatedByDeviceId: state.deviceId,
@@ -2339,6 +2413,9 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       sessionStartedAtIso: new Date(nowMs).toISOString(),
       accumulatedMs: 0,
       subtractedMs: 0,
+      subtractedSeconds: 0,
+      itemType: null,
+      notesDone: null,
       version: timer.version + 1,
       updatedAtEpochMs: nowMs,
       updatedByDeviceId: state.deviceId,
@@ -2579,6 +2656,15 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       sessionStartedAtIso: target.startedAt || new Date(nowMs).toISOString(),
       accumulatedMs: Math.max(0, Math.round(target.totalMs || 0)),
       subtractedMs: Math.round(target.subtractedMs || 0),
+      subtractedSeconds: normalizeSubtractedSecondsValue(
+        target.subtractedSeconds ?? (target as any).subtracted_seconds,
+      ),
+      itemType: normalizeItemTypeValue(
+        target.itemType ?? (target as any).item_type,
+      ),
+      notesDone: normalizeNotesDoneValue(
+        target.notesDone ?? (target as any).notes_done,
+      ),
       version: latestState.activeTimer.version + 1,
       updatedAtEpochMs: nowMs,
       updatedByDeviceId: latestState.deviceId,
@@ -2611,6 +2697,8 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       note?: string;
       totalMs?: number;
       videoDurationSeconds?: number | null;
+      itemType?: SessionItemType | null;
+      notesDone?: boolean | null;
     },
   ) {
     const state = get();
@@ -2634,6 +2722,12 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
         patch.videoDurationSeconds,
       );
     }
+    if (patch.itemType !== undefined) {
+      updatePatch.itemType = normalizeItemTypeValue(patch.itemType);
+    }
+    if (patch.notesDone !== undefined) {
+      updatePatch.notesDone = normalizeNotesDoneValue(patch.notesDone);
+    }
 
     if (patch.totalMs !== undefined) {
       const nextTotalMs = Math.max(0, Math.round(patch.totalMs));
@@ -2647,6 +2741,9 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
         const nextSubtractedMs = existing.subtractedMs + diff;
         updatePatch.totalMs = nextTotalMs;
         updatePatch.subtractedMs = nextSubtractedMs;
+        updatePatch.subtractedSeconds =
+          normalizeSubtractedSecondsValue(existing.subtractedSeconds) +
+          Math.round(diff / 1000);
         updatePatch.rawMs = Math.max(baseRawMs, nextTotalMs + nextSubtractedMs);
       } else if (nextTotalMs > existing.totalMs) {
         const increase = nextTotalMs - existing.totalMs;
@@ -2712,6 +2809,13 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     const remainingMs = Math.max(0, existing.totalMs + cappedDelta);
     const actualDelta = remainingMs - existing.totalMs;
     const nextSubtractedMs = existing.subtractedMs - actualDelta;
+    const prevSubtractedSec = normalizeSubtractedSecondsValue(
+      existing.subtractedSeconds,
+    );
+    const nextSubtractedSeconds =
+      actualDelta < 0
+        ? prevSubtractedSec + Math.round(Math.abs(actualDelta) / 1000)
+        : prevSubtractedSec;
     const nextRawMs =
       existing.rawMs > 0 || existing.subtractedMs < 0
         ? existing.rawMs
@@ -2722,6 +2826,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       totalMs: remainingMs,
       rawMs: nextRawMs,
       subtractedMs: nextSubtractedMs,
+      subtractedSeconds: nextSubtractedSeconds,
     };
 
     await getPlatformAdapter().updateSession(id, updatePatch);
@@ -2733,6 +2838,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
             totalMs: remainingMs,
             rawMs: nextRawMs,
             subtractedMs: nextSubtractedMs,
+            subtractedSeconds: nextSubtractedSeconds,
             updatedAt: nowIso,
             syncStatus: 'pending' as const,
           }
@@ -2836,6 +2942,15 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       if (decision === 'accept-remote') {
         const normalized: StudySession = {
           ...remote,
+          subtractedSeconds: normalizeSubtractedSecondsValue(
+            remote.subtractedSeconds ?? (remote as any).subtracted_seconds,
+          ),
+          itemType: normalizeItemTypeValue(
+            remote.itemType ?? (remote as any).item_type,
+          ),
+          notesDone: normalizeNotesDoneValue(
+            remote.notesDone ?? (remote as any).notes_done,
+          ),
           deletedAt: remote.deletedAt ?? null,
         };
         await adapter.upsertSession(normalized);

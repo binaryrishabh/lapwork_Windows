@@ -5,7 +5,7 @@
     "module": "ES2022",
     "moduleResolution": "bundler",
     "outDir": "./dist-electron",
-    "rootDir": "./electron",
+    "rootDir": ".",
     "strict": true,
     "esModuleInterop": true,
     "allowSyntheticDefaultImports": true,
@@ -16,5 +16,9 @@
     "noEmit": false,
     "types": ["node"]
   },
-  "include": ["electron/**/*.ts"]
+  "include": [
+    "electron/**/*.ts",
+    "src/utils/gateStagingPayload.ts",
+    "src/types/study.ts"
+  ]
 }

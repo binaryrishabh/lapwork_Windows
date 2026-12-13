@@ -1845,4 +1845,94 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
     await useStudyStore.getState().setSetting('tts_voice', 'hi-IN-SwaraNeural');
     useStudyStore.setState({ voiceStatus: 'off', voiceWakeStage: 'off' });
   });
+
+  test('v3.7.1: push_staging_log voice parity respects Standby lock and pushes saved sessions non-destructively', async () => {
+    expect(
+      parseVoiceTranscript('timer aaj ka log sheet mein push kar do', 'timer'),
+    ).toEqual({ type: 'push_staging_log' });
+    expect(
+      parseVoiceTranscript("timer push today's log to sheet", 'timer'),
+    ).toEqual({ type: 'push_staging_log' });
+
+    // Strictly blocked in Standby without "timer" wake word
+    expect(
+      filterCommandsForStandbyWake(
+        [{ type: 'push_staging_log' }],
+        'aaj ka log sheet mein push kar do',
+        'timer',
+      ),
+    ).toEqual({
+      allowed: false,
+      blockedReason: 'no-wake-word',
+      commands: [
+        {
+          type: 'ignored',
+          reason: 'no-wake-word',
+          raw: 'aaj ka log sheet mein push kar do',
+        },
+      ],
+    });
+
+    const parsedGem = parseGeminiVoiceActions(
+      '{"transcript":"आज का लॉग शीट में पुश कर दो","actions":[{"intent":"push_staging_log"}]}',
+      [],
+    );
+    expect(parsedGem.actions).toEqual([
+      {
+        type: 'push_staging_log',
+        transcript: 'आज का लॉग शीट में पुश कर दो',
+      },
+    ]);
+
+    const origWindowDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    let pushedArg: string | undefined = 'unset';
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      writable: true,
+      value: {
+        electronAPI: {
+          stagingPushDate: async (dateIst?: string) => {
+            pushedArg = dateIst;
+            return {
+              ok: true,
+              date: '2026-12-13',
+              sessionsPushed: 3,
+              activeSessionRunning: true,
+            };
+          },
+        },
+      },
+    });
+
+    try {
+      setPlatformAdapter(webFallbackAdapter);
+      await useStudyStore.getState().hydrate();
+      const t0 = Date.now() - 10_000;
+      await useStudyStore.getState().start('Live Running Lec', 'OS', t0);
+      await useStudyStore.getState().setSetting('voice_tts_enabled', 'false');
+
+      const res = await executeVoiceCommand(
+        { type: 'push_staging_log' },
+        useStudyStore.getState(),
+        {
+          ttsEnabled: false,
+          ignoreEchoSuppression: true,
+          sourceTranscript: 'आज का लॉग शीट में पुश कर दो',
+        },
+      );
+      expect(res.executed).toBe(true);
+      expect(pushedArg).toBeUndefined();
+      expect(res.feedbackText).toBe('आज के 3 सेशन शीट में पुश कर दिए।');
+      expect(res.toastMessage).toContain('active timer running');
+      expect(useStudyStore.getState().activeTimer.status).toBe('running');
+
+      await useStudyStore.getState().resetTimer();
+    } finally {
+      if (origWindowDesc) {
+        Object.defineProperty(globalThis, 'window', origWindowDesc);
+      } else {
+        delete (globalThis as Record<string, unknown>).window;
+      }
+    }
+  });
 });

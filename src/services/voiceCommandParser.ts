@@ -109,6 +109,7 @@ export type VoiceCommand =
     }
   | { type: 'open_window' }
   | { type: 'hide_window' }
+  | { type: 'push_staging_log'; dateIst?: string }
   | { type: 'sleep_voice' }
   | { type: 'mic_off' }
   | { type: 'ignored'; reason: 'no-wake-word' | 'unrecognized'; raw: string };
@@ -979,6 +980,16 @@ export function parseVoiceTranscript(
       ...(voice ? { voice } : {}),
       ...(language ? { language } : {}),
     };
+  }
+
+  // Staging Sheet push ("push today's log to sheet", "aaj ka log sheet mein push kar do")
+  if (
+    (/\b(?:staging|sheet)\b/i.test(remainder) &&
+      /\b(?:push|sync|send|upload|log|logs)\b/i.test(remainder)) ||
+    /\b(?:push|sync|send)\s+(?:today'?s?\s+)?logs?\b/i.test(remainder) ||
+    /\baaj\s+ka\s+log\b/i.test(remainder)
+  ) {
+    return { type: 'push_staging_log' };
   }
 
   // App-wide Navigation

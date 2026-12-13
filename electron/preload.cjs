@@ -187,4 +187,14 @@ contextBridge.exposeInMainWorld("electronAPI", {
   appSetCloseToTray: (enabled) =>
     ipcRenderer.invoke("app:set-close-to-tray", enabled),
   onPowerResume: (callback) => subscribeChannel("system:power-resume", callback),
+
+  stagingTestConnection: () => ipcRenderer.invoke("staging:test-connection"),
+  stagingPushDate: (dateIst) =>
+    ipcRenderer.invoke("staging:push-date", dateIst),
+  stagingGetStatus: () => ipcRenderer.invoke("staging:get-status"),
+  stagingSaveSecret: (secret) =>
+    ipcRenderer.invoke("staging:save-secret", secret),
+  stagingHasSecret: () => ipcRenderer.invoke("staging:has-secret"),
+  onStagingStatusUpdated: (callback) =>
+    subscribeChannel("staging:status-updated", callback),
 });

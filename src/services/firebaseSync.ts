@@ -51,6 +51,30 @@ function normalizeChapterField(raw: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+const VALID_ITEM_TYPES = new Set([
+  'Lecture',
+  'Annotated Notes',
+  'PYQ',
+  'HW',
+  'Revision',
+]);
+
+function normalizeItemTypeField(
+  raw: unknown,
+): StudySession['itemType'] {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return VALID_ITEM_TYPES.has(trimmed)
+    ? (trimmed as StudySession['itemType'])
+    : null;
+}
+
+function normalizeNotesDoneField(raw: unknown): boolean | null {
+  if (raw === true || raw === 1 || raw === '1') return true;
+  if (raw === false || raw === 0 || raw === '0') return false;
+  return null;
+}
+
 function serializeTimerForFirestore(timer: ActiveTimerState): Record<string, unknown> {
   return {
     status: timer.status,
@@ -64,6 +88,9 @@ function serializeTimerForFirestore(timer: ActiveTimerState): Record<string, unk
     sessionStartedAtIso: timer.sessionStartedAtIso ?? null,
     accumulatedMs: Math.round(timer.accumulatedMs || 0),
     subtractedMs: Math.round(timer.subtractedMs || 0),
+    subtractedSeconds: Math.max(0, Math.round(timer.subtractedSeconds || 0)),
+    itemType: normalizeItemTypeField(timer.itemType),
+    notesDone: normalizeNotesDoneField(timer.notesDone),
     version: Number(timer.version || 0),
     updatedAtEpochMs: Number(timer.updatedAtEpochMs || Date.now()),
     updatedByDeviceId: timer.updatedByDeviceId || '',
@@ -81,9 +108,12 @@ function serializeSessionForFirestore(session: StudySession): Record<string, unk
     endedAt: session.endedAt || '',
     rawMs: Math.round(session.rawMs || 0),
     subtractedMs: Math.round(session.subtractedMs || 0),
+    subtractedSeconds: Math.max(0, Math.round(session.subtractedSeconds || 0)),
     totalMs: Math.round(session.totalMs || 0),
     note: session.note || '',
     videoDurationSeconds: normalizeVideoSecField(session.videoDurationSeconds),
+    itemType: normalizeItemTypeField(session.itemType),
+    notesDone: normalizeNotesDoneField(session.notesDone),
     laps: session.laps ?? [],
     distractions: session.distractions ?? [],
     createdAt: session.createdAt || '',
@@ -114,6 +144,12 @@ function normalizeRemoteTimer(raw: Record<string, unknown>): ActiveTimerState | 
       typeof raw.sessionStartedAtIso === 'string' ? raw.sessionStartedAtIso : null,
     accumulatedMs: Number(raw.accumulatedMs || 0),
     subtractedMs: Number(raw.subtractedMs || 0),
+    subtractedSeconds: Math.max(
+      0,
+      Math.round(Number(raw.subtractedSeconds ?? raw.subtracted_seconds ?? 0) || 0),
+    ),
+    itemType: normalizeItemTypeField(raw.itemType ?? raw.item_type),
+    notesDone: normalizeNotesDoneField(raw.notesDone ?? raw.notes_done),
     version: Number(raw.version || 0),
     updatedAtEpochMs: Number(raw.updatedAtEpochMs || 0),
     updatedByDeviceId:
@@ -136,11 +172,17 @@ function normalizeRemoteSession(
     endedAt: typeof raw.endedAt === 'string' ? raw.endedAt : '',
     rawMs: Number(raw.rawMs || 0),
     subtractedMs: Number(raw.subtractedMs || 0),
+    subtractedSeconds: Math.max(
+      0,
+      Math.round(Number(raw.subtractedSeconds ?? raw.subtracted_seconds ?? 0) || 0),
+    ),
     totalMs: Number(raw.totalMs || 0),
     note: typeof raw.note === 'string' ? raw.note : '',
     videoDurationSeconds: normalizeVideoSecField(
       raw.videoDurationSeconds ?? raw.video_duration_seconds,
     ),
+    itemType: normalizeItemTypeField(raw.itemType ?? raw.item_type),
+    notesDone: normalizeNotesDoneField(raw.notesDone ?? raw.notes_done),
     laps: Array.isArray(raw.laps) ? (raw.laps as StudySession['laps']) : [],
     distractions: Array.isArray(raw.distractions)
       ? (raw.distractions as StudySession['distractions'])

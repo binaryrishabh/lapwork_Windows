@@ -530,6 +530,7 @@ function buildGeminiVoicePrompt(req: GeminiInterpretRequest): string {
     '- "set_tts_voice": change AI reply voice or language (optional `voice`: "hi-IN-SwaraNeural"|"hi-IN-MadhurNeural"|"en-IN-NeerjaNeural"|"en-IN-PrabhatNeural", optional `language`: "auto"|"hindi"|"english"). Examples: "मेल वॉइस कर दो" -> voice:"hi-IN-MadhurNeural"; "इंग्लिश आवाज़ लगा दो" -> voice:"en-IN-NeerjaNeural", language:"english"; "हिंदी आवाज़ कर दो" -> voice:"hi-IN-SwaraNeural", language:"hindi".',
     '- "open_window": restore/maximize main desktop window.',
     '- "hide_window": hide/minimize app to System Tray.',
+    '- "push_staging_log": push saved study sessions for today (or optional `dateIst` YYYY-MM-DD) to the `GATE CSE Auto-Log (Raw)` Google Sheet (NEVER stops active running timer). Examples: "आज का लॉग शीट में पुश कर दो" -> `{"intent":"push_staging_log"}`; "push today\'s log to sheet" -> `{"intent":"push_staging_log"}`; "staging sheet sync kar do" -> `{"intent":"push_staging_log"}`.',
     '- "sleep_voice": return voice assistant to Standby.',
     '- "mic_off": turn voice microphone off completely.',
     '- "none": speech is not an app command (use strictly for Standby speech without wake word or background speech).',

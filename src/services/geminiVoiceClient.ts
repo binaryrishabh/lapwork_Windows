@@ -697,6 +697,16 @@ function parseSingleActionObject(
       return attachTranscript({ type: 'open_window' });
     case 'hide_window':
       return attachTranscript({ type: 'hide_window' });
+    case 'push_staging_log': {
+      const dateIst =
+        typeof obj.dateIst === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(obj.dateIst.trim())
+          ? obj.dateIst.trim()
+          : undefined;
+      return attachTranscript({
+        type: 'push_staging_log',
+        ...(dateIst ? { dateIst } : {}),
+      });
+    }
     case 'sleep_voice':
       return attachTranscript({ type: 'sleep_voice' });
     case 'mic_off':

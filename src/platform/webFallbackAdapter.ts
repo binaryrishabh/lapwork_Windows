@@ -120,6 +120,11 @@ export const webFallbackAdapter: PlatformAdapter = {
       ...(patch.subtractedMs !== undefined
         ? { subtractedMs: Math.round(patch.subtractedMs) }
         : {}),
+      ...(patch.subtractedSeconds !== undefined
+        ? {
+            subtractedSeconds: Math.max(0, Math.round(patch.subtractedSeconds)),
+          }
+        : {}),
       ...(patch.videoDurationSeconds !== undefined
         ? {
             videoDurationSeconds:
@@ -130,6 +135,8 @@ export const webFallbackAdapter: PlatformAdapter = {
                 : null,
           }
         : {}),
+      ...(patch.itemType !== undefined ? { itemType: patch.itemType ?? null } : {}),
+      ...(patch.notesDone !== undefined ? { notesDone: patch.notesDone ?? null } : {}),
       updatedAt: nowIso,
       syncStatus: 'pending',
     };

@@ -388,6 +388,58 @@ export interface ElectronAPI {
     enabled: boolean,
   ) => Promise<{ ok: boolean; enabled: boolean; error?: string }>;
   onPowerResume: (callback: () => void) => () => void;
+
+  stagingTestConnection?: () => Promise<StagingPushResult>;
+  stagingPushDate?: (dateIst?: string) => Promise<StagingPushResult>;
+  stagingGetStatus?: () => Promise<StagingStatusSnapshot>;
+  stagingSaveSecret?: (
+    secret: string,
+  ) => Promise<{ ok: boolean; hasSecret: boolean }>;
+  stagingHasSecret?: () => Promise<{ hasSecret: boolean }>;
+  onStagingStatusUpdated?: (
+    callback: (event: StagingStatusUpdatedEvent) => void,
+  ) => () => void;
+}
+
+export interface StagingPushLogRow {
+  date: string;
+  status: string;
+  pushedAt: string | null;
+  sessionsPushed: number;
+  lastError: string | null;
+  pushedSessionIds?: string[];
+}
+
+export interface StagingStatusSnapshot {
+  enabled: boolean;
+  webhookUrl: string;
+  pushTimeIst: string;
+  pushEmptyDays: boolean;
+  hasSecret: boolean;
+  nextScheduledPushIst: string | null;
+  lastPushedDate: string | null;
+  lastPushedAt: string | null;
+  lastSessionsPushed: number;
+  lastError: string | null;
+  recentLogs: StagingPushLogRow[];
+}
+
+export interface StagingPushResult {
+  ok: boolean;
+  date?: string;
+  sessionsPushed?: number;
+  activeSessionRunning?: boolean;
+  pong?: boolean;
+  error?: string;
+}
+
+export interface StagingStatusUpdatedEvent {
+  status: StagingStatusSnapshot;
+  notify?: {
+    date: string;
+    sessionsPushed: number;
+    isAuto: boolean;
+  };
 }
 
 declare global {
