@@ -75,6 +75,7 @@ export type CloudSyncStatus =
   | 'error';
 
 export type SettingsTabId = 'general' | 'voice' | 'guard' | 'sync' | 'updates';
+export type AppTabId = 'focus' | 'history' | 'analytics' | 'settings';
 
 export interface CloudActionResult {
   ok: boolean;
@@ -93,17 +94,37 @@ export interface DiscardUndoSnapshot {
   snapshot: ActiveTimerState;
   discardedAtMs: number;
   expiresAtMs: number;
+  kind?: 'discard' | 'save';
+  savedSessionId?: string;
 }
 
 export type VoiceWakeStage = 'off' | 'standby' | 'awake';
 
-const DISCARD_UNDO_WINDOW_MS = 6000;
+export const UNDO_WINDOW_MS = 15000;
+const DISCARD_UNDO_WINDOW_MS = UNDO_WINDOW_MS;
 let voiceToastCounter = 0;
 let awakeWindowTimer: ReturnType<typeof setTimeout> | null = null;
 let discardUndoTimer: ReturnType<typeof setTimeout> | null = null;
 let hybridUnsubscribe: (() => void) | null = null;
 let lastPartialWakeAtMs = 0;
 let lastPresenceConfigSig = '';
+
+let appNavigateHandler:
+  | ((target: AppTabId, settingsTab?: SettingsTabId) => void)
+  | null = null;
+let appThemeHandler:
+  | ((theme: 'dark' | 'light' | 'toggle') => 'dark' | 'light')
+  | null = null;
+
+export function registerAppVoiceUiHandlers(
+  handlers: {
+    navigateTo: (target: AppTabId, settingsTab?: SettingsTabId) => void;
+    applyTheme: (theme: 'dark' | 'light' | 'toggle') => 'dark' | 'light';
+  } | null,
+): void {
+  appNavigateHandler = handlers?.navigateTo ?? null;
+  appThemeHandler = handlers?.applyTheme ?? null;
+}
 
 function clearDiscardUndoTimer() {
   if (discardUndoTimer !== null) {
@@ -364,6 +385,10 @@ export interface StudyStoreState {
   lastVoiceToast: VoiceToastNotice | null;
   lastDiscardUndo: DiscardUndoSnapshot | null;
   hybridVoiceState: HybridEngineStatus;
+  activeNavTab: AppTabId;
+  setActiveNavTab: (tab: AppTabId) => void;
+  navigateToTab: (target: AppTabId, settingsTab?: SettingsTabId) => void;
+  applyThemeCommand: (theme: 'dark' | 'light' | 'toggle') => 'dark' | 'light';
   activeSettingsTab: SettingsTabId;
   setActiveSettingsTab: (tab: SettingsTabId | 'focus-guard') => void;
 
@@ -376,6 +401,7 @@ export interface StudyStoreState {
   hydrate: () => Promise<void>;
   refreshTodayBucket: (nowMs?: number) => boolean;
   setLectureMeta: (name: string, subject: string, note?: string) => Promise<void>;
+  setActiveTag: (tag: string, nowMs?: number) => Promise<string>;
   renameActiveSession: (
     newName: string,
     subject?: string,
@@ -395,7 +421,15 @@ export interface StudyStoreState {
   resetTimer: (nowMs?: number) => Promise<void>;
   discardWithUndo: (nowMs?: number) => Promise<DiscardUndoSnapshot | null>;
   undoLastDiscard: (nowMs?: number) => Promise<boolean>;
+  refreshUndoWindowAfterSpeech: (nowMs?: number) => void;
   clearDiscardUndo: () => void;
+  resumeSavedSession: (
+    sessionId?: string,
+    nowMs?: number,
+  ) => Promise<{ ok: boolean; session?: StudySession; message?: string }>;
+  resumeLastSession: (
+    nowMs?: number,
+  ) => Promise<{ ok: boolean; session?: StudySession; message?: string }>;
   editSavedSession: (
     id: string,
     patch: { name?: string; subject?: string; note?: string; totalMs?: number },
@@ -527,6 +561,51 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
   lastVoiceToast: null,
   lastDiscardUndo: null,
   hybridVoiceState: getHybridVoiceController().getSnapshot(),
+  activeNavTab: 'focus',
+  setActiveNavTab(tab) {
+    set({ activeNavTab: tab });
+  },
+  navigateToTab(target, settingsTab) {
+    if (settingsTab) {
+      get().setActiveSettingsTab(settingsTab);
+    }
+    set({ activeNavTab: target });
+    appNavigateHandler?.(target, settingsTab);
+  },
+  applyThemeCommand(theme) {
+    if (appThemeHandler) {
+      return appThemeHandler(theme);
+    }
+    let current: 'dark' | 'light' = 'dark';
+    try {
+      const attr =
+        typeof document !== 'undefined'
+          ? document.documentElement.getAttribute('data-theme')
+          : null;
+      const stored =
+        typeof localStorage !== 'undefined'
+          ? localStorage.getItem('lapwork-theme')
+          : null;
+      if (attr === 'light' || stored === 'light') {
+        current = 'light';
+      }
+    } catch {
+      // ignore
+    }
+    const next: 'dark' | 'light' =
+      theme === 'toggle' ? (current === 'dark' ? 'light' : 'dark') : theme;
+    try {
+      if (typeof document !== 'undefined') {
+        document.documentElement.setAttribute('data-theme', next);
+      }
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('lapwork-theme', next);
+      }
+    } catch {
+      // ignore
+    }
+    return next;
+  },
   activeSettingsTab: 'general',
   setActiveSettingsTab(tab) {
     const normalized: SettingsTabId = tab === 'focus-guard' ? 'guard' : tab;
@@ -639,6 +718,37 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     set({ activeTimer: nextTimer });
     await getPlatformAdapter().saveActiveTimerState(nextTimer);
     pushTimerIfConnected(nextTimer);
+  },
+
+  async setActiveTag(tag: string, nowMs: number = Date.now()) {
+    const state = get();
+    const timer = state.activeTimer;
+    const tags = getActiveTagsFromSettings(state.settings.custom_tags_json);
+    const needle = (tag || '').trim().toLowerCase();
+    const matched =
+      tags.find((t) => t.code.toLowerCase() === needle) ||
+      tags.find((t) => t.label.toLowerCase() === needle) ||
+      tags.find(
+        (t) =>
+          needle &&
+          (t.label.toLowerCase().includes(needle) ||
+            needle.includes(t.label.toLowerCase())),
+      );
+    const resolvedSubject = matched?.code || tag.trim() || 'General';
+
+    const nextTimer: ActiveTimerState = {
+      ...timer,
+      subject: resolvedSubject,
+      version: timer.version + 1,
+      updatedAtEpochMs: nowMs,
+      updatedByDeviceId: state.deviceId,
+    };
+
+    set({ activeTimer: nextTimer });
+    await getPlatformAdapter().saveActiveTimerState(nextTimer);
+    await get().setSetting('last_subject', resolvedSubject);
+    pushTimerIfConnected(nextTimer);
+    return resolvedSubject;
   },
 
   async renameActiveSession(
@@ -891,6 +1001,26 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     const nextSessions = [session, ...state.sessions];
     const todayKey = getLocalDateKey(new Date(nowMs));
 
+    const undoSnapshot: ActiveTimerState = {
+      ...timer,
+      accumulatedMs: netMs,
+    };
+    const saveUndoRecord: DiscardUndoSnapshot = {
+      snapshot: undoSnapshot,
+      discardedAtMs: nowMs,
+      expiresAtMs: nowMs + DISCARD_UNDO_WINDOW_MS,
+      kind: 'save',
+      savedSessionId: session.id,
+    };
+
+    clearDiscardUndoTimer();
+    discardUndoTimer = setTimeout(() => {
+      discardUndoTimer = null;
+      if (get().lastDiscardUndo?.discardedAtMs === nowMs) {
+        set({ lastDiscardUndo: null });
+      }
+    }, DISCARD_UNDO_WINDOW_MS);
+
     await adapter.saveSession(session);
     await adapter.saveActiveTimerState(nextIdle);
 
@@ -900,6 +1030,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       currentDateKey: todayKey,
       activeTimer: nextIdle,
       autoPausedNotice: null,
+      lastDiscardUndo: saveUndoRecord,
     });
 
     pushTimerIfConnected(nextIdle);
@@ -1007,6 +1138,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       snapshot,
       discardedAtMs: nowMs,
       expiresAtMs: nowMs + DISCARD_UNDO_WINDOW_MS,
+      kind: 'discard',
     };
 
     clearDiscardUndoTimer();
@@ -1033,6 +1165,24 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     return undoRecord;
   },
 
+  refreshUndoWindowAfterSpeech(nowMs: number = Date.now()) {
+    const cur = get().lastDiscardUndo;
+    if (!cur) return;
+    clearDiscardUndoTimer();
+    const refreshed: DiscardUndoSnapshot = {
+      ...cur,
+      discardedAtMs: nowMs,
+      expiresAtMs: nowMs + DISCARD_UNDO_WINDOW_MS,
+    };
+    discardUndoTimer = setTimeout(() => {
+      discardUndoTimer = null;
+      if (get().lastDiscardUndo?.discardedAtMs === nowMs) {
+        set({ lastDiscardUndo: null });
+      }
+    }, DISCARD_UNDO_WINDOW_MS);
+    set({ lastDiscardUndo: refreshed });
+  },
+
   async undoLastDiscard(nowMs: number = Date.now()) {
     const state = get();
     const undo = state.lastDiscardUndo;
@@ -1043,13 +1193,18 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     }
 
     clearDiscardUndoTimer();
+    if (undo.kind === 'save' && undo.savedSessionId) {
+      await get().deleteSavedSession(undo.savedSessionId);
+    }
+
+    const latestState = get();
     const snap = undo.snapshot;
     const restored: ActiveTimerState = {
       ...snap,
       startedAtEpochMs: snap.status === 'running' ? nowMs : null,
-      version: state.activeTimer.version + 1,
+      version: latestState.activeTimer.version + 1,
       updatedAtEpochMs: nowMs,
-      updatedByDeviceId: state.deviceId,
+      updatedByDeviceId: latestState.deviceId,
     };
 
     set({
@@ -1067,6 +1222,82 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     if (get().lastDiscardUndo !== null) {
       set({ lastDiscardUndo: null });
     }
+  },
+
+  async resumeSavedSession(sessionId?: string, nowMs: number = Date.now()) {
+    const state = get();
+    const timer = state.activeTimer;
+    const activeElapsed = computeNetElapsedMs(timer, nowMs);
+    if (
+      timer.status === 'running' ||
+      (timer.status === 'paused' && activeElapsed > 0)
+    ) {
+      return {
+        ok: false as const,
+        message: 'Pause or finish the current session first',
+      };
+    }
+
+    const sortNewestFirst = (list: StudySession[]) =>
+      list
+        .filter((s) => !s.deletedAt)
+        .slice()
+        .sort((a, b) =>
+          (b.endedAt || b.updatedAt || b.createdAt || '').localeCompare(
+            a.endedAt || a.updatedAt || a.createdAt || '',
+          ),
+        );
+
+    const target = sessionId
+      ? state.sessions.find((s) => s.id === sessionId && !s.deletedAt)
+      : sortNewestFirst(state.todaySessions)[0] ||
+        sortNewestFirst(state.sessions)[0];
+
+    if (!target) {
+      return {
+        ok: false as const,
+        message: 'No saved session found to resume',
+      };
+    }
+
+    // Remove the saved record cleanly first so re-saving later never double-counts time
+    await get().deleteSavedSession(target.id);
+
+    const latestState = get();
+    const resolvedSubject = target.subject || 'General';
+    const restoredTitle =
+      target.name === 'Untitled Session' ? '' : target.name;
+    const nextTimer: ActiveTimerState = {
+      status: 'running',
+      sessionId: uuidv4(),
+      lectureName: restoredTitle,
+      subject: resolvedSubject,
+      note: target.note || '',
+      startedAtEpochMs: nowMs,
+      sessionStartedAtIso: target.startedAt || new Date(nowMs).toISOString(),
+      accumulatedMs: Math.max(0, Math.round(target.totalMs || 0)),
+      subtractedMs: Math.round(target.subtractedMs || 0),
+      version: latestState.activeTimer.version + 1,
+      updatedAtEpochMs: nowMs,
+      updatedByDeviceId: latestState.deviceId,
+    };
+
+    clearDiscardUndoTimer();
+    set({
+      activeTimer: nextTimer,
+      autoPausedNotice: null,
+      lastDiscardUndo: null,
+    });
+    await getPlatformAdapter().saveActiveTimerState(nextTimer);
+    if (resolvedSubject !== 'General') {
+      await get().setSetting('last_subject', resolvedSubject);
+    }
+    pushTimerIfConnected(nextTimer);
+    return { ok: true as const, session: target };
+  },
+
+  async resumeLastSession(nowMs: number = Date.now()) {
+    return get().resumeSavedSession(undefined, nowMs);
   },
 
   async editSavedSession(
@@ -1325,6 +1556,8 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       getHybridVoiceController().setMicSensitivity(sens);
     } else if (key === 'voice_gemini_model') {
       void get().refreshHybridVoiceState();
+    } else if (key === 'presence_auto_pause_enabled') {
+      void get().syncPresenceMonitoring();
     }
     set((state) => {
       const nextSettings = {
@@ -2353,7 +2586,15 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
         speakFeedback(
           combinedSpeech,
           after.settings.voice_tts_enabled !== 'false',
-          Date.now(),
+          options?.nowMs ?? Date.now(),
+          undefined,
+          hasUndoAction
+            ? () => {
+                get().refreshUndoWindowAfterSpeech(
+                  options?.nowMs ?? Date.now(),
+                );
+              }
+            : undefined,
         );
       }
 
@@ -2392,9 +2633,23 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       state.settings.custom_tags_json,
     );
     const isAwake = state.voiceWakeStage === 'awake';
-    const command = parseVoiceTranscript(transcript, wakeWord, activeTags, {
+    const hasLiveUndo = Boolean(
+      state.lastDiscardUndo && Date.now() <= state.lastDiscardUndo.expiresAtMs,
+    );
+    let command = parseVoiceTranscript(transcript, wakeWord, activeTags, {
       allowWithoutWakeWord: isAwake,
     });
+    if (!isAwake && command.type === 'ignored' && hasLiveUndo) {
+      const bareCandidate = parseVoiceTranscript(
+        transcript,
+        wakeWord,
+        activeTags,
+        { allowWithoutWakeWord: true },
+      );
+      if (bareCandidate.type === 'undo_discard') {
+        command = bareCandidate;
+      }
+    }
     return get().processParsedVoiceCommand(command, transcript, options);
   },
 

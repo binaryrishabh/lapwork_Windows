@@ -1,8 +1,147 @@
-import type { VoiceCommand } from './voiceCommandParser';
+import type {
+  VoiceAppActionKind,
+  VoiceAppTarget,
+  VoiceCommand,
+  VoiceSettingsTabTarget,
+  VoiceStatsScope,
+} from './voiceCommandParser';
 
 export type GeminiVoiceCommandResult = VoiceCommand & {
   transcript?: string;
 };
+
+const DEVANAGARI_TITLE_MAP: Array<[RegExp, string]> = [
+  [/लेक्चर/g, 'Lecture'],
+  [/चैप्टर|अध्याय/g, 'Chapter'],
+  [/सेशन/g, 'Session'],
+  [/टॉपिक/g, 'Topic'],
+  [/ये\s+वाला|यह\s+वाला|इसका\s+नाम|का\s+नाम|की\s+नाम|रख\s+दो|कर\s+दो|सेट\s+कर\s+दो|डाल\s+दो|बना\s+दो|नाम/g, ' '],
+  [/आई/g, 'I'],
+  [/ई/g, 'E'],
+  [/एफ/g, 'F'],
+  [/एच/g, 'H'],
+  [/ए/g, 'A'],
+  [/बी/g, 'B'],
+  [/सी/g, 'C'],
+  [/डी/g, 'D'],
+  [/जी/g, 'G'],
+];
+
+/**
+ * Deterministically strips stray Hindi/Hinglish/English command wrappers,
+ * collapses duplicate structural prefixes ("Lecture Lecture 2013E"), and
+ * compacts alphanumeric codes ("2013 e" -> "2013E") without losing digits.
+ */
+export function sanitizeVoiceTitle(rawTitle: string): string {
+  let clean = (rawTitle || '').trim();
+  if (!clean) return '';
+
+  for (const [pattern, replacement] of DEVANAGARI_TITLE_MAP) {
+    clean = clean.replace(pattern, ` ${replacement} `);
+  }
+
+  clean = clean
+    .replace(/["""'.,!?;:|]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // Strip repeated leading command wrapper phrases
+  let changed = true;
+  while (changed) {
+    const next = clean
+      .replace(
+        /^(?:(?:lecture|lec|session)\s+ka\s+naam|iska\s+naam|session\s+name|change\s+(?:the\s+)?(?:name|title)\s+to|rename\s+(?:this\s+|the\s+)?(?:session\s+)?to|set\s+(?:the\s+)?title\s+to|title\s+to|the\s+session\s+to|ye\s+wala|yeh\s+wala|ka\s+naam|ki\s+naam|naam)\s+/i,
+        '',
+      )
+      .trim();
+    changed = next !== clean;
+    clean = next;
+  }
+
+  // Strip repeated trailing Hindi/Hinglish/English filler phrases
+  changed = true;
+  while (changed) {
+    const next = clean
+      .replace(
+        /\s+(?:set\s+kar\s+do|rakh\s+do|kar\s+do|daal\s+do|dal\s+do|bana\s+do|karo|rakhna|naam|please|now)$/i,
+        '',
+      )
+      .trim();
+    changed = next !== clean;
+    clean = next;
+  }
+
+  // Collapse accidentally repeated structural prefixes ("Lecture Lecture 2013E" -> "Lecture 2013E")
+  clean = clean.replace(
+    /\b(lecture|lec|chapter|chap|session|part|unit|module)\s+\1\b/gi,
+    (_m, word: string) =>
+      word.charAt(0).toUpperCase() + word.slice(1).toLowerCase(),
+  );
+
+  // Normalize structural prefix capitalization when leading
+  clean = clean.replace(
+    /^(lecture|chapter|session|module|part|unit)\b/i,
+    (w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase(),
+  );
+
+  // Compact digit + single trailing letter codes ("2013 e" -> "2013E", "101 f" -> "101F")
+  clean = clean.replace(
+    /\b(\d{1,5})\s*([a-zA-Z])(?=$|[\s,.;:!?)])/g,
+    (_m, digits: string, letter: string) => `${digits}${letter.toUpperCase()}`,
+  );
+
+  return clean.replace(/\s+/g, ' ').trim();
+}
+
+function normalizeNavTarget(raw: unknown): VoiceAppTarget | null {
+  const clean = String(raw || '').trim().toLowerCase();
+  if (!clean) return null;
+  if (clean === 'focus' || clean === 'stopwatch' || clean === 'timer' || clean === 'home') {
+    return 'focus';
+  }
+  if (clean === 'history') return 'history';
+  if (clean === 'analytics' || clean === 'stats' || clean === 'stat' || clean === 'starts') {
+    return 'analytics';
+  }
+  if (clean === 'settings' || clean === 'setting') return 'settings';
+  return null;
+}
+
+function normalizeSettingsTab(raw: unknown): VoiceSettingsTabTarget | undefined {
+  const clean = String(raw || '').trim().toLowerCase();
+  if (!clean) return undefined;
+  if (clean === 'general') return 'general';
+  if (clean === 'voice') return 'voice';
+  if (clean === 'guard' || clean === 'focus-guard' || clean === 'focus_guard') {
+    return 'guard';
+  }
+  if (clean === 'sync' || clean === 'data') return 'sync';
+  if (clean === 'updates' || clean === 'update') return 'updates';
+  return undefined;
+}
+
+function normalizeAppAction(raw: unknown): VoiceAppActionKind | null {
+  const clean = String(raw || '').trim().toLowerCase();
+  switch (clean) {
+    case 'sync_now':
+    case 'toggle_mini_window':
+    case 'camera_guard_on':
+    case 'camera_guard_off':
+    case 'mute_tts':
+    case 'unmute_tts':
+      return clean;
+    default:
+      return null;
+  }
+}
+
+function normalizeStatsScope(raw: unknown): VoiceStatsScope {
+  const clean = String(raw || '').trim().toLowerCase();
+  if (clean === 'week' || clean === 'weekly') return 'week';
+  if (clean === 'streak') return 'streak';
+  if (clean === 'active' || clean === 'current') return 'active';
+  return 'today';
+}
 
 function extractJsonObject(raw: string): string {
   const trimmed = raw.trim();
@@ -75,7 +214,7 @@ function parseSingleActionObject(
       : typeof obj.lectureName === 'string'
         ? obj.lectureName
         : '';
-  const lectureName = rawTitle.trim();
+  const lectureName = sanitizeVoiceTitle(rawTitle);
   const rawTag = obj.tag !== undefined ? obj.tag : obj.subject;
   const subject =
     rawTag === null || rawTag === 'null'
@@ -97,6 +236,9 @@ function parseSingleActionObject(
       return attachTranscript({ type: 'pause' });
     case 'resume':
       return attachTranscript({ type: 'resume' });
+    case 'resume_last_session':
+    case 'resume_last':
+      return attachTranscript({ type: 'resume_last_session' });
     case 'add': {
       const minutes = clampMinutes(obj.minutes);
       if (minutes === null) {
@@ -129,6 +271,22 @@ function parseSingleActionObject(
         lectureName,
         ...(subject ? { subject } : {}),
       });
+    case 'set_tag': {
+      const resolvedTag =
+        subject || resolveCanonicalTagCode(rawTitle, availableTags);
+      if (!resolvedTag) {
+        return {
+          type: 'ignored',
+          reason: 'unrecognized',
+          raw: transcript || rawJson,
+          ...(transcript ? { transcript } : {}),
+        };
+      }
+      return attachTranscript({
+        type: 'set_tag',
+        subject: resolvedTag,
+      });
+    }
     case 'rename':
       if (!lectureName && !subject) {
         return {
@@ -148,9 +306,59 @@ function parseSingleActionObject(
     case 'delete_session':
       return attachTranscript({ type: 'discard' });
     case 'undo_discard':
+    case 'undo':
       return attachTranscript({ type: 'undo_discard' });
     case 'total':
       return attachTranscript({ type: 'total' });
+    case 'navigate': {
+      const target = normalizeNavTarget(obj.target);
+      if (!target) {
+        return {
+          type: 'ignored',
+          reason: 'unrecognized',
+          raw: transcript || rawJson,
+          ...(transcript ? { transcript } : {}),
+        };
+      }
+      const settingsTab = normalizeSettingsTab(obj.settingsTab);
+      return attachTranscript({
+        type: 'navigate',
+        target,
+        ...(settingsTab ? { settingsTab } : {}),
+      });
+    }
+    case 'set_theme': {
+      const themeRaw = String(obj.theme || '').trim().toLowerCase();
+      const theme =
+        themeRaw === 'dark' || themeRaw === 'light' || themeRaw === 'toggle'
+          ? themeRaw
+          : null;
+      if (!theme) {
+        return {
+          type: 'ignored',
+          reason: 'unrecognized',
+          raw: transcript || rawJson,
+          ...(transcript ? { transcript } : {}),
+        };
+      }
+      return attachTranscript({ type: 'set_theme', theme });
+    }
+    case 'app_action': {
+      const action = normalizeAppAction(obj.action);
+      if (!action) {
+        return {
+          type: 'ignored',
+          reason: 'unrecognized',
+          raw: transcript || rawJson,
+          ...(transcript ? { transcript } : {}),
+        };
+      }
+      return attachTranscript({ type: 'app_action', action });
+    }
+    case 'query_stats': {
+      const scope = normalizeStatsScope(obj.scope);
+      return attachTranscript({ type: 'query_stats', scope });
+    }
     case 'open_window':
       return attachTranscript({ type: 'open_window' });
     case 'hide_window':
@@ -159,6 +367,7 @@ function parseSingleActionObject(
       return attachTranscript({ type: 'sleep_voice' });
     case 'mic_off':
       return attachTranscript({ type: 'mic_off' });
+    case 'none':
     case 'ignored': {
       const reason =
         obj.reason === 'no-wake-word' ? 'no-wake-word' : 'unrecognized';

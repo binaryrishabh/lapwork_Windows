@@ -10,6 +10,7 @@ import {
   computeRawElapsedMs,
   getDailyGoalMs,
   getTodayTotalMs,
+  UNDO_WINDOW_MS,
   useStudyStore,
 } from './store/useStudyStore';
 import { getLocalDateKey } from './types/study';
@@ -78,6 +79,7 @@ function Stopwatch() {
   const saveAndReset = useStudyStore((s) => s.saveAndReset);
   const saveAndStartNext = useStudyStore((s) => s.saveAndStartNext);
   const discardWithUndo = useStudyStore((s) => s.discardWithUndo);
+  const resumeSavedSession = useStudyStore((s) => s.resumeSavedSession);
   const editSavedSession = useStudyStore((s) => s.editSavedSession);
   const adjustSavedSessionByMs = useStudyStore(
     (s) => s.adjustSavedSessionByMs,
@@ -430,7 +432,7 @@ function Stopwatch() {
     setShowNoteField(false);
     if (snap) {
       showToast('Session discarded', 'info', {
-        durationMs: 6000,
+        durationMs: UNDO_WINDOW_MS,
         action: {
           label: 'Undo',
           onClick: () => {
@@ -447,6 +449,21 @@ function Stopwatch() {
       showToast('Session discarded', 'info');
     }
   };
+
+  const handleResumeTopSession = useCallback(
+    async (sessionId: string) => {
+      const res = await resumeSavedSession(sessionId);
+      if (res.ok && res.session) {
+        showToast(
+          `Resumed "${res.session.name}" (${formatMs(res.session.totalMs, true)})`,
+          'success',
+        );
+      } else {
+        showToast(res.message || 'Could not resume session', 'error');
+      }
+    },
+    [resumeSavedSession],
+  );
 
   // Keyboard shortcuts (Space, Ctrl+S, Ctrl+Enter)
   useEffect(() => {
@@ -1057,7 +1074,7 @@ function Stopwatch() {
               </p>
             </div>
           ) : (
-            todaySessions.map((session) => (
+            todaySessions.map((session, idx) => (
               <SessionRowCard
                 key={session.id}
                 session={session}
@@ -1065,6 +1082,7 @@ function Stopwatch() {
                 onAdjust={adjustSavedSessionByMs}
                 onEdit={editSavedSession}
                 onDelete={deleteSavedSession}
+                onResumeSession={idx === 0 ? handleResumeTopSession : undefined}
               />
             ))
           )}

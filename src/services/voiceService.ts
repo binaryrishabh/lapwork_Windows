@@ -6,6 +6,11 @@ import {
 } from '../store/useStudyStore';
 import { getLocalDateKey, type StudyTag } from '../types/study';
 import { formatMs } from '../utils/formatTime';
+import {
+  computeStudyStreaks,
+  extractDateKey,
+  shiftLocalDateKey,
+} from '../utils/studyMetrics';
 import type { VoiceModelProgressPayload } from '../types/global';
 import { getLapworkVoicePlugin, isAndroidNative } from './androidBridge';
 import {
@@ -96,6 +101,7 @@ export type VoiceCommandStoreSlice = Pick<
   | 'start'
   | 'pause'
   | 'resume'
+  | 'setActiveTag'
   | 'renameActiveSession'
   | 'adjustActiveTimerByMs'
   | 'subtractActiveTime'
@@ -104,6 +110,14 @@ export type VoiceCommandStoreSlice = Pick<
   | 'saveAndStartNext'
   | 'discardWithUndo'
   | 'undoLastDiscard'
+  | 'refreshUndoWindowAfterSpeech'
+  | 'resumeLastSession'
+  | 'navigateToTab'
+  | 'applyThemeCommand'
+  | 'setSetting'
+  | 'syncDateToSheetsNow'
+  | 'flushPendingSheetSyncs'
+  | 'syncNowWithCloud'
   | 'stopVoiceListening'
   | 'sleepVoiceToStandby'
 >;
@@ -411,19 +425,43 @@ export async function executeVoiceCommand(
     }
 
     case 'save': {
-      const saved = await store.saveAndReset();
+      const saved = await store.saveAndReset(nowMs);
       if (saved) {
         result = {
           executed: true,
           feedbackText: `Saved ${saved.name}, ${formatDurationForSpeech(saved.totalMs)}`,
           toastMessage: `Saved "${saved.name}" (${formatMs(saved.totalMs, true)})`,
           tone: 'success',
+          hasUndoAction: true,
         };
       } else {
         result = {
           executed: false,
           feedbackText: 'Track at least 1 second before saving',
           toastMessage: 'Track at least 1 second before saving',
+          tone: 'warning',
+        };
+      }
+      break;
+    }
+
+    case 'resume_last_session': {
+      const resumed = await store.resumeLastSession(nowMs);
+      if (resumed.ok && resumed.session) {
+        const label = resumed.session.name || 'last session';
+        const durText = formatMs(resumed.session.totalMs, true);
+        result = {
+          executed: true,
+          feedbackText: `Resumed ${label}`,
+          toastMessage: `Resumed "${label}" (${durText})`,
+          tone: 'success',
+        };
+      } else {
+        const errMsg = resumed.message || 'Could not resume session';
+        result = {
+          executed: false,
+          feedbackText: errMsg,
+          toastMessage: errMsg,
           tone: 'warning',
         };
       }
@@ -467,6 +505,17 @@ export async function executeVoiceCommand(
       break;
     }
 
+    case 'set_tag': {
+      const applied = await store.setActiveTag(command.subject, nowMs);
+      result = {
+        executed: true,
+        feedbackText: `Topic set to ${applied}`,
+        toastMessage: `Topic set to "${applied}"`,
+        tone: 'info',
+      };
+      break;
+    }
+
     case 'rename': {
       const updated = await store.renameActiveSession(
         command.lectureName,
@@ -492,8 +541,7 @@ export async function executeVoiceCommand(
       if (discarded) {
         result = {
           executed: true,
-          feedbackText:
-            'Session discarded. Say undo within six seconds to restore.',
+          feedbackText: 'Discarded. Say undo.',
           toastMessage: 'Session discarded',
           tone: 'info',
           hasUndoAction: true,
@@ -515,7 +563,7 @@ export async function executeVoiceCommand(
         result = {
           executed: true,
           feedbackText: 'Restored session',
-          toastMessage: 'Restored discarded session',
+          toastMessage: 'Restored session',
           tone: 'success',
         };
       } else {
@@ -528,10 +576,243 @@ export async function executeVoiceCommand(
       }
       break;
     }
+
+    case 'navigate': {
+      store.navigateToTab(command.target, command.settingsTab);
+      if (
+        typeof window !== 'undefined' &&
+        typeof window.electronAPI?.appOpenMainFromVoice === 'function'
+      ) {
+        void window.electronAPI.appOpenMainFromVoice().catch(() => {});
+      }
+      const tabLabel =
+        command.target === 'settings'
+          ? command.settingsTab
+            ? `${command.settingsTab === 'guard' ? 'Focus Guard' : command.settingsTab} settings`
+            : 'Settings'
+          : command.target === 'analytics'
+            ? 'Analytics'
+            : command.target === 'history'
+              ? 'History'
+              : 'Focus';
+      result = {
+        executed: true,
+        feedbackText: `Opened ${tabLabel}`,
+        toastMessage: `Opened ${tabLabel}`,
+        tone: 'info',
+      };
+      break;
+    }
+
+    case 'set_theme': {
+      const nextTheme = store.applyThemeCommand(command.theme);
+      const label = nextTheme === 'light' ? 'Light Mode' : 'Dark Mode';
+      result = {
+        executed: true,
+        feedbackText: `Switched to ${label}`,
+        toastMessage: `Switched to ${label}`,
+        tone: 'info',
+      };
+      break;
+    }
+
+    case 'app_action': {
+      switch (command.action) {
+        case 'sync_now': {
+          const hasSheets = Boolean(
+            (store.settings.sheets_webhook_url || '').trim(),
+          );
+          const hasCloud =
+            store.settings.firebase_sync_enabled === 'true' &&
+            Boolean(store.settings.firebase_config_json);
+          if (!hasSheets && !hasCloud) {
+            result = {
+              executed: false,
+              feedbackText: 'No sync configured yet',
+              toastMessage: 'Configure Sheets or Cloud sync in Settings',
+              tone: 'warning',
+            };
+          } else {
+            const todayKey = getLocalDateKey(new Date(nowMs));
+            if (hasSheets) {
+              await store.flushPendingSheetSyncs();
+              await store.syncDateToSheetsNow(todayKey);
+            }
+            if (hasCloud) {
+              await store.syncNowWithCloud();
+            }
+            result = {
+              executed: true,
+              feedbackText: 'Sync complete',
+              toastMessage: 'Study logs synced',
+              tone: 'success',
+            };
+          }
+          break;
+        }
+        case 'toggle_mini_window': {
+          if (
+            typeof window !== 'undefined' &&
+            typeof window.electronAPI?.appToggleMiniWindow === 'function'
+          ) {
+            const res = await window.electronAPI.appToggleMiniWindow();
+            const label = res.visible ? 'Mini timer opened' : 'Mini timer closed';
+            result = {
+              executed: true,
+              feedbackText: label,
+              toastMessage: label,
+              tone: 'info',
+            };
+          } else {
+            result = {
+              executed: false,
+              feedbackText: 'Mini window is only available on desktop',
+              toastMessage: 'Mini window is only available on desktop',
+              tone: 'info',
+            };
+          }
+          break;
+        }
+        case 'camera_guard_on': {
+          await store.setSetting('presence_auto_pause_enabled', 'true');
+          result = {
+            executed: true,
+            feedbackText: 'Camera guard enabled',
+            toastMessage: 'Camera Guard enabled',
+            tone: 'success',
+          };
+          break;
+        }
+        case 'camera_guard_off': {
+          await store.setSetting('presence_auto_pause_enabled', 'false');
+          result = {
+            executed: true,
+            feedbackText: 'Camera guard disabled',
+            toastMessage: 'Camera Guard disabled',
+            tone: 'info',
+          };
+          break;
+        }
+        case 'mute_tts': {
+          await store.setSetting('voice_tts_enabled', 'false');
+          result = {
+            executed: true,
+            feedbackText: '',
+            toastMessage: 'Voice replies muted',
+            tone: 'info',
+          };
+          break;
+        }
+        case 'unmute_tts': {
+          await store.setSetting('voice_tts_enabled', 'true');
+          result = {
+            executed: true,
+            feedbackText: 'Voice replies enabled',
+            toastMessage: 'Voice replies unmuted',
+            tone: 'success',
+          };
+          break;
+        }
+      }
+      break;
+    }
+
+    case 'query_stats': {
+      const todayDate = new Date(nowMs);
+      const todayKey = getLocalDateKey(todayDate);
+      const activeNetMs = computeNetElapsedMs(store.activeTimer, nowMs);
+
+      if (command.scope === 'today') {
+        const todayList = getTodaySessions({ sessions: store.sessions }, todayKey);
+        const totalMs =
+          todayList.reduce((acc, s) => acc + Math.max(0, s.totalMs), 0) +
+          activeNetMs;
+        const count =
+          todayList.length +
+          (store.activeTimer.status !== 'idle' || activeNetMs >= 1000 ? 1 : 0);
+        const speechDur = formatDurationForSpeech(totalMs);
+        result = {
+          executed: true,
+          feedbackText: `Today's total is ${speechDur} across ${count} session${count === 1 ? '' : 's'}`,
+          toastMessage: `Today: ${formatMs(totalMs, true)} (${count} session${count === 1 ? '' : 's'})`,
+          tone: 'info',
+        };
+      } else if (command.scope === 'week') {
+        const weekKeys = new Set<string>();
+        for (let i = 0; i < 7; i++) {
+          weekKeys.add(shiftLocalDateKey(todayKey, -i));
+        }
+        const weekSavedMs = store.sessions
+          .filter((s) => {
+            if (s.deletedAt) return false;
+            const key =
+              extractDateKey(s.date) ||
+              extractDateKey(s.startedAt) ||
+              extractDateKey(s.createdAt);
+            return Boolean(key && weekKeys.has(key));
+          })
+          .reduce((acc, s) => acc + Math.max(0, s.totalMs), 0);
+        const weekTotalMs = weekSavedMs + activeNetMs;
+        const speechWeek = formatDurationForSpeech(weekTotalMs);
+        result = {
+          executed: true,
+          feedbackText: `Last seven days total is ${speechWeek}`,
+          toastMessage: `Last 7 days: ${formatMs(weekTotalMs, true)}`,
+          tone: 'info',
+        };
+      } else if (command.scope === 'streak') {
+        const streaks = computeStudyStreaks(store.sessions, todayDate);
+        result = {
+          executed: true,
+          feedbackText: `Your current streak is ${streaks.currentStreak} day${streaks.currentStreak === 1 ? '' : 's'}`,
+          toastMessage: `Streak: ${streaks.currentStreak}d (Best ${streaks.longestStreak}d)`,
+          tone: 'info',
+        };
+      } else {
+        const speechElapsed = formatDurationForSpeech(activeNetMs);
+        const label = store.activeTimer.lectureName || store.activeTimer.subject || 'Session';
+        result = {
+          executed: true,
+          feedbackText:
+            store.activeTimer.status === 'idle' && activeNetMs < 1000
+              ? 'No active session running'
+              : `${label} is at ${speechElapsed}`,
+          toastMessage:
+            store.activeTimer.status === 'idle' && activeNetMs < 1000
+              ? 'Timer is idle'
+              : `${label}: ${formatMs(activeNetMs, true)}`,
+          tone: 'info',
+        };
+      }
+      break;
+    }
   }
 
-  if (result.feedbackText && !options?.suppressTts) {
-    speakFeedback(result.feedbackText, ttsEnabled, nowMs);
+  const effectiveTtsEnabled =
+    command.type === 'app_action' && command.action === 'unmute_tts'
+      ? true
+      : command.type === 'app_action' && command.action === 'mute_tts'
+        ? false
+        : ttsEnabled;
+
+  const onSpeechDone = result.hasUndoAction
+    ? () => {
+        store.refreshUndoWindowAfterSpeech?.();
+      }
+    : undefined;
+
+  const ttsStarted =
+    result.feedbackText && !options?.suppressTts
+      ? speakFeedback(
+          result.feedbackText,
+          effectiveTtsEnabled,
+          nowMs,
+          undefined,
+          onSpeechDone,
+        )
+      : false;
+  if (!ttsStarted && onSpeechDone && !options?.suppressTts) {
+    // No async speech played; window already runs full UNDO_WINDOW_MS from action timestamp
   }
 
   if (
@@ -539,14 +820,18 @@ export async function executeVoiceCommand(
     (command.type === 'start' ||
       command.type === 'next' ||
       command.type === 'resume' ||
+      command.type === 'resume_last_session' ||
       command.type === 'pause' ||
       command.type === 'save' ||
       command.type === 'total' ||
       command.type === 'subtract' ||
       command.type === 'add' ||
+      command.type === 'set_tag' ||
       command.type === 'rename' ||
       command.type === 'discard' ||
-      command.type === 'undo_discard') &&
+      command.type === 'undo_discard' ||
+      command.type === 'query_stats' ||
+      command.type === 'set_theme') &&
     typeof window !== 'undefined' &&
     typeof window.electronAPI?.appRevealFromVoice === 'function'
   ) {

@@ -18,6 +18,7 @@ import { webFallbackAdapter } from '../../platform/webFallbackAdapter';
 import {
   parseGeminiVoiceActions,
   parseGeminiVoiceResponse,
+  sanitizeVoiceTitle,
 } from '../geminiVoiceClient';
 import {
   DEFAULT_RECOVERY_PROBE_MS,
@@ -37,7 +38,7 @@ import {
 } from '../sileroVadEngine';
 import { parseVoiceTranscript } from '../voiceCommandParser';
 import { executeVoiceCommand } from '../voiceService';
-import { computeNetElapsedMs, useStudyStore } from '../../store/useStudyStore';
+import { computeNetElapsedMs, UNDO_WINDOW_MS, useStudyStore } from '../../store/useStudyStore';
 import { ALL_BUILTIN_TAGS } from '../../utils/subjects';
 
 describe('HybridVoiceStateMachine (online priority, zero offline RAM, 60s stability)', () => {
@@ -271,7 +272,7 @@ describe('Store Voice Rename & Undoable Discard', () => {
     expect(active.subject).toBe('OS');
   });
 
-  test('discardWithUndo and undoLastDiscard restore running timer state inside 6s window and expire after', async () => {
+  test('discardWithUndo and undoLastDiscard restore running timer state inside 15s window and expire after', async () => {
     setPlatformAdapter(webFallbackAdapter);
     await useStudyStore.getState().hydrate();
     await useStudyStore.getState().resetTimer();
@@ -301,11 +302,16 @@ describe('Store Voice Rename & Undoable Discard', () => {
     expect(restored.subject).toBe('Work');
     expect(restored.accumulatedMs).toBe(45_000);
 
-    // Discard again and verify expiry after > 6s
+    // Undo still succeeds at +10s inside the 15s window, and expires after > 15s
     await useStudyStore.getState().discardWithUndo(t0 + 60_000);
-    const expiredUndo = await useStudyStore
+    const stillValidUndo = await useStudyStore
       .getState()
       .undoLastDiscard(t0 + 70_000);
+    expect(stillValidUndo).toBe(true);
+    await useStudyStore.getState().discardWithUndo(t0 + 72_000);
+    const expiredUndo = await useStudyStore
+      .getState()
+      .undoLastDiscard(t0 + 88_000);
     expect(expiredUndo).toBe(false);
     expect(useStudyStore.getState().activeTimer.status).toBe('idle');
   });
@@ -939,5 +945,194 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
     useStudyStore.getState().clearDiscardUndo();
     useStudyStore.setState({ voiceStatus: 'off', voiceWakeStage: 'off' });
     controller.setStage('off');
+  });
+
+  test('v3.4.8 features: sanitizeVoiceTitle, set_tag vs rename separation, app-wide intents, 15s post-TTS save/discard undo, and resumeLastSession', async () => {
+    // 1. Clean title sanitizer strips wrappers, collapses duplicate prefixes, and compacts alphanumeric codes
+    expect(sanitizeVoiceTitle('लेक्चर का नाम लेक्चर 2013 ई रख दो')).toBe(
+      'Lecture 2013E',
+    );
+    expect(sanitizeVoiceTitle('Lecture Lecture 2013 e')).toBe('Lecture 2013E');
+    expect(sanitizeVoiceTitle('2013 f rakh do')).toBe('2013F');
+    expect(sanitizeVoiceTitle('Chapter Chapter 4 kar do')).toBe('Chapter 4');
+    expect(sanitizeVoiceTitle('the session to 101 e')).toBe('101E');
+
+    // 2. Gemini parser: set_tag, navigate, set_theme, resume_last_session, app_action, query_stats, chained set_tag + rename, none
+    expect(
+      parseGeminiVoiceActions(
+        '{"transcript":"change topic to engineering mathematics","actions":[{"intent":"set_tag","tag":"EM"}]}',
+        ALL_BUILTIN_TAGS,
+      ).actions,
+    ).toEqual([
+      {
+        type: 'set_tag',
+        subject: 'EM',
+        transcript: 'change topic to engineering mathematics',
+      },
+    ]);
+
+    expect(
+      parseGeminiVoiceActions(
+        '{"transcript":"topic OS kar do aur naam lecture 2013 E rakh do","actions":[{"intent":"set_tag","tag":"OS"},{"intent":"rename","title":"Lecture 2013 e","tag":null}]}',
+        ALL_BUILTIN_TAGS,
+      ).actions,
+    ).toEqual([
+      {
+        type: 'set_tag',
+        subject: 'OS',
+        transcript: 'topic OS kar do aur naam lecture 2013 E rakh do',
+      },
+      {
+        type: 'rename',
+        lectureName: 'Lecture 2013E',
+        transcript: 'topic OS kar do aur naam lecture 2013 E rakh do',
+      },
+    ]);
+
+    expect(
+      parseGeminiVoiceActions(
+        '{"transcript":"voice settings kholo aur light mode kar do","actions":[{"intent":"navigate","target":"settings","settingsTab":"voice"},{"intent":"set_theme","theme":"light"}]}',
+        ALL_BUILTIN_TAGS,
+      ).actions,
+    ).toEqual([
+      {
+        type: 'navigate',
+        target: 'settings',
+        settingsTab: 'voice',
+        transcript: 'voice settings kholo aur light mode kar do',
+      },
+      {
+        type: 'set_theme',
+        theme: 'light',
+        transcript: 'voice settings kholo aur light mode kar do',
+      },
+    ]);
+
+    expect(
+      parseGeminiVoiceActions(
+        '{"transcript":"starts open karo","actions":[{"intent":"navigate","target":"analytics"}]}',
+        ALL_BUILTIN_TAGS,
+      ).actions,
+    ).toEqual([
+      {
+        type: 'navigate',
+        target: 'analytics',
+        transcript: 'starts open karo',
+      },
+    ]);
+
+    expect(
+      parseGeminiVoiceActions(
+        '{"transcript":"pichla session resume kar do","actions":[{"intent":"resume_last_session"}]}',
+        ALL_BUILTIN_TAGS,
+      ).actions,
+    ).toEqual([
+      {
+        type: 'resume_last_session',
+        transcript: 'pichla session resume kar do',
+      },
+    ]);
+
+    expect(
+      parseGeminiVoiceActions(
+        '{"transcript":"camera guard on karo aur streak batao","actions":[{"intent":"app_action","action":"camera_guard_on"},{"intent":"query_stats","scope":"streak"}]}',
+        ALL_BUILTIN_TAGS,
+      ).actions,
+    ).toEqual([
+      {
+        type: 'app_action',
+        action: 'camera_guard_on',
+        transcript: 'camera guard on karo aur streak batao',
+      },
+      {
+        type: 'query_stats',
+        scope: 'streak',
+        transcript: 'camera guard on karo aur streak batao',
+      },
+    ]);
+
+    expect(
+      parseGeminiVoiceActions(
+        '{"transcript":"background noise","actions":[{"intent":"none"}]}',
+        ALL_BUILTIN_TAGS,
+      ).actions,
+    ).toEqual([
+      {
+        type: 'ignored',
+        reason: 'unrecognized',
+        raw: 'background noise',
+        transcript: 'background noise',
+      },
+    ]);
+
+    // 3. Store behavior: 15s UNDO_WINDOW_MS, setActiveTag does NOT overwrite title, save undo + resumeLastSession without double counting
+    expect(UNDO_WINDOW_MS).toBe(15000);
+    setPlatformAdapter(webFallbackAdapter);
+    await useStudyStore.getState().hydrate();
+    await useStudyStore.getState().resetTimer();
+
+    const t0 = Date.now() - 1_000_000;
+    await useStudyStore.getState().start('Lecture 11E', 'OS', t0);
+    await useStudyStore.getState().setActiveTag('EM', t0 + 5_000);
+    expect(useStudyStore.getState().activeTimer.subject).toBe('EM');
+    expect(useStudyStore.getState().activeTimer.lectureName).toBe('Lecture 11E');
+
+    // Navigate & stats & theme execution via voice service
+    const navRes = await executeVoiceCommand(
+      { type: 'navigate', target: 'settings', settingsTab: 'voice' },
+      useStudyStore.getState(),
+      { ttsEnabled: false, ignoreEchoSuppression: true, nowMs: t0 + 6_000 },
+    );
+    expect(navRes.executed).toBe(true);
+    expect(useStudyStore.getState().activeNavTab).toBe('settings');
+    expect(useStudyStore.getState().activeSettingsTab).toBe('voice');
+
+    // Save session at +10m -> recorded with undo window, then test accidental save undo at +10s
+    const tSave = t0 + 10 * 60_000;
+    const saved = await useStudyStore.getState().saveAndReset(tSave);
+    expect(saved).not.toBeNull();
+    const savedId = saved!.id;
+    expect(useStudyStore.getState().sessions.some((s) => s.id === savedId)).toBe(true);
+
+    // Undo accidental save 10s later -> removes saved entry and restores running timer at 10m!
+    const undoSaveOk = await useStudyStore.getState().undoLastDiscard(tSave + 10_000);
+    expect(undoSaveOk).toBe(true);
+    expect(useStudyStore.getState().sessions.some((s) => s.id === savedId)).toBe(false);
+    expect(useStudyStore.getState().activeTimer.status).toBe('running');
+    expect(computeNetElapsedMs(useStudyStore.getState().activeTimer, tSave + 10_000)).toBe(
+      10 * 60_000,
+    );
+
+    // Save again to test resumeLastSession AFTER 15s undo expires (zero duplicate entries)
+    const saved2 = await useStudyStore.getState().saveAndReset(tSave + 70_000);
+    expect(saved2).not.toBeNull();
+    const sessionsBeforeResume = useStudyStore.getState().sessions.length;
+
+    // Wait-guard check: if a new timer is already running, refuse cleanly without clobbering it
+    await useStudyStore.getState().start('Current Topic', 'Work', tSave + 100_000);
+    const blockedResume = await useStudyStore
+      .getState()
+      .resumeLastSession(tSave + 105_000);
+    expect(blockedResume.ok).toBe(false);
+
+    // Clear active timer cleanly, then resumeLastSession restores saved2 duration & removes saved2 from history
+    await useStudyStore.getState().resetTimer(tSave + 106_000);
+    const tResume = tSave + 120_000;
+    const resumed = await useStudyStore.getState().resumeLastSession(tResume);
+    expect(resumed.ok).toBe(true);
+    expect(useStudyStore.getState().sessions.length).toBe(sessionsBeforeResume - 1);
+    expect(useStudyStore.getState().sessions.some((s) => s.id === saved2!.id)).toBe(false);
+    const resumedTimer = useStudyStore.getState().activeTimer;
+    expect(resumedTimer.status).toBe('running');
+    expect(resumedTimer.lectureName).toBe('Lecture 11E');
+    expect(resumedTimer.subject).toBe('EM');
+    expect(computeNetElapsedMs(resumedTimer, tResume)).toBe(saved2!.totalMs);
+
+    // Final clean up
+    await useStudyStore.getState().resetTimer();
+    await useStudyStore.getState().setSetting('last_subject', 'General');
+    useStudyStore.getState().setActiveSettingsTab('general');
+    useStudyStore.getState().setActiveNavTab('focus');
+    useStudyStore.getState().clearDiscardUndo();
   });
 });

@@ -1,16 +1,42 @@
+export type VoiceAppTarget = 'focus' | 'history' | 'analytics' | 'settings';
+export type VoiceSettingsTabTarget =
+  | 'general'
+  | 'voice'
+  | 'guard'
+  | 'sync'
+  | 'updates';
+export type VoiceAppActionKind =
+  | 'sync_now'
+  | 'toggle_mini_window'
+  | 'camera_guard_on'
+  | 'camera_guard_off'
+  | 'mute_tts'
+  | 'unmute_tts';
+export type VoiceStatsScope = 'today' | 'week' | 'streak' | 'active';
+
 export type VoiceCommand =
   | { type: 'wake' }
   | { type: 'start'; lectureName: string; subject?: string }
   | { type: 'pause' }
   | { type: 'resume' }
+  | { type: 'resume_last_session' }
   | { type: 'subtract'; minutes: number }
   | { type: 'add'; minutes: number }
   | { type: 'save' }
   | { type: 'next'; lectureName: string; subject?: string }
+  | { type: 'set_tag'; subject: string }
   | { type: 'rename'; lectureName: string; subject?: string }
   | { type: 'discard' }
   | { type: 'undo_discard' }
   | { type: 'total' }
+  | {
+      type: 'navigate';
+      target: VoiceAppTarget;
+      settingsTab?: VoiceSettingsTabTarget;
+    }
+  | { type: 'set_theme'; theme: 'dark' | 'light' | 'toggle' }
+  | { type: 'app_action'; action: VoiceAppActionKind }
+  | { type: 'query_stats'; scope: VoiceStatsScope }
   | { type: 'open_window' }
   | { type: 'hide_window' }
   | { type: 'sleep_voice' }
@@ -571,15 +597,158 @@ export function parseVoiceTranscript(
     return { type: 'hide_window' };
   }
 
-  // Undo recent discard
+  // Undo recent discard or accidental save
   if (
     matchesRelaxedCommand(
       remainder,
-      ['undo', 'undo discard', 'undo delete', 'restore', 'restore session'],
+      [
+        'undo',
+        'undo discard',
+        'undo delete',
+        'undo save',
+        'restore',
+        'restore session',
+        'wapas lao',
+        'galti se ho gaya',
+      ],
       [],
     )
   ) {
     return { type: 'undo_discard' };
+  }
+
+  // Resume last saved session
+  if (
+    matchesRelaxedCommand(
+      remainder,
+      [
+        'resume last session',
+        'resume previous session',
+        'continue last session',
+        'pichla session continue karo',
+        'last session wapas chalu karo',
+      ],
+      [],
+    )
+  ) {
+    return { type: 'resume_last_session' };
+  }
+
+  // Set Theme (light / dark / toggle)
+  if (
+    matchesRelaxedCommand(
+      remainder,
+      ['light mode', 'switch to light mode', 'enable light mode', 'dark mode se light mode kar do'],
+      [],
+    )
+  ) {
+    return { type: 'set_theme', theme: 'light' };
+  }
+  if (
+    matchesRelaxedCommand(
+      remainder,
+      ['dark mode', 'switch to dark mode', 'enable dark mode', 'dark mode kar do'],
+      [],
+    )
+  ) {
+    return { type: 'set_theme', theme: 'dark' };
+  }
+  if (
+    matchesRelaxedCommand(
+      remainder,
+      ['toggle theme', 'switch theme', 'change theme', 'theme change kar do'],
+      [],
+    )
+  ) {
+    return { type: 'set_theme', theme: 'toggle' };
+  }
+
+  // App-wide global actions
+  if (matchesRelaxedCommand(remainder, ['sync now', 'sync data', 'sync sheets', 'sync cloud'], [])) {
+    return { type: 'app_action', action: 'sync_now' };
+  }
+  if (
+    matchesRelaxedCommand(
+      remainder,
+      ['toggle mini window', 'open mini window', 'close mini window', 'mini window'],
+      [],
+    )
+  ) {
+    return { type: 'app_action', action: 'toggle_mini_window' };
+  }
+  if (matchesRelaxedCommand(remainder, ['camera guard on', 'enable camera guard'], [])) {
+    return { type: 'app_action', action: 'camera_guard_on' };
+  }
+  if (matchesRelaxedCommand(remainder, ['camera guard off', 'disable camera guard'], [])) {
+    return { type: 'app_action', action: 'camera_guard_off' };
+  }
+  if (matchesRelaxedCommand(remainder, ['mute tts', 'mute voice reply', 'mute replies'], [])) {
+    return { type: 'app_action', action: 'mute_tts' };
+  }
+  if (matchesRelaxedCommand(remainder, ['unmute tts', 'unmute voice reply', 'unmute replies'], [])) {
+    return { type: 'app_action', action: 'unmute_tts' };
+  }
+
+  // App-wide Navigation
+  if (matchesRelaxedCommand(remainder, ['open voice settings', 'go to voice settings', 'voice settings'], [])) {
+    return { type: 'navigate', target: 'settings', settingsTab: 'voice' };
+  }
+  if (matchesRelaxedCommand(remainder, ['open sync settings', 'go to sync settings', 'sync settings'], [])) {
+    return { type: 'navigate', target: 'settings', settingsTab: 'sync' };
+  }
+  if (matchesRelaxedCommand(remainder, ['open focus guard', 'open guard settings', 'focus guard settings'], [])) {
+    return { type: 'navigate', target: 'settings', settingsTab: 'guard' };
+  }
+  if (matchesRelaxedCommand(remainder, ['open update settings', 'open updates', 'check updates tab'], [])) {
+    return { type: 'navigate', target: 'settings', settingsTab: 'updates' };
+  }
+  if (matchesRelaxedCommand(remainder, ['open settings', 'go to settings', 'settings'], [])) {
+    return { type: 'navigate', target: 'settings' };
+  }
+  if (matchesRelaxedCommand(remainder, ['open history', 'go to history', 'history'], [])) {
+    return { type: 'navigate', target: 'history' };
+  }
+  if (matchesRelaxedCommand(remainder, ['open analytics', 'open stats', 'go to analytics', 'go to stats', 'analytics', 'stats'], [])) {
+    return { type: 'navigate', target: 'analytics' };
+  }
+  if (matchesRelaxedCommand(remainder, ['open focus', 'focus mode', 'go to focus', 'go to timer'], [])) {
+    return { type: 'navigate', target: 'focus' };
+  }
+
+  // Query live stats without leaving current view
+  if (matchesRelaxedCommand(remainder, ['my streak', 'current streak', 'check streak', 'streak'], [])) {
+    return { type: 'query_stats', scope: 'streak' };
+  }
+  if (matchesRelaxedCommand(remainder, ['weekly total', 'this week', 'week stats', 'weekly stats'], [])) {
+    return { type: 'query_stats', scope: 'week' };
+  }
+
+  // Dedicated Topic / Subject / Tag switch ONLY (strictly preserves active session title)
+  const tagOnlyPrefixes = [
+    'change topic to ',
+    'change the topic to ',
+    'change subject to ',
+    'change the subject to ',
+    'change tag to ',
+    'change the tag to ',
+    'set topic to ',
+    'set subject to ',
+    'set tag to ',
+    'switch topic to ',
+    'switch subject to ',
+    'switch tag to ',
+    'topic ',
+    'subject ',
+  ];
+  for (const prefix of tagOnlyPrefixes) {
+    if (remainder.startsWith(prefix)) {
+      const arg = remainder.slice(prefix.length).trim();
+      const { subject } = extractSubjectAndLecture(arg, customTags);
+      if (subject) {
+        return { type: 'set_tag', subject };
+      }
+      return { type: 'ignored', reason: 'unrecognized', raw };
+    }
   }
 
   // Discard / Delete current unsaved session (kept strict to prevent accidental loss)

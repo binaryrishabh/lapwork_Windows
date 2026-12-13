@@ -1616,6 +1616,19 @@ function setupIpcHandlers() {
     return { ok: true };
   });
 
+  ipcMain.handle("app:toggle-mini-window", async () => {
+    if (miniWindow && !miniWindow.isDestroyed() && miniWindow.isVisible()) {
+      miniWindow.close();
+      return { visible: false };
+    }
+    if (!miniWindow || miniWindow.isDestroyed()) {
+      await createMiniWindow({ focus: false });
+    } else if (!miniWindow.isVisible()) {
+      miniWindow.showInactive();
+    }
+    return { visible: true };
+  });
+
   ipcMain.handle("app:get-version", () => app.getVersion());
 
   ipcMain.handle("get-update-state", () => ({

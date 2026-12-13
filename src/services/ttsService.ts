@@ -122,9 +122,24 @@ export function speakFeedback(
   enabled: boolean,
   nowMs: number = Date.now(),
   safetyTimeoutMs: number = TTS_SAFETY_TIMEOUT_MS,
+  onSpeechComplete?: () => void,
 ): boolean {
   const clean = (text || '').trim();
-  if (!enabled || !clean) return false;
+  if (!enabled || !clean) {
+    onSpeechComplete?.();
+    return false;
+  }
+
+  let finishedOnce = false;
+  const notifyComplete = () => {
+    if (finishedOnce) return;
+    finishedOnce = true;
+    try {
+      onSpeechComplete?.();
+    } catch {
+      // ignore callback errors
+    }
+  };
 
   if (isAndroidNative()) {
     // LapworkVoicePlugin destroys SpeechRecognizer during TTS playback and restarts after onDone(),
@@ -134,6 +149,7 @@ export function speakFeedback(
     safetyTimeoutId = setTimeout(() => {
       speakingNow = false;
       safetyTimeoutId = null;
+      notifyComplete();
     }, Math.max(1, safetyTimeoutMs));
 
     void getLapworkVoicePlugin()
@@ -142,10 +158,12 @@ export function speakFeedback(
         clearSafetyTimer();
         speakingNow = false;
         suppressVoiceForMs(350);
+        notifyComplete();
       })
       .catch(() => {
         clearSafetyTimer();
         speakingNow = false;
+        notifyComplete();
       });
     return true;
   }
@@ -158,6 +176,7 @@ export function speakFeedback(
     typeof window.speechSynthesis === 'undefined' ||
     typeof SpeechSynthesisUtterance === 'undefined'
   ) {
+    notifyComplete();
     return false;
   }
 
@@ -174,6 +193,7 @@ export function speakFeedback(
       speakingNow = false;
       safetyTimeoutId = null;
       schedulePlaybackUnmute(PLAYBACK_UNMUTE_DELAY_MS);
+      notifyComplete();
     }, Math.max(1, safetyTimeoutMs));
 
     utterance.onstart = () => {
@@ -186,6 +206,7 @@ export function speakFeedback(
       speakingNow = false;
       lastSpokenUntilEpochMs = Date.now() + TAIL_BUFFER_MS;
       schedulePlaybackUnmute(PLAYBACK_UNMUTE_DELAY_MS);
+      notifyComplete();
     };
     utterance.onend = handleEnd;
     utterance.onerror = handleEnd;
@@ -196,6 +217,7 @@ export function speakFeedback(
     clearSafetyTimer();
     speakingNow = false;
     schedulePlaybackUnmute(0);
+    notifyComplete();
     return false;
   }
 }

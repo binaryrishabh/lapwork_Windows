@@ -1,11 +1,21 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Routes, Route, NavLink, Navigate } from 'react-router-dom';
+import {
+  Routes,
+  Route,
+  NavLink,
+  Navigate,
+  useLocation,
+  useNavigate,
+} from 'react-router-dom';
 import logo from './assets/logo.png';
 import { useTheme } from './hooks/useTheme';
 import {
   computeNetElapsedMs,
   computeRawElapsedMs,
+  registerAppVoiceUiHandlers,
+  UNDO_WINDOW_MS,
   useStudyStore,
+  type AppTabId,
 } from './store/useStudyStore';
 import {
   hasAndroidMicPermission,
@@ -47,7 +57,9 @@ interface ReadyUpdateBanner {
 }
 
 function App() {
-  const { theme, toggleTheme } = useTheme();
+  const navigate = useNavigate();
+  const location = useLocation();
+  const { theme, setTheme, toggleTheme } = useTheme();
   const activeTimer = useStudyStore((s) => s.activeTimer);
   const hydrate = useStudyStore((s) => s.hydrate);
   const refreshTodayBucket = useStudyStore((s) => s.refreshTodayBucket);
@@ -65,11 +77,58 @@ function App() {
   const toggleVoiceListening = useStudyStore((s) => s.toggleVoiceListening);
   const stopVoiceListening = useStudyStore((s) => s.stopVoiceListening);
   const syncPresenceMonitoring = useStudyStore((s) => s.syncPresenceMonitoring);
+  const setActiveNavTab = useStudyStore((s) => s.setActiveNavTab);
   const settings = useStudyStore((s) => s.settings);
   const presenceModelStatus = useStudyStore((s) => s.presenceModelStatus);
   const lastVoiceToast = useStudyStore((s) => s.lastVoiceToast);
   const voiceError = useStudyStore((s) => s.voiceError);
   const voiceWakeStage = useStudyStore((s) => s.voiceWakeStage);
+
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
+
+  useEffect(() => {
+    const p = location.pathname;
+    const mapped: AppTabId = p.startsWith('/history')
+      ? 'history'
+      : p.startsWith('/analytics') || p.startsWith('/stats')
+        ? 'analytics'
+        : p.startsWith('/settings')
+          ? 'settings'
+          : 'focus';
+    setActiveNavTab(mapped);
+  }, [location.pathname, setActiveNavTab]);
+
+  useEffect(() => {
+    registerAppVoiceUiHandlers({
+      navigateTo: (target, settingsTab) => {
+        const route =
+          target === 'history'
+            ? '/history'
+            : target === 'analytics'
+              ? '/analytics'
+              : target === 'settings'
+                ? settingsTab
+                  ? `/settings?tab=${settingsTab}`
+                  : '/settings'
+                : '/focus';
+        navigate(route);
+      },
+      applyTheme: (requested) => {
+        const resolved =
+          requested === 'toggle'
+            ? themeRef.current === 'dark'
+              ? 'light'
+              : 'dark'
+            : requested;
+        setTheme(resolved);
+        return resolved;
+      },
+    });
+    return () => {
+      registerAppVoiceUiHandlers(null);
+    };
+  }, [navigate, setTheme]);
 
   const [showCloseDialog, setShowCloseDialog] = useState(false);
   const [readyUpdate, setReadyUpdate] = useState<ReadyUpdateBanner | null>(null);
@@ -215,7 +274,7 @@ function App() {
       lastVoiceToast.tone === 'warning' ? 'error' : lastVoiceToast.tone;
     if (lastVoiceToast.hasUndoAction) {
       showToast(lastVoiceToast.message, toastType, {
-        durationMs: 6000,
+        durationMs: UNDO_WINDOW_MS,
         action: {
           label: 'Undo',
           onClick: () => {
@@ -224,7 +283,7 @@ function App() {
               .undoLastDiscard()
               .then((restored) => {
                 if (restored) {
-                  showToast('Restored discarded session', 'success');
+                  showToast('Restored session', 'success');
                 }
               });
           },

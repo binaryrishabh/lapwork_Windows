@@ -9,7 +9,7 @@ import {
 import { getSubjectMeta } from '../utils/subjects';
 import SubjectPicker from './SubjectPicker';
 import { showToast } from './Toast';
-import { IconCheck, IconEdit, IconMinus, IconTrash, IconX } from './icons';
+import { IconCheck, IconEdit, IconMinus, IconPlay, IconTrash, IconX } from './icons';
 
 interface SessionRowCardProps {
   session: StudySession;
@@ -23,12 +23,13 @@ interface SessionRowCardProps {
     patch: { name?: string; subject?: string; note?: string; totalMs?: number },
   ) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
+  onResumeSession?: (id: string) => void;
 }
 
 const ADJUST_PRESETS = [5, 15, 30, 60] as const;
 
 const SessionRowCard: React.FC<SessionRowCardProps> = React.memo(
-  ({ session, onSubtract, onAdjust, onEdit, onDelete }) => {
+  ({ session, onSubtract, onAdjust, onEdit, onDelete, onResumeSession }) => {
     const [subMenuOpen, setSubMenuOpen] = useState(false);
     const [adjustMode, setAdjustMode] = useState<'subtract' | 'add'>('subtract');
     const [isEditing, setIsEditing] = useState(false);
@@ -192,6 +193,18 @@ const SessionRowCard: React.FC<SessionRowCardProps> = React.memo(
             </span>
 
             <div className="session-row-actions">
+              {onResumeSession && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title="Resume this session"
+                  aria-label="Resume this session"
+                  onClick={() => onResumeSession(session.id)}
+                >
+                  <IconPlay size={13} />
+                </button>
+              )}
+
               <div className="session-sub-wrapper" ref={subPopoverRef}>
                 <button
                   type="button"
