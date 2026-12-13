@@ -36,6 +36,7 @@ const MAX_PENDING_UTTERANCES = 2;
 export interface HybridEngineStatus {
   mode: VoiceEngineMode;
   activeBackend: ActiveVoiceBackend;
+  wakeStage: 'off' | 'standby' | 'awake';
   offlineRamState: OfflineRamState;
   inFailover: boolean;
   failoverReason: string | null;
@@ -97,6 +98,7 @@ export class HybridVoiceStateMachine {
     this.status = {
       mode: options?.initialMode ?? 'auto',
       activeBackend: 'unconfigured',
+      wakeStage: 'off',
       offlineRamState: 'unloaded',
       inFailover: false,
       failoverReason: null,
@@ -165,6 +167,45 @@ export class HybridVoiceStateMachine {
       clearTimeout(this.stabilityTimer);
       this.stabilityTimer = null;
     }
+  }
+
+  public getWakeStage(): 'off' | 'standby' | 'awake' {
+    return this.status.wakeStage;
+  }
+
+  public setWakeStage(stage: 'off' | 'standby' | 'awake'): void {
+    if (this.status.wakeStage !== stage) {
+      this.status.wakeStage = stage;
+      this.emit();
+    }
+  }
+
+  /**
+   * Transitions voice stage immediately whenever Gemini/parser recognizes a wake
+   * word OR any valid non-sleep command so follow-up commands stay unlocked cleanly.
+   */
+  public applyRecognizedCommandStage(
+    commands: VoiceCommand[],
+  ): 'off' | 'standby' | 'awake' | null {
+    const valid = commands.filter((c) => c.type !== 'ignored');
+    if (valid.length === 0) return null;
+
+    let next: 'off' | 'standby' | 'awake' | null = null;
+    for (const cmd of valid) {
+      if (cmd.type === 'mic_off') {
+        next = 'off';
+        break;
+      }
+      if (cmd.type === 'sleep_voice') {
+        next = 'standby';
+      } else {
+        next = 'awake';
+      }
+    }
+    if (next) {
+      this.setWakeStage(next);
+    }
+    return next;
   }
 
   public shouldUseGemini(): boolean {
@@ -437,6 +478,7 @@ export type HybridEventCallback = (ev: {
   progress?: VoiceModelProgressPayload;
   command?: VoiceCommand;
   commands?: VoiceCommand[];
+  stage?: 'off' | 'standby' | 'awake';
 }) => void;
 
 export class ElectronHybridVoiceController {
@@ -516,6 +558,15 @@ export class ElectronHybridVoiceController {
 
   public setPlaybackMuted(muted: boolean): void {
     this.vad?.setPlaybackMuted(muted);
+  }
+
+  public setStage(stage: 'off' | 'standby' | 'awake'): void {
+    this.sm.setWakeStage(stage);
+    this.vad?.setStage(stage);
+  }
+
+  public getStage(): 'off' | 'standby' | 'awake' {
+    return this.sm.getWakeStage();
   }
 
   public async refreshElectronState(): Promise<HybridEngineStatus> {
@@ -636,11 +687,19 @@ export class ElectronHybridVoiceController {
         this.vad?.setPlaybackMuted(muted);
       });
 
+      const initialStage =
+        context.getCommandContext().wakeStage === 'awake' ? 'awake' : 'standby';
+      this.setStage(initialStage);
+
       await this.vad.start(
         prep.sileroUrl,
         prep.ortBaseUrl,
         {
-          getWakeStage: () => context.getCommandContext().wakeStage,
+          getWakeStage: () => {
+            const smStage = this.sm.getWakeStage();
+            if (smStage !== 'off') return smStage;
+            return context.getCommandContext().wakeStage;
+          },
           shouldSuppressInput: () => isSpeaking(),
           onLevel: (level) => {
             if (seq !== this.startSequence || !this.active) return;
@@ -800,11 +859,17 @@ export class ElectronHybridVoiceController {
 
       if (res.ok && res.command) {
         this.sm.onGeminiSuccess();
+        const commands = res.commands ?? [res.command];
+        const nextStage = this.sm.applyRecognizedCommandStage(commands);
+        if (nextStage) {
+          this.vad?.setStage(nextStage);
+        }
         onEvent({
           type: 'command',
           command: res.command,
-          commands: res.commands ?? [res.command],
+          commands,
           text: res.transcript || res.command.transcript || '',
+          ...(nextStage ? { stage: nextStage } : {}),
         });
         return;
       }

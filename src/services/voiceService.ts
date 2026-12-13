@@ -41,6 +41,7 @@ export interface VoiceControllerEvent {
   progress?: VoiceModelProgressPayload;
   command?: VoiceCommand;
   commands?: VoiceCommand[];
+  stage?: 'off' | 'standby' | 'awake';
   confidence?: number;
   message?: string;
 }
@@ -76,6 +77,7 @@ export interface VoiceController {
   ) => Promise<void>;
   stop: () => Promise<void>;
   setPlaybackMuted?: (muted: boolean) => void;
+  setStage?: (stage: 'off' | 'standby' | 'awake') => void;
 }
 
 export interface VoiceExecutionResult {
@@ -206,9 +208,13 @@ export async function executeVoiceCommand(
     }
 
     case 'start': {
-      const targetSubject =
-        command.subject ??
-        (store.activeTimer.subject || store.settings.last_subject || 'General');
+      const fallbackSubject =
+        store.activeTimer.status !== 'idle'
+          ? store.activeTimer.subject || store.settings.last_subject || 'General'
+          : store.activeTimer.subject && store.activeTimer.subject !== 'General'
+            ? store.activeTimer.subject
+            : store.settings.last_subject || 'General';
+      const targetSubject = command.subject || fallbackSubject;
       const targetName = command.lectureName;
 
       if (store.activeTimer.status === 'idle') {
@@ -707,6 +713,10 @@ class ElectronHybridSpeechController implements VoiceController {
 
   public setPlaybackMuted(muted: boolean): void {
     getHybridVoiceController().setPlaybackMuted(muted);
+  }
+
+  public setStage(stage: 'off' | 'standby' | 'awake'): void {
+    getHybridVoiceController().setStage(stage);
   }
 }
 

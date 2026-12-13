@@ -74,6 +74,8 @@ const LETTER_HOMOPHONES: Record<string, string> = {
   gee: 'G',
   h: 'H',
   aitch: 'H',
+  i: 'I',
+  eye: 'I',
 };
 
 const SUBJECT_ALIASES: Array<{
@@ -410,8 +412,8 @@ function normalizeLectureCode(rawRest: string): string {
     return '';
   }
 
-  // Direct compact alphanumeric like "7b", "12a", "4"
-  const compactMatch = withoutPrefix.match(/^(\d{1,3})\s*([a-h])$/i);
+  // Direct compact alphanumeric like "7b", "101e", "12a", "4"
+  const compactMatch = withoutPrefix.match(/^(\d{1,3})\s*([a-z])$/i);
   if (compactMatch) {
     return `Lec ${compactMatch[1]}${compactMatch[2].toUpperCase()}`;
   }
@@ -505,7 +507,7 @@ export function parseVoiceTranscript(
   // mentioning "timer" never false-triggers.
   if (remainder === null) {
     const commandVerbRe =
-      /^(?:start|begin|pause|hold|break|take|resume|continue|unpause|minus|subtract|remove|deduct|plus|add|save|finish|done|stop|end|next|rename|change|title|discard|cancel|drop|undo|restore|total|daily|today|todays|today's|status|check|current|what|show|open|maximize|hide|minimize|close|mic|mute|sleep|standby|go\s+to\s+sleep|voice)\b/;
+      /^(?:start|begin|pause|hold|break|take|resume|continue|unpause|minus|subtract|remove|deduct|plus|add|save|finish|done|stop|end|next|rename|change|title|discard|delete|cancel|drop|undo|restore|total|daily|today|todays|today's|status|check|current|what|show|open|maximize|hide|minimize|close|mic|mute|sleep|standby|go\s+to\s+sleep|voice|rok|ruko|isko|hata)\b/;
     for (const w of wakeVariants) {
       const escapedWake = w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const boundaryRe = new RegExp(`(?:^|\\s)${escapedWake}\\s+(.+)$`);
@@ -580,11 +582,25 @@ export function parseVoiceTranscript(
     return { type: 'undo_discard' };
   }
 
-  // Discard current unsaved session (kept strict to prevent accidental loss)
+  // Discard / Delete current unsaved session (kept strict to prevent accidental loss)
   if (
     matchesRelaxedCommand(
       remainder,
-      ['discard', 'discard session', 'discard timer', 'cancel session', 'drop session'],
+      [
+        'discard',
+        'discard session',
+        'discard the session',
+        'discard this session',
+        'discard timer',
+        'delete',
+        'delete session',
+        'delete the session',
+        'delete this session',
+        'cancel session',
+        'drop session',
+        'isko delete kar do',
+        'hata do',
+      ],
       [],
     )
   ) {
@@ -593,6 +609,8 @@ export function parseVoiceTranscript(
 
   // Rename active session / tag
   const renamePrefixes = [
+    'rename the session to ',
+    'rename the session ',
     'rename session to ',
     'rename session ',
     'rename this session to ',
@@ -645,7 +663,7 @@ export function parseVoiceTranscript(
   if (
     matchesRelaxedCommand(
       remainder,
-      ['pause', 'hold', 'break'],
+      ['pause', 'pause timer', 'pause session', 'pause the session', 'hold', 'break', 'rok do', 'ruko'],
       ['take a break'],
     )
   ) {

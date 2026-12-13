@@ -3,40 +3,55 @@ import type { VoiceMicSensitivity } from './voskVoiceEngine';
 
 const TARGET_SAMPLE_RATE = 16000;
 const FRAME_SAMPLES = 512; // 32ms @ 16kHz (required by Silero VAD v5)
-const ONSET_PROB = 0.45;
-const RELEASE_PROB = 0.30;
+const ONSET_PROB = 0.34;
+const RELEASE_PROB = 0.22;
 const PRE_ROLL_FRAMES = 12; // ~384ms
-const MIN_SPEECH_FRAMES = 7; // ~224ms
-export const STANDBY_END_SILENCE_FRAMES = 22; // ~704ms fast wake
-export const AWAKE_END_SILENCE_FRAMES = 50; // ~1600ms allows natural Hindi sentence pauses
+const MIN_SPEECH_FRAMES = 5; // ~160ms
+export const STANDBY_END_SILENCE_FRAMES = 20; // ~640ms snappy capture
+export const AWAKE_END_SILENCE_FRAMES = 38; // ~1.22s balanced Hindi pause tolerance
 export const AWAKE_MAX_SPEECH_MS = 18000;
 const MAX_STANDBY_FRAMES = Math.ceil(6000 / 32); // 6.0s chatter cap
 const MAX_AWAKE_FRAMES = Math.ceil(AWAKE_MAX_SPEECH_MS / 32); // 18s full sentence cap
 
-export const STANDBY_MIN_DURATION_MS = 320;
-export const STANDBY_MIN_RMS_DB = -38;
+export const STANDBY_MIN_DURATION_MS = 200;
+export const STANDBY_MIN_RMS_DB = -50;
+export const AWAKE_MIN_DURATION_MS = 160;
+export const AWAKE_MIN_RMS_DB = -52;
 
 /**
- * Standby anti-waste gate: discards ultra-short (<320ms) or ultra-faint (<-38 dB)
- * room blips locally so clicks and coughs do not burn Gemini RPM quota.
+ * Dead-silence-only guard: never drops normal soft speech (-45 to -30 dB);
+ * discards only sub-threshold silence or accidental sub-200ms/160ms clicks.
  */
-export function shouldDiscardStandbySpeech(metrics: {
-  speechDurationMs: number;
-  speechRmsDb: number;
-}): boolean {
+export function shouldDiscardSpeechSegment(
+  stage: 'off' | 'standby' | 'awake',
+  metrics: {
+    speechDurationMs: number;
+    speechRmsDb: number;
+  },
+): boolean {
+  const minDurationMs =
+    stage === 'awake' ? AWAKE_MIN_DURATION_MS : STANDBY_MIN_DURATION_MS;
+  const minRmsDb = stage === 'awake' ? AWAKE_MIN_RMS_DB : STANDBY_MIN_RMS_DB;
   if (
     !Number.isFinite(metrics.speechDurationMs) ||
-    metrics.speechDurationMs < STANDBY_MIN_DURATION_MS
+    metrics.speechDurationMs < minDurationMs
   ) {
     return true;
   }
   if (
     !Number.isFinite(metrics.speechRmsDb) ||
-    metrics.speechRmsDb < STANDBY_MIN_RMS_DB
+    metrics.speechRmsDb < minRmsDb
   ) {
     return true;
   }
   return false;
+}
+
+export function shouldDiscardStandbySpeech(metrics: {
+  speechDurationMs: number;
+  speechRmsDb: number;
+}): boolean {
+  return shouldDiscardSpeechSegment('standby', metrics);
 }
 
 const METER_MIN_DB = -42;
@@ -245,6 +260,7 @@ export class SileroVadEngine {
   private activeSpeechSampleCount = 0;
   private isSpeaking = false;
   private playbackMuted = false;
+  private stage: 'off' | 'standby' | 'awake' = 'standby';
   private silenceFrames = 0;
   private lastLevelEmitMs = 0;
   private running = false;
@@ -254,6 +270,21 @@ export class SileroVadEngine {
 
   public isRunning(): boolean {
     return this.running;
+  }
+
+  public setStage(stage: 'off' | 'standby' | 'awake'): void {
+    this.stage = stage;
+  }
+
+  public getStage(): 'off' | 'standby' | 'awake' {
+    return this.stage;
+  }
+
+  private resolveCurrentStage(): 'off' | 'standby' | 'awake' {
+    if (this.stage === 'awake') return 'awake';
+    const cbStage = this.callbacks?.getWakeStage?.();
+    if (cbStage && cbStage !== 'off') return cbStage;
+    return this.stage === 'off' ? 'standby' : this.stage;
   }
 
   public setPlaybackMuted(muted: boolean): void {
@@ -295,6 +326,7 @@ export class SileroVadEngine {
   ): Promise<void> {
     if (this.running) return;
     this.callbacks = callbacks;
+    this.stage = callbacks.getWakeStage?.() || 'standby';
 
     try {
       const normalizedOrt = ortBaseUrl.endsWith('/')
@@ -572,7 +604,7 @@ export class SileroVadEngine {
       accumulateSpeechEnergy(frame);
     }
 
-    const stage = this.callbacks?.getWakeStage() || 'standby';
+    const stage = this.resolveCurrentStage();
     const maxFrames =
       stage === 'awake' ? MAX_AWAKE_FRAMES : MAX_STANDBY_FRAMES;
     const endSilenceFrames =
@@ -616,17 +648,15 @@ export class SileroVadEngine {
     }
 
     const rawPcm = concatFrames(frames);
-    const stage = this.callbacks?.getWakeStage() || 'standby';
-    if (stage === 'standby') {
-      const speechDurationMs = Math.round(
-        ((activeFramesCount * FRAME_SAMPLES) / TARGET_SAMPLE_RATE) * 1000,
-      );
-      const speechRms =
-        activeSampleCount > 0 ? Math.sqrt(activeSumSq / activeSampleCount) : 0;
-      const speechRmsDb = 20 * Math.log10(Math.max(speechRms, 1e-6));
-      if (shouldDiscardStandbySpeech({ speechDurationMs, speechRmsDb })) {
-        return;
-      }
+    const stage = this.resolveCurrentStage();
+    const speechDurationMs = Math.round(
+      ((activeFramesCount * FRAME_SAMPLES) / TARGET_SAMPLE_RATE) * 1000,
+    );
+    const speechRms =
+      activeSampleCount > 0 ? Math.sqrt(activeSumSq / activeSampleCount) : 0;
+    const speechRmsDb = 20 * Math.log10(Math.max(speechRms, 1e-6));
+    if (shouldDiscardSpeechSegment(stage, { speechDurationMs, speechRmsDb })) {
+      return;
     }
 
     const pcm16k = normalizeSpeechClip(rawPcm);

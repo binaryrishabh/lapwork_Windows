@@ -170,6 +170,16 @@ function clearAwakeWindowTimer(): void {
   }
 }
 
+function syncVoiceStageToControllers(stage: VoiceWakeStage): void {
+  getVoiceController().setStage?.(stage);
+  if (
+    typeof window === 'undefined' ||
+    typeof window.electronAPI?.voicePrepareHybridRuntime === 'function'
+  ) {
+    getHybridVoiceController().setStage(stage);
+  }
+}
+
 const PENDING_DATES_SETTING_KEY = 'sheets_pending_dates';
 const LAST_SYNC_SETTING_KEY = 'sheets_last_sync_at';
 
@@ -423,6 +433,8 @@ export interface StudyStoreState {
   startVoiceListening: () => Promise<void>;
   stopVoiceListening: () => Promise<void>;
   sleepVoiceToStandby: () => Promise<void>;
+  setVoiceWakeStage: (stage: 'standby' | 'awake') => Promise<void>;
+  toggleVoiceWakeStage: () => Promise<void>;
   toggleVoiceListening: () => Promise<void>;
   processParsedVoiceCommands: (
     commands: VoiceCommand[],
@@ -639,7 +651,13 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     const nextLectureName = newName.trim()
       ? newName.trim()
       : timer.lectureName;
-    const nextSubject = subject || timer.subject || 'General';
+    const explicitSubject =
+      subject && subject.trim() ? subject.trim() : undefined;
+    const nextSubject =
+      explicitSubject ??
+      (timer.status === 'idle' && timer.subject === 'General'
+        ? state.settings.last_subject || 'General'
+        : timer.subject || state.settings.last_subject || 'General');
     const nextTimer: ActiveTimerState = {
       ...timer,
       lectureName: nextLectureName,
@@ -651,7 +669,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
 
     set({ activeTimer: nextTimer });
     await getPlatformAdapter().saveActiveTimerState(nextTimer);
-    if (subject) {
+    if (explicitSubject) {
       await get().setSetting('last_subject', nextSubject);
     }
     pushTimerIfConnected(nextTimer);
@@ -665,30 +683,37 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
   ) {
     const state = get();
     const timer = state.activeTimer;
+    const explicitSubject =
+      subject && subject.trim() ? subject.trim() : undefined;
 
     if (timer.status === 'running') {
-      if (lectureName !== undefined || subject !== undefined) {
+      if (lectureName !== undefined || explicitSubject !== undefined) {
+        const nextSubject = explicitSubject ?? timer.subject;
         const nextTimer: ActiveTimerState = {
           ...timer,
           lectureName: lectureName ?? timer.lectureName,
-          subject: subject ?? timer.subject,
+          subject: nextSubject,
           version: timer.version + 1,
           updatedAtEpochMs: nowMs,
           updatedByDeviceId: state.deviceId,
         };
         set({ activeTimer: nextTimer });
         await getPlatformAdapter().saveActiveTimerState(nextTimer);
+        if (explicitSubject && state.settings.last_subject !== nextSubject) {
+          await get().setSetting('last_subject', nextSubject);
+        }
         pushTimerIfConnected(nextTimer);
       }
       return;
     }
 
     if (timer.status === 'paused') {
+      const nextSubject = explicitSubject ?? timer.subject;
       const nextTimer: ActiveTimerState = {
         ...timer,
         status: 'running',
         lectureName: lectureName ?? timer.lectureName,
-        subject: subject ?? timer.subject,
+        subject: nextSubject,
         startedAtEpochMs: nowMs,
         version: timer.version + 1,
         updatedAtEpochMs: nowMs,
@@ -696,15 +721,23 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       };
       set({ activeTimer: nextTimer, autoPausedNotice: null });
       await getPlatformAdapter().saveActiveTimerState(nextTimer);
+      if (explicitSubject && state.settings.last_subject !== nextSubject) {
+        await get().setSetting('last_subject', nextSubject);
+      }
       pushTimerIfConnected(nextTimer);
       return;
     }
 
+    const resolvedSubject =
+      explicitSubject ??
+      (timer.subject && timer.subject !== 'General'
+        ? timer.subject
+        : state.settings.last_subject || 'General');
     const nextTimer: ActiveTimerState = {
       status: 'running',
       sessionId: uuidv4(),
       lectureName: lectureName ?? timer.lectureName,
-      subject: subject ?? (timer.subject || 'General'),
+      subject: resolvedSubject,
       note: timer.note,
       startedAtEpochMs: nowMs,
       sessionStartedAtIso: new Date(nowMs).toISOString(),
@@ -717,6 +750,9 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
 
     set({ activeTimer: nextTimer, autoPausedNotice: null });
     await getPlatformAdapter().saveActiveTimerState(nextTimer);
+    if (explicitSubject && state.settings.last_subject !== resolvedSubject) {
+      await get().setSetting('last_subject', resolvedSubject);
+    }
     pushTimerIfConnected(nextTimer);
   },
 
@@ -893,7 +929,13 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       nextSessions = [savedSession, ...state.sessions];
     }
 
-    const resolvedSubject = nextSubject ?? (timer.subject || 'General');
+    const explicitSubject =
+      nextSubject && nextSubject.trim() ? nextSubject.trim() : undefined;
+    const resolvedSubject =
+      explicitSubject ??
+      (timer.status === 'idle' && timer.subject === 'General'
+        ? state.settings.last_subject || 'General'
+        : timer.subject || state.settings.last_subject || 'General');
     const nextTimer: ActiveTimerState = {
       status: 'running',
       sessionId: uuidv4(),
@@ -1872,9 +1914,11 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
               awakeWindowTimer = setTimeout(() => {
                 awakeWindowTimer = null;
                 if (get().voiceWakeStage === 'awake') {
+                  const nextStage =
+                    get().voiceStatus === 'listening' ? 'standby' : 'off';
+                  syncVoiceStageToControllers(nextStage);
                   set({
-                    voiceWakeStage:
-                      get().voiceStatus === 'listening' ? 'standby' : 'off',
+                    voiceWakeStage: nextStage,
                     voicePartialTranscript: null,
                     lastVoiceAction: null,
                   });
@@ -1882,6 +1926,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
                 }
               }, awakeMs);
             }
+            syncVoiceStageToControllers('awake');
             set({
               voiceWakeStage: 'awake',
               lastVoiceTranscript: rawPartial,
@@ -1917,14 +1962,16 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
             clearAwakeWindowTimer();
           }
           const prevStage = get().voiceWakeStage;
+          const nextWakeStage =
+            nextStatus === 'listening'
+              ? prevStage === 'awake'
+                ? 'awake'
+                : 'standby'
+              : 'off';
+          syncVoiceStageToControllers(nextWakeStage);
           set({
             voiceStatus: nextStatus,
-            voiceWakeStage:
-              nextStatus === 'listening'
-                ? prevStage === 'awake'
-                  ? 'awake'
-                  : 'standby'
-                : 'off',
+            voiceWakeStage: nextWakeStage,
             voiceLocale: ev.locale ?? get().voiceLocale,
             voiceError: nextStatus === 'listening' ? null : get().voiceError,
             ...(nextStatus === 'off'
@@ -1939,6 +1986,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
           });
         } else if (ev.type === 'error') {
           clearAwakeWindowTimer();
+          syncVoiceStageToControllers('off');
           set({
             voiceStatus: 'error',
             voiceWakeStage: 'off',
@@ -2009,6 +2057,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
   async stopVoiceListening() {
     clearAwakeWindowTimer();
     lastPartialWakeAtMs = 0;
+    syncVoiceStageToControllers('off');
     await getVoiceController().stop();
     set({
       voiceStatus: 'off',
@@ -2023,12 +2072,66 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
   async sleepVoiceToStandby() {
     clearAwakeWindowTimer();
     lastPartialWakeAtMs = 0;
+    const nextStage = get().voiceStatus === 'listening' ? 'standby' : 'off';
+    syncVoiceStageToControllers(nextStage);
     set({
-      voiceWakeStage: get().voiceStatus === 'listening' ? 'standby' : 'off',
+      voiceWakeStage: nextStage,
       voicePartialTranscript: null,
       lastVoiceAction: 'Returned to Standby',
     });
     playSleepChime();
+  },
+
+  async setVoiceWakeStage(stage: 'standby' | 'awake') {
+    const state = get();
+    if (state.voiceStatus !== 'listening') {
+      if (stage === 'awake') {
+        await state.startVoiceListening();
+      }
+      return;
+    }
+    if (stage === 'standby') {
+      await state.sleepVoiceToStandby();
+      return;
+    }
+
+    lastPartialWakeAtMs = 0;
+    clearAwakeWindowTimer();
+    const awakeMs = getVoiceAwakeDurationMs(state.settings);
+    if (awakeMs > 0) {
+      awakeWindowTimer = setTimeout(() => {
+        awakeWindowTimer = null;
+        if (get().voiceWakeStage === 'awake') {
+          const nextStage =
+            get().voiceStatus === 'listening' ? 'standby' : 'off';
+          syncVoiceStageToControllers(nextStage);
+          set({
+            voiceWakeStage: nextStage,
+            voicePartialTranscript: null,
+            lastVoiceAction: null,
+          });
+          playSleepChime();
+        }
+      }, awakeMs);
+    }
+    syncVoiceStageToControllers('awake');
+    set({
+      voiceWakeStage: 'awake',
+      voicePartialTranscript: null,
+      lastVoiceAction: 'Listening for command…',
+    });
+    playWakeChime();
+  },
+
+  async toggleVoiceWakeStage() {
+    const state = get();
+    if (state.voiceStatus !== 'listening') {
+      await state.toggleVoiceListening();
+      return;
+    }
+    await state.setVoiceWakeStage(
+      state.voiceWakeStage === 'awake' ? 'standby' : 'awake',
+    );
   },
 
   async toggleVoiceListening() {
@@ -2090,9 +2193,11 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       awakeWindowTimer = setTimeout(() => {
         awakeWindowTimer = null;
         if (get().voiceWakeStage === 'awake') {
+          const nextStage =
+            get().voiceStatus === 'listening' ? 'standby' : 'off';
+          syncVoiceStageToControllers(nextStage);
           set({
-            voiceWakeStage:
-              get().voiceStatus === 'listening' ? 'standby' : 'off',
+            voiceWakeStage: nextStage,
             voicePartialTranscript: null,
             lastVoiceAction: null,
           });
@@ -2147,7 +2252,6 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       };
     }
 
-    const hasWake = nonIgnored.some((cmd) => cmd.type === 'wake');
     const actions = nonIgnored.filter((cmd) => cmd.type !== 'wake');
 
     if (actions.length === 0) {
@@ -2155,6 +2259,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       const dedupPartialWake =
         isAwake && Date.now() - lastPartialWakeAtMs < 1200;
       scheduleRollingAwake(state.settings);
+      syncVoiceStageToControllers('awake');
 
       set({
         voiceWakeStage: 'awake',
@@ -2211,14 +2316,16 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
 
     const after = get();
     if (!stoppedMicOrSlept && after.voiceStatus === 'listening') {
-      if (isAwake || hasWake) {
-        scheduleRollingAwake(after.settings);
-        if (after.voiceWakeStage !== 'awake') {
-          set({ voiceWakeStage: 'awake' });
-        }
-      } else if (after.voiceWakeStage !== 'standby') {
-        set({ voiceWakeStage: 'standby' });
+      // Transition/refresh Awake mode on any valid non-sleep command so follow-ups require no wake word
+      scheduleRollingAwake(after.settings);
+      syncVoiceStageToControllers('awake');
+      if (after.voiceWakeStage !== 'awake') {
+        set({ voiceWakeStage: 'awake' });
       }
+    } else if (actions.some((c) => c.type === 'sleep_voice')) {
+      syncVoiceStageToControllers(
+        after.voiceStatus === 'listening' ? 'standby' : 'off',
+      );
     }
 
     let finalResult: VoiceExecutionResult;

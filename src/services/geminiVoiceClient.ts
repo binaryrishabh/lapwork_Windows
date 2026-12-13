@@ -144,6 +144,8 @@ function parseSingleActionObject(
         ...(subject ? { subject } : {}),
       });
     case 'discard':
+    case 'delete':
+    case 'delete_session':
       return attachTranscript({ type: 'discard' });
     case 'undo_discard':
       return attachTranscript({ type: 'undo_discard' });

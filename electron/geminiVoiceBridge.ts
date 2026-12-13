@@ -469,22 +469,24 @@ function buildGeminiVoicePrompt(req: GeminiInterpretRequest): string {
     "",
     "CRITICAL WAKE-WORD RULE:",
     req.wakeStage === "standby"
-      ? `- Voice stage is STANDBY. Only execute a command if the speaker explicitly addresses "${req.wakeWord}" (or slight ASR variant like "tymer"/"hey ${req.wakeWord}").`
+      ? `- Voice stage is STANDBY. Execute commands when the speaker addresses "${req.wakeWord}" (or slight ASR variant like "tymer"/"hey ${req.wakeWord}") OR clearly issues a direct Lapwork timer action ("start the session", "pause", "resume", "delete the session", "discard", "save session", "rename to ...", "add/subtract X minutes").`
       : `- Voice stage is AWAKE. The user is actively giving a command and does NOT need to repeat "${req.wakeWord}".`,
     req.wakeStage === "standby"
       ? `- If speech is standby wake-word ONLY (e.g. "${req.wakeWord}", "hey ${req.wakeWord}"), output intent "wake".`
       : `- If speech is just "${req.wakeWord}" alone, output intent "wake".`,
     req.wakeStage === "standby"
-      ? "- If the speech does NOT begin with or address the wake word (for instance background YouTube lecture audio, conversation, coughing, or random noise), MUST output intent \"ignored\" with reason \"no-wake-word\"."
+      ? "- If the speech does NOT begin with the wake word and is NOT an unmistakable Lapwork timer control command (for example background YouTube lecture audio, conversation, coughing, or random chatter), MUST output intent \"ignored\" with reason \"no-wake-word\"."
       : "- If the speech is clearly unintelligible noise, silence, or unrelated background speech, output intent \"ignored\" with reason \"unrecognized\".",
     "",
     "INDIAN ENGLISH ALPHANUMERIC CODES & HINDI/HINGLISH PHRASING:",
-    "- Carefully preserve Indian English lecture/chapter codes and single-letter suffixes such as 'Lecture 5A', 'Lecture 7E', 'Lecture 9I', 'Chapter 4B', 'Lec 12C'. NEVER turn '9I' into 'Line Hi'/'Nine Eye' or '7E' into 'Seven He'.",
+    "- Carefully preserve ALL digits and letter suffixes in multi-digit or alphanumeric titles such as '101E', '11E', 'Lecture 101E', 'Lecture 5A', 'Lecture 7E', 'Lecture 9I', 'Chapter 4B', 'Lec 12C'. NEVER drop digits (e.g. '101E' -> '101E', NEVER '1E') and NEVER turn '9I' into 'Line Hi'/'Nine Eye' or '7E' into 'Seven He'.",
+    "- Map 'delete', 'delete session', 'delete the session', 'delete this session', 'discard', 'discard the session', 'cancel session', 'isko delete kar do', 'hata do' cleanly to intent \"discard\".",
+    "- Map 'pause', 'pause timer', 'pause the session', 'rok do', 'ruko' cleanly to intent \"pause\".",
     "- Support Hindi/Hinglish multi-word commands naturally:",
-    "  * Rename: 'iska naam Lecture 7E kar do', 'title change karke Graph DP rakh do', 'session ka naam badal ke System Design karo'",
-    "  * Start / Next: 'Lecture 5E shuru karo', 'ye save karke agla Lecture 8A start karo'",
+    "  * Rename: 'iska naam 101E kar do', 'iska naam Lecture 7E kar do', 'title change karke Graph DP rakh do'",
+    "  * Start / Next: 'Lecture 5E shuru karo', 'start the session', 'ye save karke agla Lecture 8A start karo'",
     "  * Adjust time: '5 minute aur jod do', 'paanch minute add karo', '10 minute kam kar do / ghatao / minus karo'",
-    "  * Control: 'ab isko pause kar do', 'phir se chalu karo / resume karo', 'is session ko discard karo', 'wapas lao / undo karo', 'tray mein bhej do'",
+    "  * Control: 'ab isko pause kar do', 'phir se chalu karo / resume karo', 'is session ko delete/discard karo', 'wapas lao / undo karo', 'tray mein bhej do'",
     "",
     "STRICT ANTI-HALLUCINATION GROUNDING RULES FOR TITLE & TAG:",
     "- NEVER invent, guess, or prepend a subject/tag name (such as OS, CN, DSA, DBMS, EM, etc.) to `title` unless the user EXPLICITLY spoke that subject name in this audio clip.",

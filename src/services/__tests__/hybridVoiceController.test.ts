@@ -22,6 +22,7 @@ import {
 import {
   DEFAULT_RECOVERY_PROBE_MS,
   DEFAULT_STABILITY_COOLDOWN_MS,
+  getHybridVoiceController,
   HybridVoiceStateMachine,
   isGenuineConnectivityError,
 } from '../hybridVoiceController';
@@ -30,8 +31,11 @@ import {
   getSileroSensitivityGain,
   normalizeSpeechClip,
   rmsToMeterPercent,
+  shouldDiscardSpeechSegment,
   shouldDiscardStandbySpeech,
+  SileroVadEngine,
 } from '../sileroVadEngine';
+import { parseVoiceTranscript } from '../voiceCommandParser';
 import { executeVoiceCommand } from '../voiceService';
 import { computeNetElapsedMs, useStudyStore } from '../../store/useStudyStore';
 import { ALL_BUILTIN_TAGS } from '../../utils/subjects';
@@ -745,13 +749,16 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
     expect(retryRes.ok).toBe(true);
     expect(attemptCount).toBe(2);
 
-    // 3. Standby anti-waste gate thresholds
+    // 3. Dead-silence-only speech gate (never drops soft/short commands like "Pause" at -44 dB / 260ms)
     expect(
-      shouldDiscardStandbySpeech({ speechDurationMs: 256, speechRmsDb: -20 }),
+      shouldDiscardStandbySpeech({ speechDurationMs: 180, speechRmsDb: -20 }),
     ).toBe(true);
     expect(
-      shouldDiscardStandbySpeech({ speechDurationMs: 450, speechRmsDb: -42 }),
+      shouldDiscardStandbySpeech({ speechDurationMs: 450, speechRmsDb: -56 }),
     ).toBe(true);
+    expect(
+      shouldDiscardStandbySpeech({ speechDurationMs: 260, speechRmsDb: -44 }),
+    ).toBe(false);
     expect(
       shouldDiscardStandbySpeech({ speechDurationMs: 420, speechRmsDb: -24 }),
     ).toBe(false);
@@ -763,5 +770,174 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
     useStudyStore.getState().setActiveSettingsTab('focus-guard');
     expect(useStudyStore.getState().activeSettingsTab).toBe('guard');
     useStudyStore.getState().setActiveSettingsTab('general');
+  });
+
+  test('v3.4.7 fixes: Standby->Awake transition on direct commands & pill toggle, soft speech capture, Delete/Pause/101E parsing, and tag preservation', async () => {
+    // 1. State machine & SileroVadEngine stage synchronization
+    const sm = new HybridVoiceStateMachine({
+      initialMode: 'auto',
+      initialIsOnline: true,
+    });
+    sm.setWakeStage('standby');
+    expect(sm.getWakeStage()).toBe('standby');
+    expect(
+      sm.applyRecognizedCommandStage([{ type: 'start', lectureName: '' }]),
+    ).toBe('awake');
+    expect(sm.getWakeStage()).toBe('awake');
+    expect(sm.applyRecognizedCommandStage([{ type: 'sleep_voice' }])).toBe(
+      'standby',
+    );
+    expect(sm.applyRecognizedCommandStage([{ type: 'pause' }])).toBe('awake');
+    expect(sm.applyRecognizedCommandStage([{ type: 'mic_off' }])).toBe('off');
+    sm.dispose();
+
+    const vad = new SileroVadEngine();
+    expect(vad.getStage()).toBe('standby');
+    vad.setStage('awake');
+    expect(vad.getStage()).toBe('awake');
+
+    const controller = getHybridVoiceController();
+    controller.setStage('awake');
+    expect(controller.getStage()).toBe('awake');
+    controller.setStage('standby');
+    expect(controller.getStage()).toBe('standby');
+
+    // 2. Soft & short speech allowed in both Standby (-50 dB / 200ms) and Awake (-52 dB / 160ms)
+    expect(
+      shouldDiscardStandbySpeech({ speechDurationMs: 260, speechRmsDb: -44 }),
+    ).toBe(false);
+    expect(
+      shouldDiscardStandbySpeech({ speechDurationMs: 260, speechRmsDb: -58 }),
+    ).toBe(true);
+    expect(
+      shouldDiscardSpeechSegment('awake', {
+        speechDurationMs: 170,
+        speechRmsDb: -49,
+      }),
+    ).toBe(false);
+    expect(
+      shouldDiscardSpeechSegment('awake', {
+        speechDurationMs: 120,
+        speechRmsDb: -25,
+      }),
+    ).toBe(true);
+
+    // 3. Gemini + local parser coverage for Delete the session, Pause, and 101E
+    expect(
+      parseGeminiVoiceActions(
+        '{"intent":"discard","transcript":"delete the session"}',
+        ALL_BUILTIN_TAGS,
+      ).actions,
+    ).toEqual([{ type: 'discard', transcript: 'delete the session' }]);
+    expect(
+      parseGeminiVoiceActions(
+        '{"intent":"delete","transcript":"delete"}',
+        ALL_BUILTIN_TAGS,
+      ).actions,
+    ).toEqual([{ type: 'discard', transcript: 'delete' }]);
+    expect(
+      parseGeminiVoiceActions(
+        '{"intent":"pause","transcript":"pause"}',
+        ALL_BUILTIN_TAGS,
+      ).actions,
+    ).toEqual([{ type: 'pause', transcript: 'pause' }]);
+    expect(
+      parseGeminiVoiceActions(
+        '{"intent":"rename","transcript":"rename the session to 101E","title":"101E","tag":null}',
+        ALL_BUILTIN_TAGS,
+      ).actions,
+    ).toEqual([
+      {
+        type: 'rename',
+        lectureName: '101E',
+        transcript: 'rename the session to 101E',
+      },
+    ]);
+
+    expect(parseVoiceTranscript('Timer delete the session')).toEqual({
+      type: 'discard',
+    });
+    expect(parseVoiceTranscript('Timer pause the session')).toEqual({
+      type: 'pause',
+    });
+    expect(parseVoiceTranscript('Timer rename the session to 101E')).toEqual({
+      type: 'rename',
+      lectureName: 'Lec 101E',
+    });
+
+    // 4. Store: direct Standby command transitions to Awake, preserves selected tag OS, toggles pill stage, and discards cleanly while paused
+    setPlatformAdapter(webFallbackAdapter);
+    await useStudyStore.getState().hydrate();
+    await useStudyStore.getState().resetTimer();
+    await useStudyStore.getState().setSetting('voice_tts_enabled', 'false');
+    await useStudyStore.getState().setSetting('voice_awake_seconds', '60');
+    await useStudyStore.getState().setSetting('last_subject', 'OS');
+
+    useStudyStore.setState({
+      voiceStatus: 'listening',
+      voiceWakeStage: 'standby',
+    });
+
+    // Start session with tag: null while idle & last_subject = 'OS' -> MUST keep 'OS' AND transition to 'awake'!
+    const t0 = 1_760_000_000_000;
+    const startRes = await useStudyStore
+      .getState()
+      .processParsedVoiceCommands(
+        [{ type: 'start', lectureName: '' }],
+        'start the session',
+        { ignoreEchoSuppression: true, nowMs: t0 },
+      );
+    expect(startRes.result.executed).toBe(true);
+    expect(useStudyStore.getState().activeTimer.status).toBe('running');
+    expect(useStudyStore.getState().activeTimer.subject).toBe('OS');
+    expect(useStudyStore.getState().voiceWakeStage).toBe('awake');
+    expect(controller.getStage()).toBe('awake');
+
+    // Rename without tag preserves OS and keeps Awake
+    await useStudyStore
+      .getState()
+      .processParsedVoiceCommands(
+        [{ type: 'rename', lectureName: '101E' }],
+        'rename the session to 101E',
+        { ignoreEchoSuppression: true, nowMs: t0 + 10_000 },
+      );
+    expect(useStudyStore.getState().activeTimer.lectureName).toBe('101E');
+    expect(useStudyStore.getState().activeTimer.subject).toBe('OS');
+
+    // Pause while Awake
+    await useStudyStore
+      .getState()
+      .processParsedVoiceCommands([{ type: 'pause' }], 'pause', {
+        ignoreEchoSuppression: true,
+        nowMs: t0 + 20_000,
+      });
+    expect(useStudyStore.getState().activeTimer.status).toBe('paused');
+    expect(useStudyStore.getState().voiceWakeStage).toBe('awake');
+
+    // Delete while paused -> discards with 6s undo and resets timer cleanly
+    const discardRes = await useStudyStore
+      .getState()
+      .processParsedVoiceCommands([{ type: 'discard' }], 'delete the session', {
+        ignoreEchoSuppression: true,
+        nowMs: t0 + 25_000,
+      });
+    expect(discardRes.result.executed).toBe(true);
+    expect(discardRes.result.hasUndoAction).toBe(true);
+    expect(useStudyStore.getState().activeTimer.status).toBe('idle');
+
+    // 1-click pill toggle swaps Awake <-> Standby
+    await useStudyStore.getState().toggleVoiceWakeStage();
+    expect(useStudyStore.getState().voiceWakeStage).toBe('standby');
+    expect(controller.getStage()).toBe('standby');
+    await useStudyStore.getState().toggleVoiceWakeStage();
+    expect(useStudyStore.getState().voiceWakeStage).toBe('awake');
+    expect(controller.getStage()).toBe('awake');
+
+    // Clean up shared test state and clear rolling timer handle
+    await useStudyStore.getState().sleepVoiceToStandby();
+    await useStudyStore.getState().setSetting('last_subject', 'General');
+    useStudyStore.getState().clearDiscardUndo();
+    useStudyStore.setState({ voiceStatus: 'off', voiceWakeStage: 'off' });
+    controller.setStage('off');
   });
 });

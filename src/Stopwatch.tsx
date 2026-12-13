@@ -87,6 +87,7 @@ function Stopwatch() {
   );
   const deleteSavedSession = useStudyStore((s) => s.deleteSavedSession);
   const toggleVoiceListening = useStudyStore((s) => s.toggleVoiceListening);
+  const toggleVoiceWakeStage = useStudyStore((s) => s.toggleVoiceWakeStage);
   const refreshTodayBucket = useStudyStore((s) => s.refreshTodayBucket);
 
   // Lightweight 250ms wall-clock tick while running (CSS transitions smooth out dial sweep)
@@ -535,8 +536,8 @@ function Stopwatch() {
       ? `${voiceError || 'Voice engine error'} · Click to retry (Ctrl+Shift+V)`
       : voiceStatus === 'listening'
         ? isVoiceAwake
-          ? `${isAiBackend ? 'Gemini Audio AI (0 MB offline RAM)' : 'Offline Whisper/Vosk'} · Awake — speak any command`
-          : `${isAiBackend ? 'Online Gemini AI + Silero VAD' : 'Offline Standby'} · Say "${wakeLabel}" to wake · Click or Ctrl+Shift+V to pause mic`
+          ? `${isAiBackend ? 'Gemini Audio AI (0 MB offline RAM)' : 'Offline Whisper/Vosk'} · Awake — speak any command · Click to Standby, Ctrl+Shift+V turns mic off`
+          : `${isAiBackend ? 'Online Gemini AI + Silero VAD' : 'Offline Standby'} · Say "${wakeLabel}" or click to Awake · Ctrl+Shift+V turns mic off`
         : 'Start hands-free voice control (Ctrl+Shift+V)';
 
   const showCamGuardPill =
@@ -590,7 +591,11 @@ function Stopwatch() {
                     : ' is-standby'
                   : ''
               }`}
-              onClick={() => void toggleVoiceListening()}
+              onClick={() =>
+                void (voiceStatus === 'listening'
+                  ? toggleVoiceWakeStage()
+                  : toggleVoiceListening())
+              }
               title={voicePillTitle}
             >
               {voiceStatus === 'listening' && (
