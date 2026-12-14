@@ -473,6 +473,7 @@ export interface HybridStartContext {
   voiceEngineMode?: VoiceEngineMode;
   voskMode?: VoskRecognitionMode;
   micSensitivity?: VoiceMicSensitivity;
+  getMicSensitivity?: () => VoiceMicSensitivity;
   deviceId?: string;
   localWakeGateEnabled?: boolean;
   getLocalWakeGateEnabled?: () => boolean;
@@ -659,6 +660,9 @@ export class ElectronHybridVoiceController {
 
   public setMicSensitivity(sensitivity?: VoiceMicSensitivity): void {
     this.vad?.setMicSensitivity(sensitivity);
+    if (this.voskLegacyFallback) {
+      getVoskVoiceEngine().setMicSensitivity(sensitivity);
+    }
   }
 
   private clearPlaybackMuteFailsafe(): void {
@@ -922,7 +926,8 @@ export class ElectronHybridVoiceController {
           },
         },
         {
-          micSensitivity: context.micSensitivity,
+          micSensitivity:
+            context.getMicSensitivity?.() ?? context.micSensitivity,
           deviceId: context.deviceId,
         },
       );
@@ -961,13 +966,15 @@ export class ElectronHybridVoiceController {
         ? buildVoskGrammar(context.wakeWord, context.tags)
         : undefined;
 
+    const resolvedMicSensitivity =
+      context.getMicSensitivity?.() ?? context.micSensitivity;
     await getVoskVoiceEngine().start(
       {
         modelUrl: voskUrl,
         deviceId: context.deviceId,
         mode,
         grammarJson,
-        micSensitivity: context.micSensitivity,
+        micSensitivity: resolvedMicSensitivity,
       },
       {
         onStatus: (status, locale) => {
@@ -1157,6 +1164,7 @@ export class ElectronHybridVoiceController {
             words: localRes.words,
             pcm16k: segment.pcm16k,
             speechDurationMs: segment.speechDurationMs,
+            speechRmsDb: segment.speechRmsDb,
             wakeWord: activeWakeWord,
             canUndoDiscard: cmdCtx.canUndoDiscard,
           });

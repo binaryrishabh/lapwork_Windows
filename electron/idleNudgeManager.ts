@@ -82,15 +82,23 @@ export class IdleNudgeManager {
     } catch {
       systemIdleSeconds = 0;
     }
+    const nowMs = Date.now();
     const diag = this.machine.getDiagnostics({
       timerStatus: this.host.getTimerStatus(),
       systemIdleSeconds,
       isMainWindowFocused: this.host.isMainWindowFocused(),
       isOnBreak: this.breakActive,
-      nowMs: Date.now(),
+      nowMs,
     });
+    const isQuickRepeat = this.machine.isQuickRepeatPending();
+    const nextTriggerAtMs =
+      diag.nextNudgeInSeconds !== null
+        ? nowMs + diag.nextNudgeInSeconds * 1000
+        : null;
     return {
       ...diag,
+      isQuickRepeat,
+      nextTriggerAtMs,
       nudgeActive: this.nudgeActive,
     };
   }

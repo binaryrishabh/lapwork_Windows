@@ -3,8 +3,8 @@ import type { VoiceMicSensitivity } from './voskVoiceEngine';
 
 const TARGET_SAMPLE_RATE = 16000;
 const FRAME_SAMPLES = 512; // 32ms @ 16kHz (required by Silero VAD v5)
-const ONSET_PROB = 0.34;
-const RELEASE_PROB = 0.22;
+const DEFAULT_ONSET_PROB = 0.34;
+const DEFAULT_RELEASE_PROB = 0.22;
 const PRE_ROLL_FRAMES = 12; // ~384ms
 const MIN_SPEECH_FRAMES = 5; // ~160ms
 export const STANDBY_END_SILENCE_FRAMES = 20; // ~640ms snappy capture
@@ -17,10 +17,58 @@ export const STANDBY_MIN_DURATION_MS = 200;
 export const STANDBY_MIN_RMS_DB = -50;
 export const AWAKE_MIN_DURATION_MS = 160;
 export const AWAKE_MIN_RMS_DB = -52;
+const WORKLET_STALL_TIMEOUT_MS = 15_000;
+
+export interface SileroSensitivityProfile {
+  sensitivity: VoiceMicSensitivity;
+  gain: number;
+  onsetProb: number;
+  releaseProb: number;
+  standbyMinRmsDb: number;
+  awakeMinRmsDb: number;
+}
+
+const SILERO_SENSITIVITY_PROFILES: Record<
+  VoiceMicSensitivity,
+  SileroSensitivityProfile
+> = {
+  normal: {
+    sensitivity: 'normal',
+    gain: 1.0,
+    onsetProb: DEFAULT_ONSET_PROB,
+    releaseProb: DEFAULT_RELEASE_PROB,
+    standbyMinRmsDb: STANDBY_MIN_RMS_DB,
+    awakeMinRmsDb: AWAKE_MIN_RMS_DB,
+  },
+  high: {
+    sensitivity: 'high',
+    gain: 1.6,
+    onsetProb: 0.28,
+    releaseProb: 0.18,
+    standbyMinRmsDb: -54,
+    awakeMinRmsDb: -56,
+  },
+  max: {
+    sensitivity: 'max',
+    gain: 2.4,
+    onsetProb: 0.22,
+    releaseProb: 0.14,
+    standbyMinRmsDb: -58,
+    awakeMinRmsDb: -60,
+  },
+};
+
+export function getSileroSensitivityProfile(
+  sensitivity?: VoiceMicSensitivity | string,
+): SileroSensitivityProfile {
+  if (sensitivity === 'high') return SILERO_SENSITIVITY_PROFILES.high;
+  if (sensitivity === 'max') return SILERO_SENSITIVITY_PROFILES.max;
+  return SILERO_SENSITIVITY_PROFILES.normal;
+}
 
 /**
- * Dead-silence-only guard: never drops normal soft speech (-45 to -30 dB);
- * discards only sub-threshold silence or accidental sub-200ms/160ms clicks.
+ * Dead-silence-only guard: never drops normal soft speech;
+ * adapts floor cleanly with Mic Sensitivity preset (Normal/High/Max).
  */
 export function shouldDiscardSpeechSegment(
   stage: 'off' | 'standby' | 'awake',
@@ -28,10 +76,13 @@ export function shouldDiscardSpeechSegment(
     speechDurationMs: number;
     speechRmsDb: number;
   },
+  sensitivity?: VoiceMicSensitivity,
 ): boolean {
+  const profile = getSileroSensitivityProfile(sensitivity);
   const minDurationMs =
     stage === 'awake' ? AWAKE_MIN_DURATION_MS : STANDBY_MIN_DURATION_MS;
-  const minRmsDb = stage === 'awake' ? AWAKE_MIN_RMS_DB : STANDBY_MIN_RMS_DB;
+  const minRmsDb =
+    stage === 'awake' ? profile.awakeMinRmsDb : profile.standbyMinRmsDb;
   if (
     !Number.isFinite(metrics.speechDurationMs) ||
     metrics.speechDurationMs < minDurationMs
@@ -47,11 +98,14 @@ export function shouldDiscardSpeechSegment(
   return false;
 }
 
-export function shouldDiscardStandbySpeech(metrics: {
-  speechDurationMs: number;
-  speechRmsDb: number;
-}): boolean {
-  return shouldDiscardSpeechSegment('standby', metrics);
+export function shouldDiscardStandbySpeech(
+  metrics: {
+    speechDurationMs: number;
+    speechRmsDb: number;
+  },
+  sensitivity?: VoiceMicSensitivity,
+): boolean {
+  return shouldDiscardSpeechSegment('standby', metrics, sensitivity);
 }
 
 const METER_MIN_DB = -42;
@@ -60,9 +114,7 @@ const METER_MAX_DB = -6;
 export function getSileroSensitivityGain(
   sensitivity?: VoiceMicSensitivity,
 ): number {
-  if (sensitivity === 'high') return 1.25;
-  if (sensitivity === 'max') return 1.5;
-  return 1.0;
+  return getSileroSensitivityProfile(sensitivity).gain;
 }
 
 /**
@@ -83,6 +135,7 @@ export interface CapturedSpeechSegment {
   wavBase64: string;
   durationMs: number;
   speechDurationMs?: number;
+  speechRmsDb?: number;
 }
 
 export interface SileroVadCallbacks {
@@ -345,6 +398,7 @@ export class SileroVadEngine {
   private stage: 'off' | 'standby' | 'awake' = 'standby';
   private silenceFrames = 0;
   private lastLevelEmitMs = 0;
+  private lastAudioFrameAtMs = 0;
   private trackMutedSinceMs = 0;
   private running = false;
   private startSeq = 0;
@@ -353,6 +407,7 @@ export class SileroVadEngine {
   private droppedBusyFrames = 0;
   private callbacks: SileroVadCallbacks | null = null;
   private currentSileroUrl = '';
+  private micSensitivity: VoiceMicSensitivity = 'normal';
 
   public async ensureAudioAlive(
     nowMs = Date.now(),
@@ -368,9 +423,15 @@ export class SileroVadEngine {
       maxMutedGraceMs: 5000,
     });
     this.trackMutedSinceMs = result.nextMutedSinceMs;
+    const workletStalled =
+      this.lastAudioFrameAtMs > 0 &&
+      !this.playbackMuted &&
+      !this.callbacks?.shouldSuppressInput?.() &&
+      this.audioCtx?.state === 'running' &&
+      nowMs - this.lastAudioFrameAtMs > WORKLET_STALL_TIMEOUT_MS;
     return {
       resumedAudio: result.resumedAudio,
-      needsRestart: result.needsRestart,
+      needsRestart: result.needsRestart || workletStalled,
     };
   }
 
@@ -426,13 +487,22 @@ export class SileroVadEngine {
         this.callbacks?.onSpeechStateChange?.(false);
       }
       this.callbacks?.onLevel?.(0);
+    } else if (this.lastAudioFrameAtMs > 0) {
+      // Refresh frame clock when playback ends so TTS mute window doesn't look like a stalled worklet
+      this.lastAudioFrameAtMs = Date.now();
     }
   }
 
+  public getMicSensitivityProfile(): SileroSensitivityProfile {
+    return getSileroSensitivityProfile(this.micSensitivity);
+  }
+
   public setMicSensitivity(sensitivity?: VoiceMicSensitivity): void {
+    const profile = getSileroSensitivityProfile(sensitivity);
+    this.micSensitivity = profile.sensitivity;
     if (this.micGainNode && this.audioCtx) {
       this.micGainNode.gain.setTargetAtTime(
-        getSileroSensitivityGain(sensitivity),
+        profile.gain,
         this.audioCtx.currentTime,
         0.02,
       );
@@ -450,8 +520,11 @@ export class SileroVadEngine {
   ): Promise<void> {
     if (this.running) return;
     const seq = ++this.startSeq;
-    this.callbacks = callbacks;
-    this.stage = callbacks.getWakeStage?.() || 'standby';
+      this.callbacks = callbacks;
+      this.stage = callbacks.getWakeStage?.() || 'standby';
+      this.micSensitivity = getSileroSensitivityProfile(
+        options?.micSensitivity,
+      ).sensitivity;
 
     let localStream: MediaStream | null = null;
     let localCtx: AudioContext | null = null;
@@ -548,7 +621,11 @@ export class SileroVadEngine {
         }
       };
       if (localCtx.state === 'suspended') {
-        await localCtx.resume();
+        // Bound resume wait so hidden/tray launches before user gesture never hang start()
+        await Promise.race([
+          localCtx.resume().catch(() => {}),
+          new Promise<void>((resolve) => setTimeout(resolve, 1200)),
+        ]);
       }
       if (seq !== this.startSeq) {
         await abortLocal();
@@ -560,11 +637,12 @@ export class SileroVadEngine {
       localStream = null;
       localCtx = null;
       this.trackMutedSinceMs = 0;
+      this.lastAudioFrameAtMs = 0;
 
       this.sourceNode = this.audioCtx.createMediaStreamSource(this.mediaStream);
       this.micGainNode = this.audioCtx.createGain();
       this.micGainNode.gain.value = getSileroSensitivityGain(
-        options?.micSensitivity,
+        this.micSensitivity,
       );
 
       this.sourceNode.connect(this.micGainNode);
@@ -678,6 +756,7 @@ export class SileroVadEngine {
 
   private enqueueSamples(chunk16k: Float32Array): void {
     if (chunk16k.length === 0) return;
+    this.lastAudioFrameAtMs = Date.now();
 
     if (this.playbackMuted) {
       const now = performance.now();
@@ -841,9 +920,11 @@ export class SileroVadEngine {
       this.activeSpeechFramesCount += 1;
     };
 
+    const profile = getSileroSensitivityProfile(this.micSensitivity);
+
     if (!this.isSpeaking) {
       this.pushPreRoll(frame);
-      if (prob >= ONSET_PROB) {
+      if (prob >= profile.onsetProb) {
         this.isSpeaking = true;
         this.silenceFrames = 0;
         this.activeSpeechFramesCount = 0;
@@ -862,7 +943,7 @@ export class SileroVadEngine {
     }
 
     this.activeFrames.push(new Float32Array(frame));
-    if (prob < RELEASE_PROB) {
+    if (prob < profile.releaseProb) {
       this.silenceFrames += 1;
     } else {
       this.silenceFrames = 0;
@@ -920,7 +1001,13 @@ export class SileroVadEngine {
     const speechRms =
       activeSampleCount > 0 ? Math.sqrt(activeSumSq / activeSampleCount) : 0;
     const speechRmsDb = 20 * Math.log10(Math.max(speechRms, 1e-6));
-    if (shouldDiscardSpeechSegment(stage, { speechDurationMs, speechRmsDb })) {
+    if (
+      shouldDiscardSpeechSegment(
+        stage,
+        { speechDurationMs, speechRmsDb },
+        this.micSensitivity,
+      )
+    ) {
       return;
     }
 
@@ -935,6 +1022,7 @@ export class SileroVadEngine {
       wavBase64,
       durationMs,
       speechDurationMs,
+      speechRmsDb,
     });
   }
 

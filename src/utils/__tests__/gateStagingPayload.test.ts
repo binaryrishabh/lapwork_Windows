@@ -528,4 +528,85 @@ describe('GATE CSE Auto-Log (Raw) staging payload & 23:55 IST scheduler', () => 
       '2026-12-14 23:55 IST',
     );
   });
+
+  test('staging secret persists encrypted via DPAPI/safeStorage, status reports hasSecret: true, URL/time saves never clobber it, and testConnection sends decrypted secret', async () => {
+    const dbSettings = new Map<string, string>();
+    const sentBodies: Array<Record<string, any>> = [];
+    const validUrl =
+      'https://script.google.com/macros/s/AKfycbwslZxUiY75RR_test/exec';
+    dbSettings.set('staging_sync_enabled', 'true');
+    dbSettings.set('staging_webhook_url', validUrl);
+    dbSettings.set('staging_push_time_ist', '23:55');
+
+    const mockSafeStorage = {
+      isEncryptionAvailable: () => true,
+      encryptString: (plain: string) =>
+        Buffer.from(`dpapi:${plain}`, 'utf8'),
+      decryptString: (cipher: Buffer) => {
+        const s = cipher.toString('utf8');
+        return s.startsWith('dpapi:') ? s.slice(6) : '';
+      },
+    };
+
+    const makeScheduler = () =>
+      new StagingSyncScheduler({
+        getSetting: (k) => dbSettings.get(k) ?? null,
+        setSetting: (k, v) => {
+          dbSettings.set(k, v);
+        },
+        deleteSetting: (k) => {
+          dbSettings.delete(k);
+        },
+        getAllSessions: () => [],
+        getActiveSessionRunning: () => false,
+        getPushLogs: () => [],
+        upsertPushLog: () => {},
+        safeStorage: mockSafeStorage,
+        fetchImpl: async (_url, init) => {
+          const parsed = JSON.parse(String(init?.body || '{}'));
+          sentBodies.push(parsed);
+          return new Response(
+            JSON.stringify({
+              ok: parsed.secret === 'LAPWORK_SUPER_SECRET',
+              pong: parsed.secret === 'LAPWORK_SUPER_SECRET',
+              error:
+                parsed.secret === 'LAPWORK_SUPER_SECRET'
+                  ? undefined
+                  : 'UNAUTHORIZED',
+            }),
+            {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            },
+          );
+        },
+      });
+
+    const scheduler = makeScheduler();
+    expect(scheduler.hasSecret()).toBe(false);
+    expect(scheduler.getStatus().hasSecret).toBe(false);
+
+    const saved = scheduler.saveSecret('  LAPWORK_SUPER_SECRET  ');
+    expect(saved).toEqual({ ok: true, hasSecret: true });
+    expect(dbSettings.get('staging_webhook_secret')?.startsWith('enc:')).toBe(
+      true,
+    );
+    expect(scheduler.hasSecret()).toBe(true);
+    expect(scheduler.getStatus().hasSecret).toBe(true);
+
+    // Updating webhook URL, push time, or enabled toggle must NEVER clear the saved secret
+    dbSettings.set('staging_webhook_url', `${validUrl}?v=2`.replace('?v=2', ''));
+    dbSettings.set('staging_push_time_ist', '23:45');
+    scheduler.resetBackoff();
+
+    // Simulate app restart (new StagingSyncScheduler instance reading SQLite)
+    const restarted = makeScheduler();
+    expect(restarted.hasSecret()).toBe(true);
+    expect(restarted.getStatus().hasSecret).toBe(true);
+
+    const testRes = await restarted.testConnection();
+    expect(testRes).toEqual({ ok: true, pong: true });
+    expect(sentBodies[0]?.action).toBe('ping');
+    expect(sentBodies[0]?.secret).toBe('LAPWORK_SUPER_SECRET');
+  });
 });

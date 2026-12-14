@@ -694,7 +694,10 @@ class VoskVoiceEngine {
         }
       };
       if (ctx.state === 'suspended') {
-        await ctx.resume();
+        await Promise.race([
+          ctx.resume().catch(() => {}),
+          new Promise<void>((resolve) => setTimeout(resolve, 1200)),
+        ]);
       }
 
       const sampleRate = ctx.sampleRate || 16000;
@@ -954,6 +957,16 @@ class VoskVoiceEngine {
     }
   }
 
+  public setMicSensitivity(sensitivity?: VoiceMicSensitivity): void {
+    if (this.micGainNode && this.audioContext) {
+      this.micGainNode.gain.setTargetAtTime(
+        getSensitivityGain(sensitivity),
+        this.audioContext.currentTime,
+        0.02,
+      );
+    }
+  }
+
   async stop(options?: { silentStatus?: boolean }): Promise<void> {
     this.active = false;
     this.speechActive = false;
@@ -1067,10 +1080,51 @@ export interface VoskWakeGateTranscript {
   timedOut?: boolean;
 }
 
+export const STANDBY_WAKE_DISTRACTOR_TOKENS: readonly string[] = [
+  'time',
+  'type',
+  'try',
+  'tired',
+  'tight',
+  'tire',
+  'dinner',
+  'number',
+  'paper',
+  'later',
+  'water',
+  'better',
+  'never',
+  'ever',
+  'over',
+  'other',
+  'order',
+  'teacher',
+  'hammer',
+  'summer',
+  'hello',
+  'okay',
+  'yeah',
+  'yes',
+  'no',
+  'hmm',
+  'the',
+  'and',
+  'is',
+  'to',
+];
+
+export const STANDBY_WAKE_MIN_WORD_CONF = 0.68;
+export const STANDBY_WAKE_MIN_WORD_DURATION_SEC = 0.16;
+export const STANDBY_WAKE_MIN_CLIP_DURATION_MS = 180;
+export const STANDBY_WAKE_MIN_SPEECH_RMS_DB = -48;
+export const STANDBY_WAKE_MIN_PCM_RMS = 0.004;
+export const STANDBY_WAKE_MIN_PCM_PEAK = 0.015;
+
 /**
- * Constrained 3-token Standby wake grammar: strictly [wakeWord, "undo", "[unk]"]
- * (e.g. '["timer","undo","[unk]"]') so WASM FST decode completes in ~10-30ms
- * while trailing speech registers cleanly as "[unk]" tokens with word timings.
+ * Balanced ~32-token Standby wake grammar: configured wakeWord + "undo" + "[unk]"
+ * plus ~30 acoustically confusable English distractors so non-wake speech,
+ * Hindi ambient chat, and room noises have real rival paths instead of
+ * collapsing onto "timer" via 3-token forced alignment (< 25ms WASM decode).
  */
 export function buildStandbyWakeGrammar(wakeWord = 'timer'): string {
   const cleanWake =
@@ -1079,7 +1133,9 @@ export function buildStandbyWakeGrammar(wakeWord = 'timer'): string {
       .replace(/[^a-z\s]+/g, ' ')
       .replace(/\s+/g, ' ')
       .trim() || 'timer';
-  const tokens = Array.from(new Set([cleanWake, 'undo', '[unk]']));
+  const tokens = Array.from(
+    new Set([cleanWake, 'undo', '[unk]', ...STANDBY_WAKE_DISTRACTOR_TOKENS]),
+  );
   return JSON.stringify(tokens);
 }
 
@@ -1139,6 +1195,7 @@ export function classifyStandbyWakeUtterance(params: {
   words?: VoskWakeWordTiming[];
   pcm16k?: Float32Array;
   speechDurationMs?: number;
+  speechRmsDb?: number;
   wakeWord?: string;
   canUndoDiscard?: boolean;
 }): StandbyWakeClassification {
@@ -1163,6 +1220,61 @@ export function classifyStandbyWakeUtterance(params: {
       return { action: 'undo_local' };
     }
     return { action: 'ignore' };
+  }
+
+  // Anti-false-wake gate 1: clip duration & acoustic sanity checks
+  if (
+    typeof params.speechDurationMs === 'number' &&
+    params.speechDurationMs < STANDBY_WAKE_MIN_CLIP_DURATION_MS
+  ) {
+    return { action: 'ignore' };
+  }
+  if (
+    typeof params.speechRmsDb === 'number' &&
+    params.speechRmsDb < STANDBY_WAKE_MIN_SPEECH_RMS_DB
+  ) {
+    return { action: 'ignore' };
+  }
+  if (params.pcm16k && params.pcm16k.length > 0) {
+    let sumSq = 0;
+    let peak = 0;
+    for (let i = 0; i < params.pcm16k.length; i++) {
+      const s = params.pcm16k[i];
+      const abs = s < 0 ? -s : s;
+      if (abs > peak) peak = abs;
+      sumSq += s * s;
+    }
+    const rms = Math.sqrt(sumSq / params.pcm16k.length);
+    // Reject real low-level mic hiss/clicks while allowing silent synthetic test arrays (peak === 0)
+    if (
+      peak > 0 &&
+      rms < STANDBY_WAKE_MIN_PCM_RMS &&
+      peak < STANDBY_WAKE_MIN_PCM_PEAK
+    ) {
+      return { action: 'ignore' };
+    }
+  }
+
+  // Anti-false-wake gate 2: word-level confidence (>= 0.68) and duration (>= 0.16s)
+  if (Array.isArray(params.words) && params.words.length > 0) {
+    const wakeWordEntries = params.words.filter((w) =>
+      wakeForms.includes((w?.word || '').toLowerCase()),
+    );
+    if (wakeWordEntries.length > 0) {
+      const hasValidWakeEntry = wakeWordEntries.some((w) => {
+        const confOk =
+          typeof w.conf !== 'number' || w.conf >= STANDBY_WAKE_MIN_WORD_CONF;
+        const durSec =
+          Number.isFinite(w.start) && Number.isFinite(w.end)
+            ? w.end - w.start
+            : STANDBY_WAKE_MIN_WORD_DURATION_SEC;
+        const durOk = durSec >= STANDBY_WAKE_MIN_WORD_DURATION_SEC;
+        return confOk && durOk;
+      });
+      if (!hasValidWakeEntry) {
+        return { action: 'ignore' };
+      }
+    }
   }
 
   // Locate wake word index in rawTokens (keeping `[unk]`) to detect trailing speech

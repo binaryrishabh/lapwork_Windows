@@ -196,6 +196,9 @@ contextBridge.exposeInMainWorld("electronAPI", {
     subscribeChannel("main-nudge-state", callback),
 
   appGetLaunchMode: () => ipcRenderer.invoke("app:get-launch-mode"),
+  appGetLoginItem: () => ipcRenderer.invoke("app:get-login-item"),
+  appSetLoginItem: (enabled) =>
+    ipcRenderer.invoke("app:set-login-item", enabled),
   appGetWakeStartup: () => ipcRenderer.invoke("app:get-wake-startup"),
   appSetWakeStartup: (enabled) =>
     ipcRenderer.invoke("app:set-wake-startup", enabled),

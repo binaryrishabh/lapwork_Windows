@@ -45,7 +45,9 @@ import {
   releaseStandbyWakeRecognizer,
   resetWakeGateCircuitBreaker,
   setStandbyWakeModelLoaderForTest,
+  STANDBY_WAKE_DISTRACTOR_TOKENS,
   STANDBY_WAKE_GATE_TIMEOUT_MS,
+  STANDBY_WAKE_MIN_WORD_CONF,
   transcribeStandbyWakeGateWithVosk,
 } from '../voskVoiceEngine';
 import {
@@ -62,6 +64,7 @@ import {
   ensureAudioPipelineAlive,
   encodePcm16Wav,
   getSileroSensitivityGain,
+  getSileroSensitivityProfile,
   normalizeSpeechClip,
   rmsToMeterPercent,
   shouldDiscardSpeechSegment,
@@ -537,8 +540,8 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
     expect(rmsToMeterPercent(1.5)).toBe(100);
     expect(getSileroSensitivityGain()).toBe(1.0);
     expect(getSileroSensitivityGain('normal')).toBe(1.0);
-    expect(getSileroSensitivityGain('high')).toBe(1.25);
-    expect(getSileroSensitivityGain('max')).toBe(1.5);
+    expect(getSileroSensitivityGain('high')).toBe(1.6);
+    expect(getSileroSensitivityGain('max')).toBe(2.4);
 
     // 2. Auto mode does NOT fail over on ignored / malformed JSON / API_ERROR / AUTH
     const sm = new HybridVoiceStateMachine({
@@ -2788,13 +2791,17 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
   });
 
   test('v3.7.5 features: 3-token Vosk wake grammar, persistent recognizer reuse, minimize_window separation, taskbar wake & ensureAudioAlive recovery', async () => {
-    // 1. Constrained 3-token standby wake grammar
+    // 1. Balanced Standby wake grammar with distractor rivals (< 35 tokens)
     expect(STANDBY_WAKE_GATE_TIMEOUT_MS).toBe(1500);
     const defaultGrammar = JSON.parse(buildStandbyWakeGrammar('timer')) as string[];
-    expect(defaultGrammar).toEqual(['timer', 'undo', '[unk]']);
+    expect(defaultGrammar.slice(0, 3)).toEqual(['timer', 'undo', '[unk]']);
+    expect(defaultGrammar.length).toBeGreaterThanOrEqual(28);
+    expect(defaultGrammar).toContain('time');
+    expect(defaultGrammar).toContain('dinner');
+    expect(defaultGrammar).toContain('water');
     const customGrammarJson = buildStandbyWakeGrammar('  Jarvis ');
     const customGrammar = JSON.parse(customGrammarJson) as string[];
-    expect(customGrammar).toEqual(['jarvis', 'undo', '[unk]']);
+    expect(customGrammar.slice(0, 3)).toEqual(['jarvis', 'undo', '[unk]']);
 
     // 2. Persistent single KaldiRecognizer reuse, busy drop & 2-strike timeout recovery
     let createdCount = 0;
@@ -3416,5 +3423,167 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
     } finally {
       (globalThis as any).window = prevWindow;
     }
+  });
+
+  test('v3.8.3: Standby false-wake elimination rejects distractors, low confidence, sub-160ms glitches, and noise floor while passing genuine Timer', () => {
+    expect(STANDBY_WAKE_DISTRACTOR_TOKENS.length).toBeGreaterThanOrEqual(25);
+    expect(STANDBY_WAKE_MIN_WORD_CONF).toBe(0.68);
+
+    const bareWakePcm = new Float32Array(16000);
+    for (let i = 1400; i < 7400; i++) {
+      bareWakePcm[i] = Math.sin(i * 0.1) * 0.15;
+    }
+    const speechPcm = new Float32Array(16000);
+    for (let i = 1400; i < speechPcm.length; i++) {
+      speechPcm[i] = Math.sin(i * 0.1) * 0.15;
+    }
+    const noiseFloorPcm = new Float32Array(16000);
+    for (let i = 0; i < noiseFloorPcm.length; i++) {
+      noiseFloorPcm[i] = Math.sin(i * 0.1) * 0.002;
+    }
+
+    // Distractor words must ignore cleanly with 0 AI calls
+    for (const bad of ['time', 'dinner', 'water', 'try [unk]']) {
+      expect(
+        classifyStandbyWakeUtterance({
+          rawText: bad,
+          words: [{ word: bad.split(' ')[0], start: 0.1, end: 0.45, conf: 0.92 }],
+          pcm16k: speechPcm,
+          speechDurationMs: 400,
+          speechRmsDb: -25,
+          wakeWord: 'timer',
+        }),
+      ).toEqual({ action: 'ignore' });
+    }
+
+    // Low word confidence hallucination (< 0.68) must be rejected
+    expect(
+      classifyStandbyWakeUtterance({
+        rawText: 'timer',
+        words: [{ word: 'timer', start: 0.1, end: 0.45, conf: 0.42 }],
+        pcm16k: bareWakePcm,
+        speechDurationMs: 400,
+        speechRmsDb: -25,
+        wakeWord: 'timer',
+      }),
+    ).toEqual({ action: 'ignore' });
+
+    // Ultra-short word glitch (< 0.16s) or sub-180ms clip must be rejected
+    expect(
+      classifyStandbyWakeUtterance({
+        rawText: 'timer',
+        words: [{ word: 'timer', start: 0.1, end: 0.18, conf: 0.9 }],
+        pcm16k: bareWakePcm,
+        speechDurationMs: 300,
+        speechRmsDb: -24,
+        wakeWord: 'timer',
+      }),
+    ).toEqual({ action: 'ignore' });
+    expect(
+      classifyStandbyWakeUtterance({
+        rawText: 'timer',
+        words: [{ word: 'timer', start: 0.05, end: 0.25, conf: 0.92 }],
+        pcm16k: bareWakePcm,
+        speechDurationMs: 120,
+        speechRmsDb: -24,
+        wakeWord: 'timer',
+      }),
+    ).toEqual({ action: 'ignore' });
+
+    // Acoustic noise-floor hiss must be rejected
+    expect(
+      classifyStandbyWakeUtterance({
+        rawText: 'timer',
+        words: [{ word: 'timer', start: 0.1, end: 0.45, conf: 0.9 }],
+        pcm16k: noiseFloorPcm,
+        speechDurationMs: 380,
+        speechRmsDb: -54,
+        wakeWord: 'timer',
+      }),
+    ).toEqual({ action: 'ignore' });
+
+    // Genuine spoken "timer" passes immediately
+    expect(
+      classifyStandbyWakeUtterance({
+        rawText: 'timer',
+        words: [{ word: 'timer', start: 0.1, end: 0.45, conf: 0.88 }],
+        pcm16k: bareWakePcm,
+        speechDurationMs: 380,
+        speechRmsDb: -25,
+        wakeWord: 'timer',
+      }),
+    ).toEqual({ action: 'wake_only', wakeTranscript: 'timer' });
+
+    // Genuine one-shot "timer [unk]" passes and forwards immediately
+    expect(
+      classifyStandbyWakeUtterance({
+        rawText: 'timer [unk]',
+        words: [
+          { word: 'timer', start: 0.1, end: 0.45, conf: 0.86 },
+          { word: '[unk]', start: 0.55, end: 1.0, conf: 0.7 },
+        ],
+        pcm16k: speechPcm,
+        speechDurationMs: 900,
+        speechRmsDb: -24,
+        wakeWord: 'timer',
+      }),
+    ).toEqual({ action: 'wake_and_forward', wakeTranscript: 'timer' });
+  });
+
+  test('v3.8.3: Mic Sensitivity presets (Normal/High/Max) apply live gain + VAD thresholds and persist across hydrate', async () => {
+    expect(getSileroSensitivityProfile('normal')).toEqual({
+      sensitivity: 'normal',
+      gain: 1.0,
+      onsetProb: 0.34,
+      releaseProb: 0.22,
+      standbyMinRmsDb: -50,
+      awakeMinRmsDb: -52,
+    });
+    expect(getSileroSensitivityProfile('high')).toEqual({
+      sensitivity: 'high',
+      gain: 1.6,
+      onsetProb: 0.28,
+      releaseProb: 0.18,
+      standbyMinRmsDb: -54,
+      awakeMinRmsDb: -56,
+    });
+    expect(getSileroSensitivityProfile('max')).toEqual({
+      sensitivity: 'max',
+      gain: 2.4,
+      onsetProb: 0.22,
+      releaseProb: 0.14,
+      standbyMinRmsDb: -58,
+      awakeMinRmsDb: -60,
+    });
+
+    // Soft -56 dB speech is rejected at Normal, accepted at Max
+    expect(
+      shouldDiscardSpeechSegment('standby', { speechDurationMs: 400, speechRmsDb: -56 }, 'normal'),
+    ).toBe(true);
+    expect(
+      shouldDiscardSpeechSegment('standby', { speechDurationMs: 400, speechRmsDb: -56 }, 'max'),
+    ).toBe(false);
+
+    // Live SileroVadEngine.setMicSensitivity updates GainNode + profile immediately without restart
+    const vad = new SileroVadEngine();
+    const setTargetCalls: number[] = [];
+    (vad as any).audioCtx = { currentTime: 12 };
+    (vad as any).micGainNode = {
+      gain: {
+        setTargetAtTime: (val: number) => {
+          setTargetCalls.push(val);
+        },
+      },
+    };
+    vad.setMicSensitivity('max');
+    expect(setTargetCalls).toEqual([2.4]);
+    expect(vad.getMicSensitivityProfile().onsetProb).toBe(0.22);
+
+    // Store persistence across hydrate()
+    resetIsolatedTestStoreState();
+    await useStudyStore.getState().setSetting('voice_mic_sensitivity', 'max');
+    useStudyStore.setState({ settings: {}, isHydrated: false });
+    await useStudyStore.getState().hydrate();
+    expect(useStudyStore.getState().settings.voice_mic_sensitivity).toBe('max');
   });
 });

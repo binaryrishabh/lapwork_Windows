@@ -436,6 +436,7 @@ describe('Smart Idle Blink Nudge State Machine', () => {
     ).toBe(true);
     tracker.deactivate();
     sm.onDismiss('ignored');
+    expect(sm.isQuickRepeatPending()).toBe(true);
     expect(
       sm.getDiagnostics({
         timerStatus: 'idle',
@@ -447,6 +448,7 @@ describe('Smart Idle Blink Nudge State Machine', () => {
 
     // Case C: Direct click/tap acknowledges -> schedules configured 20m repeat (1200s)
     sm.onDismiss('acknowledged');
+    expect(sm.isQuickRepeatPending()).toBe(false);
     expect(
       sm.getDiagnostics({
         timerStatus: 'idle',

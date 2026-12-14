@@ -449,7 +449,12 @@ export function speakFeedback(
   nowMs: number = Date.now(),
   safetyTimeoutMs: number = TTS_SAFETY_TIMEOUT_MS,
   onSpeechComplete?: () => void,
-  overrideConfig?: Partial<TtsPlaybackConfig>,
+  overrideConfig?: Partial<TtsPlaybackConfig> & {
+    onDiagnostic?: (info: {
+      source: 'neural' | 'system';
+      error?: string;
+    }) => void;
+  },
 ): boolean {
   const clean = (text || '').trim();
   if (!enabled || !clean) {
@@ -503,6 +508,7 @@ export function speakFeedback(
     return true;
   }
 
+  const onDiagnostic = overrideConfig?.onDiagnostic;
   const cfg: TtsPlaybackConfig = {
     ...currentTtsConfig,
     ...overrideConfig,
@@ -510,6 +516,8 @@ export function speakFeedback(
   const estimatedSpeechMs = Math.min(8000, Math.max(1200, clean.length * 65));
   suppressVoiceForMs(estimatedSpeechMs + TAIL_BUFFER_MS, nowMs);
 
+  const isOffline =
+    typeof navigator !== 'undefined' && navigator.onLine === false;
   const canUseNeural =
     cfg.engine === 'neural' &&
     typeof window !== 'undefined' &&
@@ -517,7 +525,7 @@ export function speakFeedback(
     typeof Audio !== 'undefined' &&
     typeof URL !== 'undefined' &&
     typeof URL.createObjectURL === 'function' &&
-    (typeof navigator === 'undefined' || navigator.onLine !== false);
+    !isOffline;
 
   if (canUseNeural) {
     const synthFn = window.electronAPI!.synthesizeNeuralTts!;
@@ -538,6 +546,12 @@ export function speakFeedback(
       .then((res) => {
         if (seq !== playbackSequence) return;
         if (!res?.ok || !res.audioBase64) {
+          onDiagnostic?.({
+            source: 'system',
+            error:
+              (res && 'error' in res ? res.error : undefined) ||
+              'Neural TTS returned empty audio',
+          });
           speakViaWebSpeech(
             clean,
             cfg.rate,
@@ -567,6 +581,10 @@ export function speakFeedback(
 
         const fallbackFromAudioError = () => {
           if (seq !== playbackSequence) return;
+          onDiagnostic?.({
+            source: 'system',
+            error: 'Audio playback failed — using system voice',
+          });
           stopActiveNeuralAudio();
           speakViaWebSpeech(
             clean,
@@ -582,19 +600,34 @@ export function speakFeedback(
         audio.onerror = fallbackFromAudioError;
         audio.onplaying = () => {
           if (seq !== playbackSequence) return;
+          onDiagnostic?.({ source: 'neural' });
           speakingNow = true;
-          beginPlaybackMute(PLAYBACK_MUTE_MAX_MS);
           const durMs =
             Number.isFinite(audio.duration) && audio.duration > 0
               ? Math.round(audio.duration * 1000)
               : estimatedSpeechMs;
+          const playbackSafetyMs = Math.max(4000, durMs + 1500);
+          clearSafetyTimer();
+          safetyTimeoutId = setTimeout(() => {
+            if (seq !== playbackSequence) return;
+            stopActiveNeuralAudio();
+            speakingNow = false;
+            safetyTimeoutId = null;
+            schedulePlaybackUnmute(PLAYBACK_UNMUTE_DELAY_MS);
+            notifyComplete();
+          }, playbackSafetyMs);
+          beginPlaybackMute(Math.max(PLAYBACK_MUTE_MAX_MS, playbackSafetyMs));
           suppressVoiceForMs(durMs + TAIL_BUFFER_MS, Date.now());
         };
 
         void audio.play().catch(fallbackFromAudioError);
       })
-      .catch(() => {
+      .catch((err) => {
         if (seq !== playbackSequence) return;
+        onDiagnostic?.({
+          source: 'system',
+          error: err instanceof Error ? err.message : String(err),
+        });
         speakViaWebSpeech(
           clean,
           cfg.rate,
@@ -606,6 +639,15 @@ export function speakFeedback(
       });
 
     return true;
+  }
+
+  if (cfg.engine === 'neural' && isOffline) {
+    onDiagnostic?.({
+      source: 'system',
+      error: 'Offline — using system voice',
+    });
+  } else {
+    onDiagnostic?.({ source: 'system' });
   }
 
   return speakViaWebSpeech(

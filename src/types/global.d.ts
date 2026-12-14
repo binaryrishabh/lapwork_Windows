@@ -178,6 +178,9 @@ export interface IdleNudgeLiveStatusPayload {
   snoozedUntilMs: number;
   isSuppressedByFocus: boolean;
   isSuppressedByAway: boolean;
+  isSuppressedByBreak?: boolean;
+  isQuickRepeat?: boolean;
+  nextTriggerAtMs?: number | null;
   nudgeActive: boolean;
 }
 
@@ -442,7 +445,11 @@ export interface ElectronAPI {
     callback: (payload: MiniNudgeStatePayload) => void,
   ) => () => void;
 
-  appGetLaunchMode: () => Promise<{ hiddenVoice: boolean }>;
+  appGetLaunchMode: () => Promise<{ hiddenVoice: boolean; hidden?: boolean }>;
+  appGetLoginItem?: () => Promise<{ enabled: boolean; packaged: boolean }>;
+  appSetLoginItem?: (
+    enabled: boolean,
+  ) => Promise<{ ok: boolean; enabled: boolean; error?: string }>;
   appGetWakeStartup: () => Promise<{ enabled: boolean; packaged: boolean }>;
   appSetWakeStartup: (
     enabled: boolean,

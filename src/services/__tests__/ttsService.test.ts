@@ -5,6 +5,8 @@ import {
   clearNeuralTtsCache,
   formatProsodyRate,
   getNeuralTtsCacheSize,
+  NEURAL_TTS_TIMEOUT_MS,
+  resolveEffectiveNeuralVoice,
   sanitizeNeuralVoice,
   synthesizeNeuralTts,
   type NeuralTtsClientLike,
@@ -189,6 +191,33 @@ describe('neuralTtsService & ttsService (Step 20)', () => {
       expect(second.cached).toBe(true);
       expect(second.audioBase64).toBe(first.ok ? first.audioBase64 : '');
     }
+  });
+
+  test('maps Devanagari text on en-IN voices to Hindi neural counterparts cleanly', async () => {
+    expect(NEURAL_TTS_TIMEOUT_MS).toBeGreaterThanOrEqual(6000);
+    expect(
+      resolveEffectiveNeuralVoice('en-IN-NeerjaNeural', 'सेशन शुरू हो गया है'),
+    ).toBe('hi-IN-SwaraNeural');
+    expect(
+      resolveEffectiveNeuralVoice('en-IN-PrabhatNeural', 'सेशन शुरू हो गया है'),
+    ).toBe('hi-IN-MadhurNeural');
+    expect(
+      resolveEffectiveNeuralVoice('en-IN-NeerjaNeural', 'Session started'),
+    ).toBe('en-IN-NeerjaNeural');
+
+    const usedVoices: string[] = [];
+    const res = await synthesizeNeuralTts(
+      { text: 'सेशन शुरू', voice: 'en-IN-NeerjaNeural', rate: 1.05 },
+      {
+        createClient: () =>
+          createMockNeuralClient({
+            chunks: [Buffer.from('ok-hindi-audio')],
+            onInvoke: ({ voice }) => usedVoices.push(voice),
+          }),
+      },
+    );
+    expect(res.ok).toBe(true);
+    expect(usedVoices).toEqual(['hi-IN-SwaraNeural']);
   });
 
   test('times out cleanly when Neural TTS hangs and enforces voice/rate/empty-text guards', async () => {

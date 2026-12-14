@@ -97,7 +97,10 @@ import { WindowModeStateMachine } from "./windowModeState";
 
 let stagingSyncScheduler: StagingSyncScheduler | null = null;
 
-const isHiddenVoiceLaunch = process.argv.includes("--hidden-voice");
+const isHiddenVoiceLaunch =
+  app.commandLine.hasSwitch("hidden") ||
+  process.argv.includes("--hidden") ||
+  process.argv.includes("--hidden-voice");
 
 declare global {
   namespace Electron {
@@ -131,6 +134,7 @@ process.on("unhandledRejection", (reason) => {
 });
 
 app.disableHardwareAcceleration();
+app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
 app.commandLine.appendSwitch("disable-renderer-backgrounding");
 app.commandLine.appendSwitch("disable-background-timer-throttling");
 app.commandLine.appendSwitch("disable-backgrounding-occluded-windows");
@@ -148,8 +152,14 @@ const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
   app.quit();
 } else {
-  app.on("second-instance", () => {
-    restoreMainWindowState();
+  app.on("second-instance", (_event, commandLine) => {
+    const isHiddenSecond =
+      Array.isArray(commandLine) &&
+      (commandLine.includes("--hidden") ||
+        commandLine.includes("--hidden-voice"));
+    if (!isHiddenSecond) {
+      bringMainWindowToFront(mainWindow);
+    }
   });
 }
 
@@ -1106,11 +1116,39 @@ function getDbPath(): string {
 
 function saveDatabase() {
   if (!db) return;
-  const data = db.export();
+  const data = Buffer.from(db.export());
   const dbPath = getDbPath();
-  const tempPath = dbPath + ".tmp";
-  fs.writeFileSync(tempPath, Buffer.from(data));
-  fs.renameSync(tempPath, dbPath);
+  const tempPath = `${dbPath}.${process.pid}.tmp`;
+  fs.writeFileSync(tempPath, data);
+  let renamed = false;
+  let lastRenameErr: unknown = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      fs.renameSync(tempPath, dbPath);
+      renamed = true;
+      break;
+    } catch (err: any) {
+      lastRenameErr = err;
+      const code = err?.code;
+      if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") {
+        break;
+      }
+    }
+  }
+  if (!renamed) {
+    try {
+      // Fallback for Windows AV/indexer transient rename locks: overwrite in place
+      fs.copyFileSync(tempPath, dbPath);
+      renamed = true;
+    } finally {
+      try {
+        if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+      } catch {}
+    }
+    if (!renamed && lastRenameErr) {
+      throw lastRenameErr;
+    }
+  }
 }
 
 function closeMiniWindowCleanly(): void {
@@ -1134,6 +1172,9 @@ function hideMainToTray(showBalloon = false): void {
     isMaximized: mainWindow.isMaximized(),
   });
   try {
+    try {
+      mainWindow.webContents.setBackgroundThrottling(false);
+    } catch {}
     mainWindow.hide();
     notifyWindowVisibility("tray");
   } finally {
@@ -2991,67 +3032,112 @@ function setupIpcHandlers() {
     return { ok: true };
   });
 
-  ipcMain.handle("app:get-launch-mode", () => ({
-    hiddenVoice: isHiddenVoiceLaunch,
-  }));
-
-  ipcMain.handle("app:get-wake-startup", () => {
-    let dbEnabled = false;
-    if (db) {
-      try {
-        const stmt = db.prepare(
-          "SELECT value FROM app_settings WHERE key = 'voice_wake_on_startup'",
-        );
-        if (stmt.step()) {
-          const row = stmt.getAsObject();
-          dbEnabled = String(row.value) === "true";
+  const readDbSettingValue = (key: string): string | null => {
+    if (!db) return null;
+    try {
+      const stmt = db.prepare("SELECT value FROM app_settings WHERE key = ?");
+      stmt.bind([key]);
+      let found: string | null = null;
+      if (stmt.step()) {
+        const row = stmt.getAsObject();
+        if (row.value !== undefined && row.value !== null) {
+          found = String(row.value);
         }
-        stmt.free();
-      } catch {}
+      }
+      stmt.free();
+      return found;
+    } catch {
+      return null;
+    }
+  };
+
+  const getLaunchAtStartupState = () => {
+    const isPackagedWin = app.isPackaged && process.platform === "win32";
+    const launchVal = readDbSettingValue("launch_at_startup");
+    const legacyVal = readDbSettingValue("voice_wake_on_startup");
+    let dbEnabled = isPackagedWin;
+    if (launchVal !== null) {
+      dbEnabled = launchVal !== "false";
+    } else if (legacyVal !== null && !isPackagedWin) {
+      dbEnabled = legacyVal === "true";
     }
 
     let osEnabled = dbEnabled;
-    if (process.platform === "win32" || process.platform === "darwin") {
+    if (
+      app.isPackaged &&
+      (process.platform === "win32" || process.platform === "darwin")
+    ) {
       try {
         const loginSettings = app.getLoginItemSettings({
+          path: process.execPath,
+          args: ["--hidden"],
+        });
+        const legacyLogin = app.getLoginItemSettings({
           path: process.execPath,
           args: ["--hidden-voice"],
         });
         const defaultSettings = app.getLoginItemSettings();
-        osEnabled = Boolean(
-          loginSettings.openAtLogin || defaultSettings.openAtLogin || dbEnabled,
-        );
+        osEnabled =
+          launchVal !== null
+            ? dbEnabled
+            : Boolean(
+                loginSettings.openAtLogin ||
+                  legacyLogin.openAtLogin ||
+                  defaultSettings.openAtLogin ||
+                  dbEnabled,
+              );
       } catch {}
     }
     return {
       enabled: osEnabled,
       packaged: app.isPackaged,
     };
-  });
+  };
 
-  ipcMain.handle("app:set-wake-startup", (_event, enabled: boolean) => {
+  const setLaunchAtStartupState = (enabled: boolean) => {
     const flag = Boolean(enabled);
     const nowIso = new Date().toISOString();
     try {
       if (db) {
         db.run(
           "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)",
+          ["launch_at_startup", flag ? "true" : "false", nowIso],
+        );
+        db.run(
+          "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)",
           ["voice_wake_on_startup", flag ? "true" : "false", nowIso],
         );
         saveDatabase();
       }
-      if (process.platform === "win32" || process.platform === "darwin") {
+      if (
+        app.isPackaged &&
+        (process.platform === "win32" || process.platform === "darwin")
+      ) {
         app.setLoginItemSettings({
           openAtLogin: flag,
           path: process.execPath,
-          args: flag ? ["--hidden-voice"] : [],
+          args: flag ? ["--hidden"] : [],
         });
       }
       return { ok: true, enabled: flag };
     } catch (err: any) {
       return { ok: false, enabled: flag, error: err?.message || String(err) };
     }
-  });
+  };
+
+  ipcMain.handle("app:get-launch-mode", () => ({
+    hiddenVoice: isHiddenVoiceLaunch,
+    hidden: isHiddenVoiceLaunch,
+  }));
+
+  ipcMain.handle("app:get-login-item", () => getLaunchAtStartupState());
+  ipcMain.handle("app:set-login-item", (_event, enabled: boolean) =>
+    setLaunchAtStartupState(enabled),
+  );
+  ipcMain.handle("app:get-wake-startup", () => getLaunchAtStartupState());
+  ipcMain.handle("app:set-wake-startup", (_event, enabled: boolean) =>
+    setLaunchAtStartupState(enabled),
+  );
 
   ipcMain.handle("app:get-close-to-tray", () => ({
     enabled: closeToTrayEnabled,
@@ -3662,9 +3748,26 @@ function createWindow() {
   }
 
   mainWindow.once("ready-to-show", () => {
-    if (!isHiddenVoiceLaunch) {
+    if (isHiddenVoiceLaunch) {
+      windowModeState.setInitialMaximized(false);
+      const { seq } = windowModeState.beginHideToTray();
+      windowModeState.endTransition(seq);
+      try {
+        mainWindow?.webContents.setBackgroundThrottling(false);
+      } catch {}
+      notifyWindowVisibility("tray");
+    } else {
       windowModeState.setInitialMaximized(false);
       mainWindow?.show();
+    }
+  });
+
+  mainWindow.webContents.once("did-finish-load", () => {
+    if (isHiddenVoiceLaunch) {
+      try {
+        mainWindow?.webContents.setBackgroundThrottling(false);
+      } catch {}
+      notifyWindowVisibility("tray");
     }
   });
 
@@ -3766,6 +3869,40 @@ app.whenReady().then(async () => {
         "lapwork",
         "Couldn't set up local storage — opening without saved history.",
       );
+    }
+
+    // Default Windows startup auto-launch in Tray Standby (--hidden) on packaged Windows builds
+    if (app.isPackaged && process.platform === "win32" && db) {
+      try {
+        const stmt = db.prepare(
+          "SELECT value FROM app_settings WHERE key = 'launch_at_startup'",
+        );
+        let launchPref: string | null = null;
+        if (stmt.step()) {
+          launchPref = String(stmt.getAsObject().value ?? "");
+        }
+        stmt.free();
+        const shouldAutoLaunch = launchPref === null ? true : launchPref !== "false";
+        if (launchPref === null) {
+          const nowIso = new Date().toISOString();
+          db.run(
+            "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)",
+            ["launch_at_startup", "true", nowIso],
+          );
+          db.run(
+            "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)",
+            ["voice_wake_on_startup", "true", nowIso],
+          );
+          saveDatabase();
+        }
+        app.setLoginItemSettings({
+          openAtLogin: shouldAutoLaunch,
+          path: process.execPath,
+          args: shouldAutoLaunch ? ["--hidden"] : [],
+        });
+      } catch (err) {
+        console.warn("[STARTUP] Failed to sync Windows login item:", err);
+      }
     }
 
     setupIpcHandlers();

@@ -273,6 +273,16 @@ const LAST_SYNC_SETTING_KEY = 'sheets_last_sync_at';
 let customSheetsFetchImpl: FetchLike | null = null;
 let sheetsDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 let isFlushingSheets = false;
+let tagMutationQueue: Promise<void> = Promise.resolve();
+
+function enqueueTagMutation<T>(fn: () => Promise<T>): Promise<T> {
+  const next = tagMutationQueue.then(fn, fn);
+  tagMutationQueue = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
 
 export function setSheetsFetchImpl(fetchImpl: FetchLike | null): void {
   customSheetsFetchImpl = fetchImpl;
@@ -3345,22 +3355,27 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
   },
 
   async saveTags(tags: StudyTag[]) {
-    await get().setSetting('custom_tags_json', JSON.stringify(tags));
+    await enqueueTagMutation(async () => {
+      await get().setSetting('custom_tags_json', JSON.stringify(tags));
+    });
   },
 
   async renameTag(code: string, newLabel: string) {
     const target = code.trim().toLowerCase();
     const cleanLabel = newLabel.trim();
     if (!target || !cleanLabel) return;
-    const current = getActiveTagsFromSettings(get().settings.custom_tags_json);
-    const next = current.map((t) =>
-      t.code.toLowerCase() === target ? { ...t, label: cleanLabel } : t,
-    );
-    await get().saveTags(next);
+    await enqueueTagMutation(async () => {
+      const current = getActiveTagsFromSettings(
+        get().settings.custom_tags_json,
+      );
+      const next = current.map((t) =>
+        t.code.toLowerCase() === target ? { ...t, label: cleanLabel } : t,
+      );
+      await get().setSetting('custom_tags_json', JSON.stringify(next));
+    });
   },
 
   async addCustomTag(tag: StudyTag) {
-    const current = getActiveTagsFromSettings(get().settings.custom_tags_json);
     const code = tag.code.trim();
     if (!code) return;
     const label = (tag.label || code).trim();
@@ -3370,24 +3385,40 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
       colorToken: tag.colorToken || 'subject-os',
       custom: true,
     };
-    const withoutDup = current.filter(
-      (t) => t.code.toLowerCase() !== code.toLowerCase(),
-    );
-    await get().saveTags([cleaned, ...withoutDup]);
+    await enqueueTagMutation(async () => {
+      const current = getActiveTagsFromSettings(
+        get().settings.custom_tags_json,
+      );
+      const withoutDup = current.filter(
+        (t) => t.code.toLowerCase() !== code.toLowerCase(),
+      );
+      await get().setSetting(
+        'custom_tags_json',
+        JSON.stringify([cleaned, ...withoutDup]),
+      );
+    });
   },
 
   async removeCustomTag(code: string) {
     const target = code.trim().toLowerCase();
     if (!target || target === 'general') return;
-    const current = getActiveTagsFromSettings(get().settings.custom_tags_json);
-    const next = current.filter((t) => t.code.toLowerCase() !== target);
-    await get().saveTags(next);
+    await enqueueTagMutation(async () => {
+      const current = getActiveTagsFromSettings(
+        get().settings.custom_tags_json,
+      );
+      const next = current.filter((t) => t.code.toLowerCase() !== target);
+      await get().setSetting('custom_tags_json', JSON.stringify(next));
+    });
   },
 
   async applyTagPreset(pack: TagPresetPack) {
-    const current = getActiveTagsFromSettings(get().settings.custom_tags_json);
-    const next = getPresetPackTags(pack, current);
-    await get().saveTags(next);
+    await enqueueTagMutation(async () => {
+      const current = getActiveTagsFromSettings(
+        get().settings.custom_tags_json,
+      );
+      const next = getPresetPackTags(pack, current);
+      await get().setSetting('custom_tags_json', JSON.stringify(next));
+    });
   },
 
   async queueSheetSyncForDate(date: string) {
@@ -4029,6 +4060,10 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
         deviceId: settings.voice_mic_device_id || undefined,
         voskMode: settings.voice_vosk_mode === 'open' ? 'open' : 'focused',
         micSensitivity,
+        getMicSensitivity: () => {
+          const s = get().settings.voice_mic_sensitivity;
+          return s === 'high' || s === 'max' ? s : 'normal';
+        },
         tags: activeTags,
         voiceEngineMode,
         getLocalWakeGateEnabled: () =>

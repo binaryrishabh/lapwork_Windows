@@ -495,7 +495,7 @@ function App() {
           if (api.appGetLaunchMode) {
             try {
               const mode = await api.appGetLaunchMode();
-              hiddenVoice = Boolean(mode?.hiddenVoice);
+              hiddenVoice = Boolean(mode?.hidden ?? mode?.hiddenVoice);
             } catch {
               // ignore
             }
@@ -819,6 +819,12 @@ function App() {
       if (delayedCheckTimer !== null) {
         window.clearTimeout(delayedCheckTimer);
         delayedCheckTimer = null;
+      }
+      if (ev?.mode === 'tray') {
+        const cur = useStudyStore.getState();
+        if (cur.voiceStatus === 'listening' && cur.voiceWakeStage === 'awake') {
+          void cur.sleepVoiceToStandby();
+        }
       }
       void getHybridVoiceController().ensureAudioAlive();
       if (

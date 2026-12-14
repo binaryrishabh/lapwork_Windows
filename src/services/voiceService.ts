@@ -76,6 +76,7 @@ export interface VoiceController {
       deviceId?: string;
       voskMode?: VoskRecognitionMode;
       micSensitivity?: VoiceMicSensitivity;
+      getMicSensitivity?: () => VoiceMicSensitivity;
       tags?: StudyTag[];
       voiceEngineMode?: VoiceEngineMode;
       localWakeGateEnabled?: boolean;
@@ -1731,6 +1732,7 @@ class ElectronHybridSpeechController implements VoiceController {
       deviceId?: string;
       voskMode?: VoskRecognitionMode;
       micSensitivity?: VoiceMicSensitivity;
+      getMicSensitivity?: () => VoiceMicSensitivity;
       tags?: StudyTag[];
       voiceEngineMode?: VoiceEngineMode;
       localWakeGateEnabled?: boolean;
@@ -1771,6 +1773,7 @@ class ElectronHybridSpeechController implements VoiceController {
         deviceId: options?.deviceId,
         voskMode: options?.voskMode,
         micSensitivity: options?.micSensitivity,
+        getMicSensitivity: options?.getMicSensitivity,
         tags: options?.tags ?? [],
         getCommandContext:
           options?.getCommandContext ??

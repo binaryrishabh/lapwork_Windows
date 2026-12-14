@@ -90,6 +90,13 @@ function formatCooldownRemaining(untilMs: number | null): string {
   return `${diffSec}s left`;
 }
 
+function formatMmSsCountdown(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
 function escapeCsvCell(value: string | number): string {
   const str = String(value ?? '');
   if (/[",\r\n]/.test(str)) {
@@ -240,9 +247,15 @@ function Settings() {
   const [weekendGoal, setWeekendGoal] = useState(
     settings.weekend_goal_hours ?? String(DEFAULT_WEEKEND_GOAL_HOURS),
   );
-  const [wakeStartup, setWakeStartup] = useState(
-    settings.voice_wake_on_startup === 'true',
-  );
+  const [wakeStartup, setWakeStartup] = useState(() => {
+    if (settings.launch_at_startup !== undefined) {
+      return settings.launch_at_startup !== 'false';
+    }
+    if (settings.voice_wake_on_startup !== undefined) {
+      return settings.voice_wake_on_startup === 'true';
+    }
+    return true;
+  });
   const [closeToTray, setCloseToTray] = useState(
     settings.close_to_tray !== 'false',
   );
@@ -272,6 +285,8 @@ function Settings() {
   const [ttsReplyLang, setTtsReplyLang] = useState<TtsReplyLanguage>(
     () => resolveTtsConfigFromSettings(settings).replyLanguage,
   );
+  const [playingPreviewVoice, setPlayingPreviewVoice] =
+    useState<NeuralTtsVoiceId | null>(null);
   const [selectedMicId, setSelectedMicId] = useState(
     settings.voice_mic_device_id ?? '',
   );
@@ -366,6 +381,10 @@ function Settings() {
   const [nudgeSnoozedUntilMs, setNudgeSnoozedUntilMs] = useState(0);
   const [nudgeLiveStatus, setNudgeLiveStatus] =
     useState<IdleNudgeLiveStatusPayload | null>(null);
+  const [nudgeStatusFetchedAtMs, setNudgeStatusFetchedAtMs] = useState(() =>
+    Date.now(),
+  );
+  const [nudgeNowMs, setNudgeNowMs] = useState(() => Date.now());
 
   // Sync & Data
   const [stagingEnabled, setStagingEnabled] = useState(
@@ -453,10 +472,18 @@ function Settings() {
     setTtsRate(resolvedTts.rate);
     setTtsReplyLang(resolvedTts.replyLanguage);
     setSelectedMicId(settings.voice_mic_device_id ?? '');
-    if (settings.voice_wake_on_startup !== undefined) {
+    if (settings.launch_at_startup !== undefined) {
+      setWakeStartup(settings.launch_at_startup !== 'false');
+    } else if (settings.voice_wake_on_startup !== undefined) {
       setWakeStartup(settings.voice_wake_on_startup === 'true');
     }
     setAlwaysListen(settings.voice_auto_listen !== 'false');
+    setMicSensitivity(
+      settings.voice_mic_sensitivity === 'high' ||
+        settings.voice_mic_sensitivity === 'max'
+        ? settings.voice_mic_sensitivity
+        : 'normal',
+    );
     setCloseToTray(settings.close_to_tray !== 'false');
     setVoiceEngineMode(
       settings.voice_engine_mode === 'offline' ||
@@ -601,8 +628,10 @@ function Settings() {
           })
           .catch(() => {});
       }
-      void window.electronAPI
-        ?.appGetWakeStartup?.()
+      const readLoginItem =
+        window.electronAPI?.appGetLoginItem ??
+        window.electronAPI?.appGetWakeStartup;
+      void readLoginItem?.()
         .then((res) => {
           if (active && typeof res?.enabled === 'boolean') {
             setWakeStartup(res.enabled);
@@ -611,25 +640,8 @@ function Settings() {
         .catch(() => {});
     }
 
-    let nudgePollTimer: number | null = null;
     if (hasDesktopAutomation) {
       void refreshPresenceModelStatus();
-      const pollNudgeStatus = () => {
-        if (window.electronAPI?.appGetIdleNudgeStatus) {
-          void window.electronAPI
-            .appGetIdleNudgeStatus()
-            .then((res) => {
-              if (!active || !res) return;
-              setNudgeLiveStatus(res);
-              setNudgeEnabled(res.enabled);
-              setNudgeRepeatMins(String(res.repeatMinutes));
-              setNudgeSnoozedUntilMs(res.snoozedUntilMs || 0);
-            })
-            .catch(() => {});
-        }
-      };
-      pollNudgeStatus();
-      nudgePollTimer = window.setInterval(pollNudgeStatus, 5000);
     }
 
     let unsubStaging: (() => void) | undefined;
@@ -653,7 +665,6 @@ function Settings() {
 
     return () => {
       active = false;
-      if (nudgePollTimer !== null) window.clearInterval(nudgePollTimer);
       unsubStaging?.();
       navigator.mediaDevices?.removeEventListener?.(
         'devicechange',
@@ -668,6 +679,39 @@ function Settings() {
     refreshHybridVoiceState,
     refreshPresenceModelStatus,
   ]);
+
+  // Smooth 1s Idle Blink Nudge countdown ONLY while Focus Guard tab is mounted
+  useEffect(() => {
+    if (!hasDesktopAutomation || activeTab !== 'guard') return;
+    let active = true;
+    const pollNudgeStatus = () => {
+      if (window.electronAPI?.appGetIdleNudgeStatus) {
+        void window.electronAPI
+          .appGetIdleNudgeStatus()
+          .then((res) => {
+            if (!active || !res) return;
+            const now = Date.now();
+            setNudgeLiveStatus(res);
+            setNudgeStatusFetchedAtMs(now);
+            setNudgeNowMs(now);
+            setNudgeEnabled(res.enabled);
+            setNudgeRepeatMins(String(res.repeatMinutes));
+            setNudgeSnoozedUntilMs(res.snoozedUntilMs || 0);
+          })
+          .catch(() => {});
+      }
+    };
+    pollNudgeStatus();
+    const pollTimer = window.setInterval(pollNudgeStatus, 2000);
+    const tickTimer = window.setInterval(() => {
+      setNudgeNowMs(Date.now());
+    }, 1000);
+    return () => {
+      active = false;
+      window.clearInterval(pollTimer);
+      window.clearInterval(tickTimer);
+    };
+  }, [hasDesktopAutomation, activeTab]);
 
   // Handlers
   const saveTargets = async (e: React.FormEvent) => {
@@ -699,16 +743,29 @@ function Settings() {
 
   const handleToggleWakeStartup = async (checked: boolean) => {
     setWakeStartup(checked);
-    await setSetting('voice_wake_on_startup', String(checked));
-    const res = await window.electronAPI?.appSetWakeStartup?.(checked);
-    if (res && !res.ok) {
-      showToast(res.error || 'Could not update Windows startup', 'error');
-      return;
+    try {
+      await setSetting('launch_at_startup', String(checked));
+      await setSetting('voice_wake_on_startup', String(checked));
+      const setLogin =
+        window.electronAPI?.appSetLoginItem ??
+        window.electronAPI?.appSetWakeStartup;
+      const res = await setLogin?.(checked);
+      if (res && !res.ok) {
+        showToast(res.error || 'Could not update Windows startup', 'error');
+        return;
+      }
+      showToast(
+        checked
+          ? 'Windows startup enabled (tray standby)'
+          : 'Windows startup disabled',
+        'success',
+      );
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Could not update Windows startup',
+        'error',
+      );
     }
-    showToast(
-      checked ? 'Windows startup enabled' : 'Windows startup disabled',
-      'success',
-    );
   };
 
   const handleAddTagSubmit = async (e: React.FormEvent) => {
@@ -716,15 +773,22 @@ function Settings() {
     const label = newTagLabel.trim();
     const code = (newTagCode.trim() || label).slice(0, 14);
     if (!code || !label) return;
-    await addCustomTag({
-      code,
-      label,
-      colorToken: 'subject-general',
-      custom: true,
-    });
-    setNewTagCode('');
-    setNewTagLabel('');
-    showToast(`Added subject "${label}"`, 'success');
+    try {
+      await addCustomTag({
+        code,
+        label,
+        colorToken: 'subject-general',
+        custom: true,
+      });
+      setNewTagCode('');
+      setNewTagLabel('');
+      showToast(`Added subject "${label}"`, 'success');
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Failed to save subject',
+        'error',
+      );
+    }
   };
 
   const handleToggleMicTest = async () => {
@@ -1076,18 +1140,37 @@ function Settings() {
   };
 
   const handleSaveStagingSecret = async () => {
+    const cleanSecret = stagingSecretInput.trim();
+    if (!cleanSecret || !window.electronAPI?.stagingSaveSecret) return;
+    setStagingBusyAction('secret');
+    try {
+      const res = await window.electronAPI.stagingSaveSecret(cleanSecret);
+      setStagingHasSecret(Boolean(res?.hasSecret));
+      setStagingSecretInput('');
+      const snap = await window.electronAPI?.stagingGetStatus?.().catch(() => null);
+      if (snap) {
+        setStagingStatus(snap);
+        setStagingHasSecret(Boolean(snap.hasSecret));
+      }
+      showToast('Staging secret saved', 'success');
+    } finally {
+      setStagingBusyAction(null);
+    }
+  };
+
+  const handleClearStagingSecret = async () => {
     if (!window.electronAPI?.stagingSaveSecret) return;
     setStagingBusyAction('secret');
     try {
-      const res = await window.electronAPI.stagingSaveSecret(
-        stagingSecretInput.trim(),
-      );
+      const res = await window.electronAPI.stagingSaveSecret('');
       setStagingHasSecret(Boolean(res?.hasSecret));
       setStagingSecretInput('');
-      showToast(
-        res?.hasSecret ? 'Staging secret saved' : 'Staging secret cleared',
-        res?.hasSecret ? 'success' : 'info',
-      );
+      const snap = await window.electronAPI?.stagingGetStatus?.().catch(() => null);
+      if (snap) {
+        setStagingStatus(snap);
+        setStagingHasSecret(Boolean(snap.hasSecret));
+      }
+      showToast('Staging secret cleared', 'info');
     } finally {
       setStagingBusyAction(null);
     }
@@ -1099,10 +1182,19 @@ function Settings() {
     try {
       await persistStagingSettings();
       const res = await window.electronAPI.stagingTestConnection();
+      const snap = await window.electronAPI?.stagingGetStatus?.().catch(() => null);
+      if (snap) {
+        setStagingStatus(snap);
+        setStagingHasSecret(Boolean(snap.hasSecret));
+      }
+      const errMsg =
+        !res?.ok && res?.error === 'UNAUTHORIZED' && !stagingHasSecret
+          ? 'UNAUTHORIZED — paste & save your shared secret below first.'
+          : res?.error || 'Webhook test failed';
       showToast(
         res?.ok && res.pong
           ? 'GATE CSE Auto-Log webhook connected'
-          : res?.error || 'Webhook test failed',
+          : errMsg,
         res?.ok && res.pong ? 'success' : 'error',
       );
     } finally {
@@ -1471,10 +1563,10 @@ function Settings() {
                   <div className="settings-row">
                     <div className="settings-row-info">
                       <span className="settings-row-label">
-                        Launch quietly on Windows startup
+                        Launch at Windows startup
                       </span>
                       <span className="settings-row-help">
-                        Starts hidden in System Tray for instant hands-free voice use.
+                        Starts quietly in tray standby so voice wake works after reboot.
                       </span>
                     </div>
                     <label className="ink-switch">
@@ -1523,7 +1615,7 @@ function Settings() {
                       {(
                         [
                           ['all', 'All'],
-                          ['universal', 'Focus'],
+                          ['focus', 'Focus'],
                           ['gate', 'GATE CSE'],
                         ] as Array<[TagPresetPack, string]>
                       ).map(([pack, label]) => (
@@ -1531,11 +1623,20 @@ function Settings() {
                           key={pack}
                           type="button"
                           className="btn-outline-sm"
-                          onClick={() =>
-                            void applyTagPreset(pack).then(() =>
-                              showToast(`Applied ${label} tags`, 'success'),
-                            )
-                          }
+                          onClick={() => {
+                            void applyTagPreset(pack)
+                              .then(() =>
+                                showToast(`Applied ${label} tags`, 'success'),
+                              )
+                              .catch((err) =>
+                                showToast(
+                                  err instanceof Error
+                                    ? err.message
+                                    : 'Failed to apply tag preset',
+                                  'error',
+                                ),
+                              );
+                          }}
                         >
                           {label}
                         </button>
@@ -1573,7 +1674,21 @@ function Settings() {
                                     const next = editingTagLabel.trim();
                                     setEditingTagCode(null);
                                     if (next && next !== tag.label) {
-                                      void renameTag(tag.code, next);
+                                      void renameTag(tag.code, next)
+                                        .then(() =>
+                                          showToast(
+                                            `Renamed "${tag.code}" to "${next}"`,
+                                            'success',
+                                          ),
+                                        )
+                                        .catch((err) =>
+                                          showToast(
+                                            err instanceof Error
+                                              ? err.message
+                                              : 'Failed to rename subject',
+                                            'error',
+                                          ),
+                                        );
                                     }
                                   }}
                                   onKeyDown={(e) => {
@@ -1603,7 +1718,26 @@ function Settings() {
                                 <button
                                   type="button"
                                   className="btn-quiet btn-quiet-sm btn-danger-text"
-                                  onClick={() => void removeCustomTag(tag.code)}
+                                  onClick={() => {
+                                    if (editingTagCode === tag.code) {
+                                      setEditingTagCode(null);
+                                    }
+                                    void removeCustomTag(tag.code)
+                                      .then(() =>
+                                        showToast(
+                                          `Removed "${tag.label}"`,
+                                          'success',
+                                        ),
+                                      )
+                                      .catch((err) =>
+                                        showToast(
+                                          err instanceof Error
+                                            ? err.message
+                                            : 'Failed to remove subject',
+                                          'error',
+                                        ),
+                                      );
+                                  }}
                                 >
                                   Remove
                                 </button>
@@ -1750,6 +1884,48 @@ function Settings() {
                       <span className="settings-row-label">Local Wake Gate</span>
                       <span className="settings-row-help">
                         Checks wake word locally first so Standby uses zero Gemini quota.
+                      </span>
+                      <span
+                        className="settings-row-help"
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          color: 'var(--ink-2)',
+                          marginTop: 2,
+                        }}
+                      >
+                        <span
+                          aria-hidden="true"
+                          style={{
+                            width: 6,
+                            height: 6,
+                            borderRadius: '50%',
+                            background: !localWakeGate
+                              ? 'var(--ink-3)'
+                              : hybridVoiceState?.localWakeGateState === 'fallback'
+                                ? 'var(--overtime)'
+                                : hybridVoiceState?.localWakeGateState === 'active' ||
+                                    hybridVoiceState?.voskReady ||
+                                    voiceModelStatus?.ready
+                                  ? 'var(--focus)'
+                                  : 'var(--ink-3)',
+                            flexShrink: 0,
+                          }}
+                        />
+                        <span>
+                          {!localWakeGate
+                            ? 'Standby wake: AI fallback (Local Wake Gate disabled)'
+                            : hybridVoiceState?.localWakeGateState === 'active'
+                              ? 'Standby wake: Local Vosk (0 AI calls)'
+                              : hybridVoiceState?.localWakeGateState === 'preparing'
+                                ? 'Standby wake: Preparing local Vosk model'
+                                : hybridVoiceState?.localWakeGateState === 'fallback'
+                                  ? `Standby wake: AI fallback (${hybridVoiceState.localWakeGateNote || 'local wake gate unavailable'})`
+                                  : hybridVoiceState?.voskReady || voiceModelStatus?.ready
+                                    ? 'Standby wake: Local Vosk (0 AI calls)'
+                                    : 'Standby wake: AI fallback (Vosk model not ready)'}
+                        </span>
                       </span>
                     </div>
                     <label className="ink-switch">
@@ -2041,7 +2217,11 @@ function Settings() {
                 <div className="settings-row-info">
                   <span className="settings-row-label">Mic sensitivity</span>
                   <span className="settings-row-help">
-                    Raises gain only if you speak softly across the desk.
+                    {micSensitivity === 'normal'
+                      ? 'Normal · 1.0x gain · balanced desk pickup (applies live).'
+                      : micSensitivity === 'high'
+                        ? 'High · 1.6x gain · softer & across-room speech (applies live).'
+                        : 'Max · 2.4x gain · lowest speech threshold for distant speech (applies live).'}
                   </span>
                 </div>
                 <div className="settings-row-control settings-text-tab-row">
@@ -2052,7 +2232,27 @@ function Settings() {
                       className={`chart-range-btn ${micSensitivity === level ? 'active' : ''}`}
                       onClick={() => {
                         setMicSensitivity(level);
-                        void setSetting('voice_mic_sensitivity', level);
+                        void setSetting('voice_mic_sensitivity', level)
+                          .then(() => {
+                            const label =
+                              level === 'normal'
+                                ? 'Normal'
+                                : level === 'high'
+                                  ? 'High'
+                                  : 'Max';
+                            showToast(
+                              `Mic sensitivity: ${label} (active live)`,
+                              'success',
+                            );
+                          })
+                          .catch((err) => {
+                            showToast(
+                              err instanceof Error
+                                ? err.message
+                                : 'Could not update mic sensitivity',
+                              'error',
+                            );
+                          });
                       }}
                     >
                       {level === 'normal'
@@ -2157,7 +2357,18 @@ function Settings() {
                               checked={ttsVoice === v.id}
                               onChange={() => {
                                 setTtsVoice(v.id);
-                                void setSetting('tts_voice', v.id);
+                                void setSetting('tts_voice', v.id)
+                                  .then(() => {
+                                    showToast(`Voice set to ${v.label.split(' · ')[0]}`, 'success');
+                                  })
+                                  .catch((err) => {
+                                    showToast(
+                                      err instanceof Error
+                                        ? err.message
+                                        : 'Failed to save voice selection',
+                                      'error',
+                                    );
+                                  });
                               }}
                             />
                             <span>{v.label}</span>
@@ -2169,21 +2380,37 @@ function Settings() {
                               const sample = v.id.startsWith('en-')
                                 ? 'Session started. Stay focused.'
                                 : 'सेशन शुरू हो गया है, पूरा फोकस रखें।';
+                              setPlayingPreviewVoice(v.id);
+                              let diagShown = false;
                               speakFeedback(
                                 sample,
                                 true,
                                 Date.now(),
-                                undefined,
-                                undefined,
+                                8000,
+                                () => {
+                                  setPlayingPreviewVoice((cur) =>
+                                    cur === v.id ? null : cur,
+                                  );
+                                },
                                 {
                                   engine: ttsEngine,
                                   voice: v.id,
                                   rate: ttsRate,
+                                  onDiagnostic: (info) => {
+                                    if (!diagShown && info.error) {
+                                      diagShown = true;
+                                      showToast(
+                                        `Neural voice fallback: ${info.error}`,
+                                        'error',
+                                      );
+                                    }
+                                  },
                                 },
                               );
                             }}
                           >
-                            <IconPlay size={12} /> Play
+                            <IconPlay size={12} />{' '}
+                            {playingPreviewVoice === v.id ? 'Playing...' : 'Play'}
                           </button>
                         </div>
                       ))}
@@ -2535,12 +2762,84 @@ function Settings() {
                     Blink reminder while PC is active &amp; timer idle
                   </span>
                   <span className="settings-row-help">
-                    {nudgeSnoozedUntilMs > Date.now()
-                      ? `Snoozed · ${formatCooldownRemaining(nudgeSnoozedUntilMs)}`
-                      : nudgeLiveStatus?.nudgeActive
-                        ? 'Nudge currently active in mini-window'
-                        : 'Fires gently in the bottom-right mini strip.'}
+                    Fires gently in the bottom-right mini strip.
                   </span>
+                  {(() => {
+                    let dotColor = 'var(--ink-3)';
+                    let text = 'Off';
+                    if (!nudgeEnabled) {
+                      dotColor = 'var(--ink-3)';
+                      text = 'Off';
+                    } else if (nudgeLiveStatus?.nudgeActive) {
+                      dotColor = 'var(--focus)';
+                      text = 'Nudge active now';
+                    } else if (nudgeSnoozedUntilMs > nudgeNowMs) {
+                      const remSec = Math.max(
+                        1,
+                        Math.ceil((nudgeSnoozedUntilMs - nudgeNowMs) / 1000),
+                      );
+                      dotColor = 'var(--overtime)';
+                      text = `Snoozed · ${formatMmSsCountdown(remSec)} remaining`;
+                    } else if (
+                      nudgeLiveStatus?.timerStatus === 'running' ||
+                      nudgeLiveStatus?.isSuppressedByBreak
+                    ) {
+                      dotColor = 'var(--ink-3)';
+                      text = 'Paused while study timer is running';
+                    } else if (
+                      typeof nudgeLiveStatus?.nextNudgeInSeconds === 'number'
+                    ) {
+                      const elapsedSincePoll =
+                        !nudgeLiveStatus.isSuppressedByAway &&
+                        !nudgeLiveStatus.isSuppressedByFocus
+                          ? Math.max(
+                              0,
+                              Math.floor(
+                                (nudgeNowMs - nudgeStatusFetchedAtMs) / 1000,
+                              ),
+                            )
+                          : 0;
+                      const liveRem = Math.max(
+                        0,
+                        nudgeLiveStatus.nextNudgeInSeconds - elapsedSincePoll,
+                      );
+                      dotColor = 'var(--focus)';
+                      const prefix = nudgeLiveStatus.isQuickRepeat
+                        ? 'Next quick repeat in'
+                        : 'Next nudge in';
+                      const suffix = nudgeLiveStatus.isSuppressedByAway
+                        ? ' (PC idle)'
+                        : '';
+                      text = `${prefix} ${formatMmSsCountdown(liveRem)}${suffix}`;
+                    } else {
+                      dotColor = 'var(--focus)';
+                      text = 'Checking schedule...';
+                    }
+                    return (
+                      <span
+                        className="settings-row-help"
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          color: nudgeEnabled ? 'var(--ink-2)' : 'var(--ink-3)',
+                          marginTop: 2,
+                        }}
+                      >
+                        <span
+                          aria-hidden="true"
+                          style={{
+                            width: 6,
+                            height: 6,
+                            borderRadius: '50%',
+                            background: dotColor,
+                            flexShrink: 0,
+                          }}
+                        />
+                        <span className="num">{text}</span>
+                      </span>
+                    );
+                  })()}
                 </div>
                 <label className="ink-switch">
                   <input
@@ -2802,7 +3101,11 @@ function Settings() {
                     type={showStagingSecret ? 'text' : 'password'}
                     className="field-input mono-code"
                     style={{ width: 190 }}
-                    placeholder="Shared secret..."
+                    placeholder={
+                      stagingHasSecret
+                        ? 'Saved (enter new to replace)...'
+                        : 'Shared secret...'
+                    }
                     value={stagingSecretInput}
                     onChange={(e) => setStagingSecretInput(e.target.value)}
                   />
@@ -2816,11 +3119,24 @@ function Settings() {
                   <button
                     type="button"
                     className="btn-outline-sm"
-                    disabled={stagingBusyAction !== null}
+                    disabled={
+                      stagingBusyAction !== null ||
+                      !stagingSecretInput.trim()
+                    }
                     onClick={() => void handleSaveStagingSecret()}
                   >
                     Save secret
                   </button>
+                  {stagingHasSecret && (
+                    <button
+                      type="button"
+                      className="btn-quiet btn-quiet-sm btn-danger-text"
+                      disabled={stagingBusyAction !== null}
+                      onClick={() => void handleClearStagingSecret()}
+                    >
+                      Clear
+                    </button>
+                  )}
                 </div>
               </div>
 

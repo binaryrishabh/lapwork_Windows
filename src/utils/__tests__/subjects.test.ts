@@ -130,4 +130,98 @@ describe('Universal Custom Tags & Preset Packs', () => {
     expect(active.some((t) => t.code === 'Sys')).toBe(false);
     expect(mem.settings.get('custom_tags_json')).toBeDefined();
   });
+
+  test('3. Add, rename, and remove of both custom and default tags survive full store re-initialization (hydrate) while leaving session history untouched', async () => {
+    const historicalSession: StudySession = {
+      id: 'hist-1',
+      name: 'Lec 1 Processes',
+      date: '2026-12-10',
+      subject: 'OS',
+      startedAt: '2026-12-10T09:00:00.000Z',
+      endedAt: '2026-12-10T10:00:00.000Z',
+      rawMs: 3600_000,
+      subtractedMs: 0,
+      totalMs: 3600_000,
+      note: '',
+      createdAt: '2026-12-10T10:00:00.000Z',
+      syncStatus: 'synced',
+      updatedAt: '2026-12-10T10:00:00.000Z',
+      deviceId: 'test-device',
+    };
+    const origGetSessions = mem.adapter.getSessions;
+    const origGetByDate = mem.adapter.getSessionsByDate;
+    mem.adapter.getSessions = async () => [historicalSession];
+    mem.adapter.getSessionsByDate = async () => [historicalSession];
+
+    try {
+      await useStudyStore.getState().addCustomTag({
+        code: 'MLOps',
+        label: 'ML Pipelines',
+        colorToken: 'subject-dl',
+        custom: true,
+      });
+      await useStudyStore.getState().renameTag('MLOps', 'ML Systems');
+      await useStudyStore.getState().renameTag('Work', 'Core Work');
+      await useStudyStore.getState().removeCustomTag('OS');
+
+      // Simulate full window reload / app restart: wipe in-memory Zustand state cleanly and re-hydrate
+      useStudyStore.setState({
+        activeTimer: createIdleTimerState('', 0, 0),
+        sessions: [],
+        todaySessions: [],
+        settings: {},
+        deviceId: '',
+        isHydrated: false,
+      });
+      await useStudyStore.getState().hydrate();
+
+      const reloaded = getActiveTagsFromSettings(
+        useStudyStore.getState().settings.custom_tags_json,
+      );
+      expect(reloaded.find((t) => t.code === 'MLOps')?.label).toBe('ML Systems');
+      expect(reloaded.find((t) => t.code === 'Work')?.label).toBe('Core Work');
+      expect(reloaded.some((t) => t.code === 'OS')).toBe(false);
+
+      // Historical session preserves exact stored subject string and still resolves fallback badge metadata
+      const sessionsAfterReload = useStudyStore.getState().sessions;
+      expect(sessionsAfterReload[0]?.subject).toBe('OS');
+      const fallbackMeta = getSubjectMeta(sessionsAfterReload[0].subject, reloaded);
+      expect(fallbackMeta.code).toBe('OS');
+    } finally {
+      mem.adapter.getSessions = origGetSessions;
+      mem.adapter.getSessionsByDate = origGetByDate;
+    }
+  });
+
+  test('4. Rapid concurrent tag mutations serialize cleanly without clobbering earlier changes', async () => {
+    const delayedMem = createMemoryTagAdapter();
+    const baseSetSetting = delayedMem.adapter.setSetting.bind(delayedMem.adapter);
+    let writeCount = 0;
+    delayedMem.adapter.setSetting = async (key: string, value: string) => {
+      writeCount += 1;
+      const delayMs = writeCount === 1 ? 25 : 5;
+      await new Promise((r) => setTimeout(r, delayMs));
+      await baseSetSetting(key, value);
+    };
+    setPlatformAdapter(delayedMem.adapter);
+
+    await Promise.all([
+      useStudyStore.getState().addCustomTag({
+        code: 'Rust',
+        label: 'Rust Lang',
+        colorToken: 'subject-cd',
+        custom: true,
+      }),
+      useStudyStore.getState().renameTag('Rust', 'Systems Rust'),
+      useStudyStore.getState().removeCustomTag('EM'),
+      useStudyStore.getState().removeCustomTag('COA'),
+    ]);
+
+    const persisted = getActiveTagsFromSettings(
+      delayedMem.settings.get('custom_tags_json'),
+    );
+    expect(persisted.find((t) => t.code === 'Rust')?.label).toBe('Systems Rust');
+    expect(persisted.some((t) => t.code === 'EM')).toBe(false);
+    expect(persisted.some((t) => t.code === 'COA')).toBe(false);
+  });
 });

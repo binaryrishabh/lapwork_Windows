@@ -156,6 +156,10 @@ export class IdleNudgeStateMachine {
     return this.accumulatedActiveIdleMs;
   }
 
+  isQuickRepeatPending(): boolean {
+    return this.hasNudgedSinceLastStop && this.useIgnoredFollowUp;
+  }
+
   getDiagnostics(input: {
     timerStatus: "idle" | "running" | "paused";
     systemIdleSeconds: number;
