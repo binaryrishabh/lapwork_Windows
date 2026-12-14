@@ -94,6 +94,16 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.invoke("set-mini-max-size", width, height),
   setMiniMinSize: (width, height) =>
     ipcRenderer.invoke("set-mini-min-size", width, height),
+  getMiniDockState: () => ipcRenderer.invoke("mini:get-dock-state"),
+  setMiniDockExpanded: (expanded) =>
+    ipcRenderer.invoke("mini:set-dock-expanded", expanded),
+  setMiniDockWideClock: (wide) =>
+    ipcRenderer.invoke("mini:set-dock-wide-clock", wide),
+  toggleMiniDockMode: () => ipcRenderer.invoke("mini:toggle-dock-mode"),
+  startMiniDrag: () => ipcRenderer.invoke("mini:drag-start"),
+  moveMiniDrag: () => ipcRenderer.send("mini:drag-move"),
+  endMiniDrag: () => ipcRenderer.invoke("mini:drag-end"),
+  onMiniDockState: (callback) => subscribeChannel("mini:dock-state", callback),
 
   checkForUpdates: () => ipcRenderer.invoke("check-for-updates"),
   getUpdateState: () => ipcRenderer.invoke("get-update-state"),
@@ -163,6 +173,9 @@ contextBridge.exposeInMainWorld("electronAPI", {
   appGetIdleNudgeConfig: () => ipcRenderer.invoke("app:get-idle-nudge-config"),
   appGetIdleNudgeStatus: () => ipcRenderer.invoke("app:get-idle-nudge-status"),
   getMiniNudgeState: () => ipcRenderer.invoke("idle-nudge-get-mini-state"),
+  getMainNudgeState: () => ipcRenderer.invoke("idle-nudge-get-main-state"),
+  setMainNudgeHover: (hovering) =>
+    ipcRenderer.invoke("idle-nudge-set-main-hover", hovering),
   appSetIdleNudgeConfig: (patch) =>
     ipcRenderer.invoke("app:set-idle-nudge-config", patch),
   snoozeIdleNudge: (minutes) =>
@@ -179,6 +192,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
   testIdleNudgeNow: () => ipcRenderer.invoke("idle-nudge-test"),
   onMiniNudgeState: (callback) =>
     subscribeChannel("mini-nudge-state", callback),
+  onMainNudgeState: (callback) =>
+    subscribeChannel("main-nudge-state", callback),
 
   appGetLaunchMode: () => ipcRenderer.invoke("app:get-launch-mode"),
   appGetWakeStartup: () => ipcRenderer.invoke("app:get-wake-startup"),

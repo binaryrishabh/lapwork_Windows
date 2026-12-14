@@ -31,6 +31,7 @@ import {
   PencilSimple,
   Play,
   Plus,
+  PushPin,
   SkipForward,
   SlidersHorizontal,
   Sun,
@@ -201,4 +202,18 @@ export const IconUndo: React.FC<IconProps> = ({ size = 15, className, style }) =
 
 export const IconRefresh: React.FC<IconProps> = ({ size = 15, className, style }) => (
   <ArrowClockwise size={size} className={className} style={style} />
+);
+
+export const IconPushPin: React.FC<IconProps & { active?: boolean }> = ({
+  size = 14,
+  className,
+  style,
+  active = false,
+}) => (
+  <PushPin
+    size={size}
+    weight={active ? 'fill' : 'regular'}
+    className={className}
+    style={style}
+  />
 );

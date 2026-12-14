@@ -406,6 +406,19 @@ function mapAudioErrorMessage(err: unknown): string {
   return msg || 'Failed to start offline speech engine.';
 }
 
+function forceTerminateVoskModel(model: Model | null | undefined): void {
+  if (!model) return;
+  try {
+    model.terminate();
+  } catch {}
+  try {
+    const rawWorker = (model as unknown as { worker?: { terminate?: () => void } }).worker;
+    if (rawWorker && typeof rawWorker.terminate === 'function') {
+      rawWorker.terminate();
+    }
+  } catch {}
+}
+
 async function loadVoskModel(modelUrl: string): Promise<Model> {
   if (cachedModel && cachedModel.ready && cachedModelUrl === modelUrl) {
     return cachedModel;
@@ -416,9 +429,7 @@ async function loadVoskModel(modelUrl: string): Promise<Model> {
   }
 
   if (cachedModel && cachedModelUrl !== modelUrl) {
-    try {
-      cachedModel.terminate();
-    } catch {}
+    forceTerminateVoskModel(cachedModel);
     cachedModel = null;
   }
 
@@ -443,9 +454,7 @@ async function loadVoskModel(modelUrl: string): Promise<Model> {
       const timer = window.setTimeout(() => {
         if (settled) return;
         settled = true;
-        try {
-          model.terminate();
-        } catch {}
+        forceTerminateVoskModel(model);
         reject(new Error('Timed out loading offline en-IN speech model.'));
       }, 60_000);
 
@@ -456,9 +465,7 @@ async function loadVoskModel(modelUrl: string): Promise<Model> {
         if (msg && 'result' in msg && msg.result) {
           resolve();
         } else {
-          try {
-            model.terminate();
-          } catch {}
+          forceTerminateVoskModel(model);
           reject(new Error('Failed to initialize Vosk en-IN model.'));
         }
       });
@@ -467,15 +474,20 @@ async function loadVoskModel(modelUrl: string): Promise<Model> {
         if (settled) return;
         settled = true;
         window.clearTimeout(timer);
-        try {
-          model.terminate();
-        } catch {}
+        forceTerminateVoskModel(model);
         const errText =
           msg && 'error' in msg && typeof msg.error === 'string'
             ? msg.error
             : 'Vosk worker failed to load speech model.';
         reject(new Error(errText));
       });
+    });
+
+    model.on('error', () => {
+      if (cachedModel === model) {
+        recordWakeGateFailure(Date.now(), true);
+        releaseCachedVoskModel();
+      }
     });
 
     cachedModel = model;
@@ -496,6 +508,8 @@ async function loadVoskModel(modelUrl: string): Promise<Model> {
 }
 
 export const STANDBY_WAKE_GATE_TIMEOUT_MS = 1500;
+export const WAKE_GATE_CIRCUIT_WINDOW_MS = 5 * 60_000;
+export const WAKE_GATE_CIRCUIT_MAX_FAILURES = 3;
 
 let cachedStandbyWakeRecognizer: {
   model: Model;
@@ -505,7 +519,35 @@ let cachedStandbyWakeRecognizer: {
   consecutiveTimeouts: number;
 } | null = null;
 let wakeGateInFlight = false;
+let wakeGateFailureTimestamps: number[] = [];
+let wakeGateCircuitTripped = false;
 let wakeModelLoaderOverride: ((modelUrl: string) => Promise<Model>) | null = null;
+
+function pruneWakeGateFailures(nowMs: number): void {
+  const cutoff = nowMs - WAKE_GATE_CIRCUIT_WINDOW_MS;
+  if (wakeGateFailureTimestamps.length > 0) {
+    wakeGateFailureTimestamps = wakeGateFailureTimestamps.filter((ts) => ts >= cutoff);
+  }
+}
+
+function recordWakeGateFailure(nowMs = Date.now(), forceTrip = false): boolean {
+  pruneWakeGateFailures(nowMs);
+  wakeGateFailureTimestamps.push(nowMs);
+  if (forceTrip || wakeGateFailureTimestamps.length >= WAKE_GATE_CIRCUIT_MAX_FAILURES) {
+    wakeGateCircuitTripped = true;
+    return true;
+  }
+  return false;
+}
+
+export function isWakeGateCircuitTripped(): boolean {
+  return wakeGateCircuitTripped;
+}
+
+export function resetWakeGateCircuitBreaker(): void {
+  wakeGateFailureTimestamps = [];
+  wakeGateCircuitTripped = false;
+}
 
 export function setStandbyWakeModelLoaderForTest(
   loader: ((modelUrl: string) => Promise<Model>) | null,
@@ -513,17 +555,22 @@ export function setStandbyWakeModelLoaderForTest(
   wakeModelLoaderOverride = loader;
 }
 
-export function getStandbyWakeRecognizerDebugInfo(): {
+export function getStandbyWakeRecognizerDebugInfo(nowMs = Date.now()): {
   hasCachedRecognizer: boolean;
   grammarJson: string | null;
   consecutiveTimeouts: number;
   inFlight: boolean;
+  circuitTripped: boolean;
+  recentFailureCount: number;
 } {
+  pruneWakeGateFailures(nowMs);
   return {
     hasCachedRecognizer: Boolean(cachedStandbyWakeRecognizer),
     grammarJson: cachedStandbyWakeRecognizer?.grammarJson ?? null,
     consecutiveTimeouts: cachedStandbyWakeRecognizer?.consecutiveTimeouts ?? 0,
     inFlight: wakeGateInFlight,
+    circuitTripped: wakeGateCircuitTripped,
+    recentFailureCount: wakeGateFailureTimestamps.length,
   };
 }
 
@@ -540,9 +587,7 @@ export function releaseStandbyWakeRecognizer(): void {
 export function releaseCachedVoskModel(): void {
   releaseStandbyWakeRecognizer();
   if (cachedModel) {
-    try {
-      cachedModel.terminate();
-    } catch {}
+    forceTerminateVoskModel(cachedModel);
     cachedModel = null;
   }
   cachedModelUrl = null;
@@ -1280,9 +1325,13 @@ export async function transcribeStandbyWakeGateWithVosk(
   pcm16k: Float32Array,
   grammarJson: string = buildStandbyWakeGrammar('timer'),
   timeoutMs: number = STANDBY_WAKE_GATE_TIMEOUT_MS,
+  nowFn: () => number = () => Date.now(),
 ): Promise<VoskWakeGateTranscript> {
   if (!modelUrl || pcm16k.length === 0) {
     return { rawText: '', text: '', words: [] };
+  }
+  if (wakeGateCircuitTripped) {
+    throw new Error('Local Vosk wake gate circuit breaker is open.');
   }
   if (wakeGateInFlight) {
     return { rawText: '', text: '', words: [], skippedBusy: true };
@@ -1290,6 +1339,7 @@ export async function transcribeStandbyWakeGateWithVosk(
 
   wakeGateInFlight = true;
   let recognizerRef: KaldiRecognizer | null = null;
+  let modelRef: Model | null = null;
   let onResultListener: ((ev: Event) => void) | null = null;
   let onErrorListener: ((ev: Event) => void) | null = null;
 
@@ -1299,6 +1349,7 @@ export async function transcribeStandbyWakeGateWithVosk(
       grammarJson,
     );
     recognizerRef = recognizer;
+    modelRef = cacheEntry.model;
 
     return await new Promise<VoskWakeGateTranscript>((resolve, reject) => {
       let settled = false;
@@ -1327,6 +1378,17 @@ export async function transcribeStandbyWakeGateWithVosk(
         cleanupListeners();
         cacheEntry.consecutiveTimeouts += 1;
         const timedOutCount = cacheEntry.consecutiveTimeouts;
+        const circuitTripped = recordWakeGateFailure(nowFn());
+        if (circuitTripped) {
+          releaseCachedVoskModel();
+          forceTerminateVoskModel(modelRef);
+          reject(
+            new Error(
+              `Wake gate circuit breaker tripped after ${WAKE_GATE_CIRCUIT_MAX_FAILURES} failures in 5m.`,
+            ),
+          );
+          return;
+        }
         if (timedOutCount >= 2) {
           releaseStandbyWakeRecognizer();
           reject(
@@ -1374,6 +1436,13 @@ export async function transcribeStandbyWakeGateWithVosk(
         settled = true;
         clearTimeout(timer);
         cleanupListeners();
+        const circuitTripped = recordWakeGateFailure(nowFn());
+        if (circuitTripped) {
+          releaseCachedVoskModel();
+          forceTerminateVoskModel(modelRef);
+        } else {
+          releaseStandbyWakeRecognizer();
+        }
         const msg = (ev as CustomEvent)?.detail;
         reject(new Error(msg?.error || 'Vosk wake recognizer error'));
       };

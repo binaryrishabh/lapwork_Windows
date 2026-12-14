@@ -2348,6 +2348,35 @@ dialog.ink-dialog::backdrop {
   gap: var(--s-3);
 }
 
+@keyframes lapwork-floating-nudge-blink {
+  0%, 100% {
+    border-color: var(--overtime);
+    box-shadow: 0 0 0 1px var(--overtime), var(--shadow-float);
+  }
+  50% {
+    border-color: var(--focus);
+    box-shadow: 0 0 0 2px var(--focus), var(--shadow-float);
+  }
+}
+
+.floating-prompt-card.nudge-blink {
+  border: 1.5px solid var(--overtime);
+  cursor: pointer;
+  animation: lapwork-floating-nudge-blink 1.4s ease-in-out infinite !important;
+}
+
+.floating-prompt-card.nudge-snooze-paused {
+  border: 1.5px solid var(--focus);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .floating-prompt-card.nudge-blink {
+    animation: none !important;
+    border: 2px solid var(--overtime);
+    box-shadow: var(--shadow-float);
+  }
+}
+
 .floating-prompt-title {
   font-family: var(--font-serif);
   font-size: var(--t-section);

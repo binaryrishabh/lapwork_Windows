@@ -13,8 +13,10 @@ import {
   buildVoskGrammar,
   classifyStandbyWakeUtterance,
   getVoskVoiceEngine,
+  isWakeGateCircuitTripped,
   releaseCachedVoskModel,
   releaseStandbyWakeRecognizer,
+  resetWakeGateCircuitBreaker,
   transcribePcm16kWithVosk,
   transcribeStandbyWakeGateWithVosk,
   type VoiceMicSensitivity,
@@ -600,6 +602,7 @@ export class ElectronHybridVoiceController {
       }
     } else {
       this.voskWakeGateFailed = false;
+      resetWakeGateCircuitBreaker();
       this.localWakeGateState = this.voskUrl ? 'active' : 'preparing';
       this.localWakeGateNote = this.voskUrl
         ? '0 Gemini calls in Standby'
@@ -679,7 +682,7 @@ export class ElectronHybridVoiceController {
   public async ensureAudioAlive(
     nowMs = Date.now(),
   ): Promise<{ resumedAudio: boolean; restarted: boolean }> {
-    if (!this.active || !this.vad) {
+    if (!this.active || !this.vad || this.audioRecoveryInFlight) {
       return { resumedAudio: false, restarted: false };
     }
     if (
@@ -798,6 +801,7 @@ export class ElectronHybridVoiceController {
       this.ortBaseUrl = prep.ortBaseUrl ?? null;
       this.voskUrl = prep.voskUrl ?? null;
       this.voskWakeGateFailed = false;
+      resetWakeGateCircuitBreaker();
       this.localWakeGateEnabled =
         context.getLocalWakeGateEnabled?.() ??
         context.localWakeGateEnabled ??
@@ -1094,7 +1098,8 @@ export class ElectronHybridVoiceController {
         wakeGateEnabled &&
         cmdCtx.wakeStage !== 'awake' &&
         effectiveVoskUrl &&
-        !this.voskWakeGateFailed
+        !this.voskWakeGateFailed &&
+        !isWakeGateCircuitTripped()
       ) {
         if (this.standbyWakeCheckInFlight) {
           onEvent({ type: 'partial', text: '' });
@@ -1171,6 +1176,7 @@ export class ElectronHybridVoiceController {
           this.vad?.setStage('awake');
         } catch (err: any) {
           this.voskWakeGateFailed = true;
+          releaseCachedVoskModel();
           console.warn(
             '[lapwork-voice] Local Vosk wake gate failed; falling back to Gemini Standby gate:',
             err,
@@ -1567,6 +1573,7 @@ export class ElectronHybridVoiceController {
     this.activeStartArgs = null;
     this.utteranceQueue = [];
     this.voskWakeGateFailed = false;
+    resetWakeGateCircuitBreaker();
     this.voskBackgroundPrepInFlight = false;
     this.standbyWakeCheckInFlight = false;
     this.localWakeGateState = 'off';

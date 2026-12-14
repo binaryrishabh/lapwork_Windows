@@ -264,6 +264,7 @@ export function getSamplePixelSignature(data: Uint8ClampedArray): string {
 
 export interface LiveFrameGrabOptions {
   imageCapture?: ImageCaptureLike | null;
+  grabFrameTimeoutMs?: number;
   videoEl?: Pick<
     HTMLVideoElement,
     'readyState' | 'videoWidth' | 'videoHeight' | 'currentTime'
@@ -274,7 +275,10 @@ export interface LiveFrameGrabOptions {
   ) => { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } | null;
   detect: (
     image: TexImageSource,
-  ) => { landmarks?: ReadonlyArray<ReadonlyArray<PoseLandmarkPoint>> } | null;
+  ) => {
+    landmarks?: ReadonlyArray<ReadonlyArray<PoseLandmarkPoint>>;
+    close?: () => void;
+  } | null;
   isDocumentHidden?: boolean;
   lastFallbackVideoTime?: number;
   lastFallbackPixelSig?: string;
@@ -285,6 +289,39 @@ export interface LiveFrameGrabResult {
   source: 'image-capture' | 'video-fallback' | 'skipped-frozen' | 'none';
   fallbackVideoTime: number;
   fallbackPixelSig: string;
+}
+
+const DEFAULT_GRAB_FRAME_TIMEOUT_MS = 2500;
+
+async function grabFrameWithTimeout(
+  capture: ImageCaptureLike,
+  timeoutMs: number,
+): Promise<ImageBitmap | null> {
+  const safeTimeoutMs = Math.max(20, timeoutMs);
+  let timedOut = false;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  const grabPromise = capture.grabFrame().then((bmp) => {
+    if (timedOut) {
+      try {
+        bmp?.close?.();
+      } catch {}
+      return null;
+    }
+    return bmp;
+  });
+  const timeoutPromise = new Promise<null>((resolve) => {
+    timerId = setTimeout(() => {
+      timedOut = true;
+      resolve(null);
+    }, safeTimeoutMs);
+  });
+  try {
+    return await Promise.race([grabPromise, timeoutPromise]);
+  } finally {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+    }
+  }
 }
 
 export async function captureLivePresenceSample(
@@ -299,32 +336,49 @@ export async function captureLivePresenceSample(
   try {
     if (opts.imageCapture) {
       try {
-        bitmap = await opts.imageCapture.grabFrame();
-        const surface = opts.ensureSurface?.(
-          bitmap.width || 320,
-          bitmap.height || 240,
+        bitmap = await grabFrameWithTimeout(
+          opts.imageCapture,
+          opts.grabFrameTimeoutMs ?? DEFAULT_GRAB_FRAME_TIMEOUT_MS,
         );
-        if (surface) {
-          surface.ctx.drawImage(
-            bitmap,
-            0,
-            0,
-            surface.canvas.width,
-            surface.canvas.height,
+        if (bitmap) {
+          const surface = opts.ensureSurface?.(
+            bitmap.width || 320,
+            bitmap.height || 240,
           );
-          const imgData = surface.ctx.getImageData(
-            0,
-            0,
-            surface.canvas.width,
-            surface.canvas.height,
-          );
-          const res = opts.detect(imgData);
-          present = hasUpperBodyPresence(res?.landmarks);
-        } else {
-          const res = opts.detect(bitmap);
-          present = hasUpperBodyPresence(res?.landmarks);
+          if (surface) {
+            surface.ctx.drawImage(
+              bitmap,
+              0,
+              0,
+              surface.canvas.width,
+              surface.canvas.height,
+            );
+            const imgData = surface.ctx.getImageData(
+              0,
+              0,
+              surface.canvas.width,
+              surface.canvas.height,
+            );
+            const res = opts.detect(imgData);
+            try {
+              present = hasUpperBodyPresence(res?.landmarks);
+            } finally {
+              try {
+                res?.close?.();
+              } catch {}
+            }
+          } else {
+            const res = opts.detect(bitmap);
+            try {
+              present = hasUpperBodyPresence(res?.landmarks);
+            } finally {
+              try {
+                res?.close?.();
+              } catch {}
+            }
+          }
+          source = 'image-capture';
         }
-        source = 'image-capture';
       } catch {
         present = null;
       }
@@ -356,11 +410,23 @@ export async function captureLivePresenceSample(
           };
         }
         const res = opts.detect(imgData);
-        present = hasUpperBodyPresence(res?.landmarks);
+        try {
+          present = hasUpperBodyPresence(res?.landmarks);
+        } finally {
+          try {
+            res?.close?.();
+          } catch {}
+        }
         source = 'video-fallback';
       } else {
         const res = opts.detect(opts.videoEl as HTMLVideoElement);
-        present = hasUpperBodyPresence(res?.landmarks);
+        try {
+          present = hasUpperBodyPresence(res?.landmarks);
+        } finally {
+          try {
+            res?.close?.();
+          } catch {}
+        }
         source = 'video-fallback';
       }
     }

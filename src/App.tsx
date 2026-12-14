@@ -46,6 +46,8 @@ import Stats from './Stats';
 import Settings from './Settings';
 import ToastContainer, { showToast } from './Components/Toast';
 import MicroBreakPrompt from './Components/MicroBreakPrompt';
+import IdleNudgePrompt from './Components/IdleNudgePrompt';
+import type { MiniNudgeStatePayload } from './types/global';
 import {
   IconBarChart,
   IconClock,
@@ -245,6 +247,60 @@ function App() {
 
   const themeRef = useRef(theme);
   themeRef.current = theme;
+
+  const [mainNudgeState, setMainNudgeState] =
+    useState<MiniNudgeStatePayload | null>(null);
+  const mainNudgeSnoozeOpenRef = useRef(false);
+  const mainNudgeHoveredRef = useRef(false);
+  const mainNudgeShownAtRef = useRef(0);
+
+  useEffect(() => {
+    const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
+    if (!api) return;
+
+    const applyPayload = (payload: MiniNudgeStatePayload | null | undefined) => {
+      if (payload?.active) {
+        mainNudgeShownAtRef.current = payload.activatedAtMs || Date.now();
+        setMainNudgeState(payload);
+      } else {
+        mainNudgeSnoozeOpenRef.current = false;
+        mainNudgeHoveredRef.current = false;
+        setMainNudgeState(null);
+      }
+    };
+
+    const unsub = api.onMainNudgeState?.(applyPayload);
+    void api.getMainNudgeState?.().then(applyPayload);
+    return () => {
+      unsub?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!mainNudgeState?.active) return;
+    const handleOutsideActivity = (ev: Event) => {
+      if (mainNudgeSnoozeOpenRef.current || mainNudgeHoveredRef.current) {
+        return;
+      }
+      if (Date.now() - mainNudgeShownAtRef.current < 3000) {
+        return;
+      }
+      const target = ev.target;
+      if (
+        target instanceof Element &&
+        target.closest('[data-idle-nudge-card="true"]')
+      ) {
+        return;
+      }
+      void window.electronAPI?.dismissIdleNudge?.('ignored');
+    };
+    window.addEventListener('pointerdown', handleOutsideActivity, true);
+    window.addEventListener('keydown', handleOutsideActivity, true);
+    return () => {
+      window.removeEventListener('pointerdown', handleOutsideActivity, true);
+      window.removeEventListener('keydown', handleOutsideActivity, true);
+    };
+  }, [mainNudgeState?.active]);
 
   const isFocusRoute =
     location.pathname === '/' ||
@@ -1628,6 +1684,32 @@ function App() {
       </nav>
 
       <MicroBreakPrompt />
+      {mainNudgeState?.active && (
+        <IdleNudgePrompt
+          variant="floating"
+          idleMinutes={mainNudgeState.idleMinutes}
+          onStartStudy={() => {
+            void window.electronAPI?.dismissIdleNudge?.('acknowledged');
+            void start();
+          }}
+          onDismiss={() => {
+            void window.electronAPI?.dismissIdleNudge?.('acknowledged');
+          }}
+          onSnooze={(mins) => {
+            mainNudgeSnoozeOpenRef.current = false;
+            void window.electronAPI?.setIdleNudgeInteracting?.(false);
+            void window.electronAPI?.snoozeIdleNudge?.(mins);
+          }}
+          onSnoozeOpenChange={(open) => {
+            mainNudgeSnoozeOpenRef.current = open;
+            void window.electronAPI?.setIdleNudgeInteracting?.(open);
+          }}
+          onHoverChange={(hovering) => {
+            mainNudgeHoveredRef.current = hovering;
+            void window.electronAPI?.setMainNudgeHover?.(hovering);
+          }}
+        />
+      )}
       <ToastContainer />
 
       {/* Native Close Confirmation Dialog */}

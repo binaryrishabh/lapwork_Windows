@@ -40,7 +40,58 @@ export const DEFAULT_IDLE_NUDGE_CONFIG: IdleNudgeConfig = {
 
 export const IGNORED_REPEAT_MINUTES = 3;
 export const MAX_SNOOZE_MINUTES = 120;
+export const IDLE_NUDGE_ACTIVITY_GRACE_MS = 3_000;
 export type IdleNudgeDismissReason = "acknowledged" | "ignored";
+
+export interface ActiveIdleNudgePollInput {
+  nowMs: number;
+  systemIdleSeconds: number;
+  isPointerOverNudge: boolean;
+  interactionPaused: boolean;
+}
+
+/**
+ * Tracks whether an already-visible persistent Idle Blink Nudge should be
+ * treated as ignored due to genuine outside user activity after the post-render
+ * 3000ms grace window. Case A (no interaction) keeps the nudge visible forever.
+ */
+export class ActiveIdleNudgeTracker {
+  private active = false;
+  private surfaceShownAtMs = 0;
+
+  activate(nowMs: number): void {
+    this.active = true;
+    this.surfaceShownAtMs = nowMs;
+  }
+
+  deactivate(): void {
+    this.active = false;
+    this.surfaceShownAtMs = 0;
+  }
+
+  refreshGrace(nowMs: number): void {
+    if (this.active) {
+      this.surfaceShownAtMs = nowMs;
+    }
+  }
+
+  isActive(): boolean {
+    return this.active;
+  }
+
+  getSurfaceShownAtMs(): number {
+    return this.surfaceShownAtMs;
+  }
+
+  evaluateOutsideActivity(input: ActiveIdleNudgePollInput): boolean {
+    if (!this.active) return false;
+    if (input.interactionPaused || input.isPointerOverNudge) return false;
+    if (input.nowMs - this.surfaceShownAtMs < IDLE_NUDGE_ACTIVITY_GRACE_MS) {
+      return false;
+    }
+    return input.systemIdleSeconds === 0;
+  }
+}
 
 export function sanitizeIdleNudgeConfig(
   partial: Partial<IdleNudgeConfig>,
@@ -48,6 +99,12 @@ export function sanitizeIdleNudgeConfig(
 ): IdleNudgeConfig {
   const firstRaw = Number(partial.firstMinutes ?? current.firstMinutes);
   const repeatRaw = Number(partial.repeatMinutes ?? current.repeatMinutes);
+  const validRepeat =
+    repeatRaw === 5 ||
+    repeatRaw === 10 ||
+    repeatRaw === 15 ||
+    repeatRaw === 20 ||
+    repeatRaw === 30;
   return {
     enabled:
       partial.enabled !== undefined ? Boolean(partial.enabled) : current.enabled,
@@ -55,10 +112,7 @@ export function sanitizeIdleNudgeConfig(
       Number.isFinite(firstRaw) && firstRaw >= 1 && firstRaw <= 60
         ? Math.round(firstRaw)
         : current.firstMinutes,
-    repeatMinutes:
-      repeatRaw === 5 || repeatRaw === 10 || repeatRaw === 15
-        ? repeatRaw
-        : current.repeatMinutes,
+    repeatMinutes: validRepeat ? repeatRaw : current.repeatMinutes,
   };
 }
 

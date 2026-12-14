@@ -185,4 +185,60 @@ describe('Camera Presence Detection & Grace Tracker', () => {
     expect(fb2.source).toBe('skipped-frozen');
     expect(fb2.present).toBeNull();
   });
+
+  test('4. grabFrame timeout returns cleanly without hanging and closes late-resolved ImageBitmap + PoseLandmarkerResult', async () => {
+    let lateBitmapClosed = false;
+    let poseResultClosed = false;
+    let resolveLateGrab!: (bmp: ImageBitmap) => void;
+    const latePromise = new Promise<ImageBitmap>((resolve) => {
+      resolveLateGrab = resolve;
+    });
+
+    const stalledCapture = {
+      grabFrame: () => latePromise,
+    };
+
+    const timedOutSample = await captureLivePresenceSample({
+      imageCapture: stalledCapture,
+      grabFrameTimeoutMs: 25,
+      detect: () => ({ landmarks: [] }),
+    });
+    expect(timedOutSample.present).toBeNull();
+    expect(timedOutSample.source).toBe('none');
+
+    // Late resolution must dispose the late ImageBitmap instead of leaking GPU memory
+    resolveLateGrab({
+      width: 320,
+      height: 240,
+      close: () => {
+        lateBitmapClosed = true;
+      },
+    } as unknown as ImageBitmap);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(lateBitmapClosed).toBe(true);
+
+    // Normal frame must also call PoseLandmarkerResult.close() if present
+    let frameClosed = false;
+    const sampleWithClose = await captureLivePresenceSample({
+      imageCapture: {
+        grabFrame: async () =>
+          ({
+            width: 320,
+            height: 240,
+            close: () => {
+              frameClosed = true;
+            },
+          }) as unknown as ImageBitmap,
+      },
+      detect: () => ({
+        landmarks: [],
+        close: () => {
+          poseResultClosed = true;
+        },
+      }),
+    });
+    expect(sampleWithClose.present).toBe(false);
+    expect(frameClosed).toBe(true);
+    expect(poseResultClosed).toBe(true);
+  });
 });

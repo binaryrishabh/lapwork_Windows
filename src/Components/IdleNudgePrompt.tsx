@@ -8,6 +8,14 @@ interface IdleNudgePromptProps {
   onDismiss: () => void;
   onSnooze: (minutes: number) => void;
   onSnoozeOpenChange?: (open: boolean) => void;
+  onHoverChange?: (hovering: boolean) => void;
+}
+
+function isInteractiveNudgeControl(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  return Boolean(
+    target.closest('button, input, form, a, select, textarea, [data-no-body-dismiss]'),
+  );
 }
 
 const IdleNudgePrompt: React.FC<IdleNudgePromptProps> = ({
@@ -17,6 +25,7 @@ const IdleNudgePrompt: React.FC<IdleNudgePromptProps> = ({
   onDismiss,
   onSnooze,
   onSnoozeOpenChange,
+  onHoverChange,
 }) => {
   const [snoozeOpen, setSnoozeOpen] = useState(false);
   const [customMins, setCustomMins] = useState('45');
@@ -32,7 +41,14 @@ const IdleNudgePrompt: React.FC<IdleNudgePromptProps> = ({
   if (variant === 'mini') {
     if (snoozeOpen) {
       return (
-        <div className="mini-prompt-banner mini-no-drag" role="dialog" aria-label="Snooze idle nudge">
+        <div
+          className="mini-prompt-banner mini-no-drag nudge-snooze-paused"
+          role="dialog"
+          aria-label="Snooze idle nudge"
+          data-idle-nudge-card="true"
+          onMouseEnter={() => onHoverChange?.(true)}
+          onMouseLeave={() => onHoverChange?.(false)}
+        >
           <div className="mini-prompt-top">
             <span className="mini-prompt-heading">Snooze nudge</span>
             <button
@@ -90,7 +106,18 @@ const IdleNudgePrompt: React.FC<IdleNudgePromptProps> = ({
     }
 
     return (
-      <div className="mini-prompt-banner mini-no-drag" role="alertdialog" aria-label="Idle blink nudge">
+      <div
+        className="mini-prompt-banner mini-no-drag nudge-blink"
+        role="alertdialog"
+        aria-label="Idle blink nudge"
+        data-idle-nudge-card="true"
+        onMouseEnter={() => onHoverChange?.(true)}
+        onMouseLeave={() => onHoverChange?.(false)}
+        onClick={(e) => {
+          if (isInteractiveNudgeControl(e.target)) return;
+          onDismiss();
+        }}
+      >
         <div className="mini-prompt-top">
           <span className="mini-prompt-heading">
             Blink, then look away for a moment.
@@ -128,14 +155,31 @@ const IdleNudgePrompt: React.FC<IdleNudgePromptProps> = ({
   }
 
   return (
-    <div className="floating-prompt-card" role="status" aria-live="polite">
+    <div
+      className={
+        snoozeOpen
+          ? 'floating-prompt-card nudge-snooze-paused'
+          : 'floating-prompt-card nudge-blink'
+      }
+      role="status"
+      aria-live="polite"
+      data-idle-nudge-card="true"
+      onPointerDown={(e) => e.stopPropagation()}
+      onMouseEnter={() => onHoverChange?.(true)}
+      onMouseLeave={() => onHoverChange?.(false)}
+      onClick={(e) => {
+        if (snoozeOpen) return;
+        if (isInteractiveNudgeControl(e.target)) return;
+        onDismiss();
+      }}
+    >
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
         <h3 className="floating-prompt-title">Blink, then look away for a moment.</h3>
         <button
           type="button"
           className="btn-quiet btn-quiet-sm"
-          onClick={onDismiss}
-          aria-label="Dismiss nudge"
+          onClick={() => (snoozeOpen ? setOpen(false) : onDismiss())}
+          aria-label={snoozeOpen ? 'Cancel snooze' : 'Dismiss nudge'}
         >
           <IconX size={14} />
         </button>
@@ -146,7 +190,10 @@ const IdleNudgePrompt: React.FC<IdleNudgePromptProps> = ({
       </p>
 
       {snoozeOpen ? (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--s-2)' }}>
+        <div
+          style={{ display: 'flex', flexDirection: 'column', gap: 'var(--s-2)' }}
+          data-no-body-dismiss="true"
+        >
           <div style={{ display: 'flex', gap: 'var(--s-2)', flexWrap: 'wrap' }}>
             {[15, 30, 60, 120].map((m) => (
               <button
@@ -189,6 +236,13 @@ const IdleNudgePrompt: React.FC<IdleNudgePromptProps> = ({
               disabled={!isValid}
             >
               Snooze
+            </button>
+            <button
+              type="button"
+              className="btn-quiet btn-quiet-sm"
+              onClick={() => setOpen(false)}
+            >
+              Cancel
             </button>
           </form>
         </div>

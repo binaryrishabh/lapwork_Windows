@@ -38,6 +38,9 @@ const DayRule: React.FC<DayRuleProps> = ({
 }) => {
   const [hoveredSeg, setHoveredSeg] = useState<DayRuleSegment | null>(null);
 
+  const activeWholeSec = Math.max(0, Math.floor((activeNetMs ?? 0) / 1000));
+  const nowWholeSec = Math.floor((nowMs ?? Date.now()) / 1000);
+
   const model = useMemo(
     () =>
       computeDayRuleModel({
@@ -45,24 +48,24 @@ const DayRule: React.FC<DayRuleProps> = ({
         todayKey,
         goalSeconds: Math.max(1800, Math.round(goalMs / 1000)),
         activeStatus,
-        activeNetMs,
+        activeNetMs: activeWholeSec * 1000,
         activeOvertimeSeconds,
         activeTitle,
         activeSubject,
         activeStartedAtIso,
-        nowMs,
+        nowMs: nowWholeSec * 1000,
       }),
     [
       sessions,
       todayKey,
       goalMs,
       activeStatus,
-      activeNetMs,
+      activeWholeSec,
       activeOvertimeSeconds,
       activeTitle,
       activeSubject,
       activeStartedAtIso,
-      nowMs,
+      nowWholeSec,
     ],
   );
 

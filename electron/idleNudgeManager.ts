@@ -1,5 +1,6 @@
 import { powerMonitor } from "electron";
 import {
+  ActiveIdleNudgeTracker,
   DEFAULT_IDLE_NUDGE_CONFIG,
   IdleNudgeStateMachine,
   MAX_SNOOZE_MINUTES,
@@ -11,33 +12,43 @@ export interface IdleNudgePayload {
   active: boolean;
   durationMs: number;
   idleMinutes: number;
+  target?: "main" | "mini";
+  activatedAtMs?: number;
 }
 
 export interface IdleNudgeHost {
   getTimerStatus: () => "idle" | "running" | "paused";
   isMainWindowFocused: () => boolean;
+  isMainWindowVisibleActive: () => boolean;
   isCursorOverMiniWindow: () => boolean;
-  showNudgeMiniWindow: (payload: IdleNudgePayload) => Promise<void>;
+  isPointerOverMainNudge?: () => boolean;
+  showNudgeSurface: (
+    payload: IdleNudgePayload,
+    preferMainWindow: boolean,
+  ) => Promise<"main" | "mini">;
   hideNudgeMiniWindow: () => void;
   sendNudgePayload: (payload: IdleNudgePayload) => void;
 }
 
 const TICK_INTERVAL_MS = 10_000;
-const BLINK_DURATION_MS = 10_000;
-const ACTIVITY_GRACE_MS = 2_500;
 const ACTIVITY_POLL_MS = 400;
 
 export class IdleNudgeManager {
   private machine = new IdleNudgeStateMachine(DEFAULT_IDLE_NUDGE_CONFIG);
+  private activeTracker = new ActiveIdleNudgeTracker();
   private tickTimer: NodeJS.Timeout | null = null;
-  private autoHideTimer: NodeJS.Timeout | null = null;
   private activityPollTimer: NodeJS.Timeout | null = null;
   private lastTickMs = Date.now();
-  private triggeredAtMs = 0;
   private nudgeActive = false;
   private interactionPaused = false;
   private openedByNudge = false;
   private breakActive = false;
+  private activeTarget: "main" | "mini" = "mini";
+  private lastPayload: IdleNudgePayload = {
+    active: false,
+    durationMs: 0,
+    idleMinutes: 0,
+  };
   private host: IdleNudgeHost;
 
   constructor(host: IdleNudgeHost) {
@@ -96,6 +107,14 @@ export class IdleNudgeManager {
     return this.nudgeActive;
   }
 
+  getActiveTarget(): "main" | "mini" {
+    return this.activeTarget;
+  }
+
+  getCurrentPayload(): IdleNudgePayload {
+    return this.lastPayload;
+  }
+
   start(): void {
     this.stop();
     this.lastTickMs = Date.now();
@@ -110,26 +129,30 @@ export class IdleNudgeManager {
       this.tickTimer = null;
     }
     this.clearNudgeTimers();
+    this.activeTracker.deactivate();
     this.interactionPaused = false;
     this.nudgeActive = false;
     this.openedByNudge = false;
+    this.lastPayload = { active: false, durationMs: 0, idleMinutes: 0 };
+  }
+
+  private clearActiveNudgeState(hideMini: boolean): void {
+    this.clearNudgeTimers();
+    this.activeTracker.deactivate();
+    this.interactionPaused = false;
+    this.nudgeActive = false;
+    this.lastPayload = { active: false, durationMs: 0, idleMinutes: 0 };
+    this.host.sendNudgePayload(this.lastPayload);
+    if (hideMini) {
+      this.openedByNudge = false;
+      this.host.hideNudgeMiniWindow();
+    }
   }
 
   onBreakStateChanged(active: boolean): void {
     this.breakActive = Boolean(active);
     if (this.breakActive && this.nudgeActive) {
-      this.clearNudgeTimers();
-      this.interactionPaused = false;
-      this.nudgeActive = false;
-      this.host.sendNudgePayload({
-        active: false,
-        durationMs: 0,
-        idleMinutes: 0,
-      });
-      if (this.openedByNudge) {
-        this.openedByNudge = false;
-        this.host.hideNudgeMiniWindow();
-      }
+      this.clearActiveNudgeState(this.openedByNudge);
     }
   }
 
@@ -137,82 +160,84 @@ export class IdleNudgeManager {
     if (status === "running") {
       this.machine.onTimerStarted();
       if (this.nudgeActive) {
-        this.clearNudgeTimers();
-        this.interactionPaused = false;
-        this.nudgeActive = false;
-        this.host.sendNudgePayload({
-          active: false,
-          durationMs: 0,
-          idleMinutes: 0,
-        });
-        if (this.openedByNudge) {
-          this.openedByNudge = false;
-          this.host.hideNudgeMiniWindow();
-        }
+        this.clearActiveNudgeState(this.openedByNudge);
       }
     }
   }
 
   private clearNudgeTimers(): void {
-    if (this.autoHideTimer) {
-      clearTimeout(this.autoHideTimer);
-      this.autoHideTimer = null;
-    }
     if (this.activityPollTimer) {
       clearInterval(this.activityPollTimer);
       this.activityPollTimer = null;
     }
   }
 
+  private isPointerOverActiveSurface(): boolean {
+    if (this.activeTarget === "main") {
+      return Boolean(this.host.isPointerOverMainNudge?.());
+    }
+    return this.host.isCursorOverMiniWindow();
+  }
+
   private scheduleActiveDismissWatchers(): void {
     this.clearNudgeTimers();
     if (!this.nudgeActive || this.interactionPaused) return;
 
-    this.autoHideTimer = setTimeout(() => {
-      this.autoHideTimer = null;
-      if (!this.nudgeActive || this.interactionPaused) return;
-      this.clearNudgeTimers();
-      this.nudgeActive = false;
-      this.host.sendNudgePayload({
-        active: false,
-        durationMs: 0,
-        idleMinutes: 0,
-      });
-      if (this.openedByNudge) {
-        this.openedByNudge = false;
-        this.host.hideNudgeMiniWindow();
-      }
-    }, BLINK_DURATION_MS);
-
     this.activityPollTimer = setInterval(() => {
       if (!this.nudgeActive || this.interactionPaused) return;
-      if (Date.now() - this.triggeredAtMs < ACTIVITY_GRACE_MS) return;
 
-      let systemIdleSec = 999;
+      let systemIdleSeconds = 999;
       try {
-        systemIdleSec = powerMonitor.getSystemIdleTime();
+        systemIdleSeconds = powerMonitor.getSystemIdleTime();
       } catch {
-        systemIdleSec = 999;
+        systemIdleSeconds = 999;
       }
 
-      if (systemIdleSec === 0 && !this.host.isCursorOverMiniWindow()) {
+      if (
+        this.activeTracker.evaluateOutsideActivity({
+          nowMs: Date.now(),
+          systemIdleSeconds,
+          isPointerOverNudge: this.isPointerOverActiveSurface(),
+          interactionPaused: this.interactionPaused,
+        })
+      ) {
         this.dismiss("ignored");
       }
     }, ACTIVITY_POLL_MS);
   }
 
-  private async triggerBlink(idleMinutes: number): Promise<void> {
+  private async triggerBlink(
+    idleMinutes: number,
+    preferMainWindow = false,
+  ): Promise<void> {
     this.clearNudgeTimers();
     this.interactionPaused = false;
     this.nudgeActive = true;
-    this.triggeredAtMs = Date.now();
-    const payload: IdleNudgePayload = {
+
+    const initialPayload: IdleNudgePayload = {
       active: true,
-      durationMs: BLINK_DURATION_MS,
+      durationMs: 0,
       idleMinutes,
     };
 
-    await this.host.showNudgeMiniWindow(payload);
+    const target = await this.host.showNudgeSurface(
+      initialPayload,
+      preferMainWindow,
+    );
+    if (!this.nudgeActive) return;
+
+    const shownAtMs = Date.now();
+    this.activeTarget = target;
+    this.activeTracker.activate(shownAtMs);
+    this.lastPayload = {
+      active: true,
+      durationMs: 0,
+      idleMinutes,
+      target,
+      activatedAtMs: shownAtMs,
+    };
+    this.host.sendNudgePayload(this.lastPayload);
+
     if (this.nudgeActive && !this.interactionPaused) {
       this.scheduleActiveDismissWatchers();
     }
@@ -226,30 +251,20 @@ export class IdleNudgeManager {
       return;
     }
     if (this.nudgeActive) {
-      this.triggeredAtMs = Date.now();
+      this.activeTracker.refreshGrace(Date.now());
       this.scheduleActiveDismissWatchers();
     }
   }
 
   async testBlinkNow(): Promise<void> {
     const mins = Math.max(1, this.machine.getConfig().firstMinutes);
-    await this.triggerBlink(mins);
+    await this.triggerBlink(mins, this.host.isMainWindowVisibleActive());
   }
 
   dismiss(reason: IdleNudgeDismissReason = "acknowledged"): void {
-    this.clearNudgeTimers();
-    this.interactionPaused = false;
-    this.nudgeActive = false;
     this.machine.onDismiss(reason);
-    this.host.sendNudgePayload({
-      active: false,
-      durationMs: 0,
-      idleMinutes: 0,
-    });
-    if (this.openedByNudge) {
-      this.openedByNudge = false;
-      this.host.hideNudgeMiniWindow();
-    }
+    const shouldHideMini = this.openedByNudge;
+    this.clearActiveNudgeState(shouldHideMini);
   }
 
   snooze(minutes: number = 60): { snoozedUntilMs: number } {
@@ -257,22 +272,12 @@ export class IdleNudgeManager {
       MAX_SNOOZE_MINUTES,
       Math.max(1, Math.round(Number.isFinite(minutes) ? minutes : 60)),
     );
-    this.clearNudgeTimers();
-    this.interactionPaused = false;
-    this.nudgeActive = false;
     const snoozedUntilMs = this.machine.snooze(
       clampedMinutes * 60_000,
       Date.now(),
     );
-    this.host.sendNudgePayload({
-      active: false,
-      durationMs: 0,
-      idleMinutes: 0,
-    });
-    if (this.openedByNudge) {
-      this.openedByNudge = false;
-      this.host.hideNudgeMiniWindow();
-    }
+    const shouldHideMini = this.openedByNudge;
+    this.clearActiveNudgeState(shouldHideMini);
     return { snoozedUntilMs };
   }
 
@@ -285,6 +290,11 @@ export class IdleNudgeManager {
     const nowMs = Date.now();
     const deltaMs = Math.max(0, nowMs - this.lastTickMs);
     this.lastTickMs = nowMs;
+
+    // While a nudge is already visible & blinking persistently, do not stack or reset it.
+    if (this.nudgeActive) {
+      return;
+    }
 
     let systemIdleSeconds = 0;
     try {
@@ -303,7 +313,10 @@ export class IdleNudgeManager {
     });
 
     if (res.shouldNudge) {
-      await this.triggerBlink(res.idleMinutes);
+      await this.triggerBlink(
+        res.idleMinutes,
+        this.host.isMainWindowVisibleActive(),
+      );
     }
   }
 }

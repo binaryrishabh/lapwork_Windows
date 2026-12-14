@@ -168,10 +168,12 @@ export function advanceMicroBreakRuntime(
         cueIndex: (prev.cueIndex + 1) % MICRO_BREAK_CUES.length,
       };
     }
-    return {
-      ...prev,
-      pausedOrIdleSinceEpochMs: null,
-    };
+    return prev.pausedOrIdleSinceEpochMs === null
+      ? prev
+      : {
+          ...prev,
+          pausedOrIdleSinceEpochMs: null,
+        };
   }
 
   // Check if postponed (+5m) is active

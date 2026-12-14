@@ -185,6 +185,17 @@ export interface MiniNudgeStatePayload {
   active: boolean;
   durationMs: number;
   idleMinutes: number;
+  target?: 'main' | 'mini';
+  activatedAtMs?: number;
+}
+
+export interface MiniDockStatePayload {
+  mode: 'docked' | 'floating';
+  edge: 'left' | 'right';
+  expanded: boolean;
+  dockedY: number | null;
+  floatBounds: { x: number; y: number; width: number; height: number } | null;
+  promptActive: boolean;
 }
 
 export interface UpdateInfoPayload {
@@ -266,6 +277,16 @@ export interface ElectronAPI {
   focusMiniWindow: () => void;
   setMiniMaxSize: (width: number, height: number) => Promise<void>;
   setMiniMinSize: (width: number, height: number) => Promise<void>;
+  getMiniDockState?: () => Promise<MiniDockStatePayload>;
+  setMiniDockExpanded?: (expanded: boolean) => Promise<MiniDockStatePayload>;
+  setMiniDockWideClock?: (wide: boolean) => Promise<{ ok: boolean }>;
+  toggleMiniDockMode?: () => Promise<MiniDockStatePayload>;
+  startMiniDrag?: () => Promise<{ ok: boolean }>;
+  moveMiniDrag?: () => void;
+  endMiniDrag?: () => Promise<MiniDockStatePayload>;
+  onMiniDockState?: (
+    callback: (payload: MiniDockStatePayload) => void,
+  ) => () => void;
 
   checkForUpdates: () => Promise<{
     ok: boolean;
@@ -397,6 +418,8 @@ export interface ElectronAPI {
   appGetIdleNudgeConfig: () => Promise<IdleNudgeStatusPayload>;
   appGetIdleNudgeStatus: () => Promise<IdleNudgeLiveStatusPayload>;
   getMiniNudgeState: () => Promise<MiniNudgeStatePayload>;
+  getMainNudgeState?: () => Promise<MiniNudgeStatePayload>;
+  setMainNudgeHover?: (hovering: boolean) => Promise<{ ok: boolean }>;
   appSetIdleNudgeConfig: (
     patch: Partial<IdleNudgeConfigPayload>,
   ) => Promise<IdleNudgeStatusPayload>;
@@ -413,6 +436,9 @@ export interface ElectronAPI {
   ) => Promise<{ ok: boolean }>;
   testIdleNudgeNow: () => Promise<{ ok: boolean }>;
   onMiniNudgeState: (
+    callback: (payload: MiniNudgeStatePayload) => void,
+  ) => () => void;
+  onMainNudgeState?: (
     callback: (payload: MiniNudgeStatePayload) => void,
   ) => () => void;
 

@@ -1,5 +1,10 @@
 import { describe, expect, test } from 'bun:test';
-import { IdleNudgeStateMachine } from '../../../electron/idleNudgeState';
+import {
+  ActiveIdleNudgeTracker,
+  IDLE_NUDGE_ACTIVITY_GRACE_MS,
+  IdleNudgeStateMachine,
+  sanitizeIdleNudgeConfig,
+} from '../../../electron/idleNudgeState';
 
 describe('Smart Idle Blink Nudge State Machine', () => {
   test('1. Nudges after 5m first active-idle wait, repeats every 10m, and respects running timer reset', () => {
@@ -343,5 +348,112 @@ describe('Smart Idle Blink Nudge State Machine', () => {
         isMainWindowFocused: false,
       }).snoozed,
     ).toBe(false);
+  });
+
+  test('5. Continuous blink nudge persists indefinitely without interaction, enforces 3000ms grace, pauses on hover/snooze, and accepts 20/30m repeats', () => {
+    expect(IDLE_NUDGE_ACTIVITY_GRACE_MS).toBe(3000);
+
+    // sanitizeIdleNudgeConfig preserves Settings options 5, 10, 15, 20, 30
+    expect(sanitizeIdleNudgeConfig({ repeatMinutes: 20 }).repeatMinutes).toBe(20);
+    expect(sanitizeIdleNudgeConfig({ repeatMinutes: 30 }).repeatMinutes).toBe(30);
+
+    const tracker = new ActiveIdleNudgeTracker();
+    const sm = new IdleNudgeStateMachine({
+      enabled: true,
+      firstMinutes: 5,
+      repeatMinutes: 20,
+    });
+
+    const shownAt = 2_000_000_000_000;
+    tracker.activate(shownAt);
+
+    // Case A: User does nothing (neither taps nudge nor interacts outside) -> stays active/blinking indefinitely
+    expect(
+      tracker.evaluateOutsideActivity({
+        nowMs: shownAt + 12_000,
+        systemIdleSeconds: 12,
+        isPointerOverNudge: false,
+        interactionPaused: false,
+      }),
+    ).toBe(false);
+    expect(
+      tracker.evaluateOutsideActivity({
+        nowMs: shownAt + 95_000,
+        systemIdleSeconds: 95,
+        isPointerOverNudge: false,
+        interactionPaused: false,
+      }),
+    ).toBe(false);
+    expect(tracker.isActive()).toBe(true);
+
+    // Premature outside activity inside <3000ms post-appear grace does NOT dismiss
+    expect(
+      tracker.evaluateOutsideActivity({
+        nowMs: shownAt + 2999,
+        systemIdleSeconds: 0,
+        isPointerOverNudge: false,
+        interactionPaused: false,
+      }),
+    ).toBe(false);
+
+    // Hovering pointer or Snooze/Custom Snooze blocks outside dismissal past 3000ms (Case D)
+    expect(
+      tracker.evaluateOutsideActivity({
+        nowMs: shownAt + 6000,
+        systemIdleSeconds: 0,
+        isPointerOverNudge: true,
+        interactionPaused: false,
+      }),
+    ).toBe(false);
+    expect(
+      tracker.evaluateOutsideActivity({
+        nowMs: shownAt + 6000,
+        systemIdleSeconds: 0,
+        isPointerOverNudge: false,
+        interactionPaused: true,
+      }),
+    ).toBe(false);
+
+    // Cancelling Snooze refreshes the 3000ms grace window cleanly
+    tracker.refreshGrace(shownAt + 7000);
+    expect(
+      tracker.evaluateOutsideActivity({
+        nowMs: shownAt + 9500,
+        systemIdleSeconds: 0,
+        isPointerOverNudge: false,
+        interactionPaused: false,
+      }),
+    ).toBe(false);
+
+    // Case B: Genuine outside activity >= 3000ms while not hovering/snoozing triggers 'ignored' -> 3m repeat
+    expect(
+      tracker.evaluateOutsideActivity({
+        nowMs: shownAt + 10_000,
+        systemIdleSeconds: 0,
+        isPointerOverNudge: false,
+        interactionPaused: false,
+      }),
+    ).toBe(true);
+    tracker.deactivate();
+    sm.onDismiss('ignored');
+    expect(
+      sm.getDiagnostics({
+        timerStatus: 'idle',
+        systemIdleSeconds: 2,
+        isMainWindowFocused: false,
+        nowMs: shownAt + 10_000,
+      }).nextNudgeInSeconds,
+    ).toBe(180);
+
+    // Case C: Direct click/tap acknowledges -> schedules configured 20m repeat (1200s)
+    sm.onDismiss('acknowledged');
+    expect(
+      sm.getDiagnostics({
+        timerStatus: 'idle',
+        systemIdleSeconds: 2,
+        isMainWindowFocused: false,
+        nowMs: shownAt + 10_000,
+      }).nextNudgeInSeconds,
+    ).toBe(1200);
   });
 });

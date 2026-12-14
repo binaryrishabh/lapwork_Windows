@@ -41,7 +41,9 @@ import {
   buildStandbyWakeGrammar,
   classifyStandbyWakeUtterance,
   getStandbyWakeRecognizerDebugInfo,
+  isWakeGateCircuitTripped,
   releaseStandbyWakeRecognizer,
+  resetWakeGateCircuitBreaker,
   setStandbyWakeModelLoaderForTest,
   STANDBY_WAKE_GATE_TIMEOUT_MS,
   transcribeStandbyWakeGateWithVosk,
@@ -2928,6 +2930,7 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
     } finally {
       releaseStandbyWakeRecognizer();
       setStandbyWakeModelLoaderForTest(null);
+      resetWakeGateCircuitBreaker();
     }
 
     // 3. One-shot "timer [unk]" word timing vs bare "timer"
@@ -3092,5 +3095,185 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
     expect(muteCleared).toBe(true);
     expect(aliveCalled).toBe(true);
     expect(aliveRes.resumedAudio).toBe(true);
+  });
+
+  test('v3.8.1 freeze prevention: Silero ONNX tensor disposal + single-flight busy-drop, and Vosk wake gate 3-in-5m circuit breaker + worker termination', async () => {
+    // 1. SileroVadEngine disposes inputTensor, outputs.output, and superseded stateN on every frame + drops busy overlapping frames
+    const engine = new SileroVadEngine();
+    const disposedIds: string[] = [];
+    const makeTensor = (id: string, val = 0.05) => ({
+      data: new Float32Array([val]),
+      dispose: () => {
+        disposedIds.push(id);
+      },
+    });
+
+    let frameRunCount = 0;
+    let resolveSlowRun!: () => void;
+    let slowRunStarted = false;
+    let useSlowRun = false;
+
+    (engine as any).running = true;
+    (engine as any).srTensor = makeTensor('sr');
+    (engine as any).vadState = makeTensor('state-0');
+    (engine as any).session = {
+      run: async ({ input }: any) => {
+        frameRunCount += 1;
+        // Wrap input dispose to verify inputTensor itself is disposed inside finally
+        const origDispose = input?.dispose?.bind(input);
+        if (input && typeof origDispose === 'function') {
+          input.dispose = () => {
+            disposedIds.push(`input-${frameRunCount}`);
+            origDispose();
+          };
+        }
+        if (useSlowRun) {
+          slowRunStarted = true;
+          await new Promise<void>((resolve) => {
+            resolveSlowRun = resolve;
+          });
+        }
+        const n = frameRunCount;
+        return {
+          output: makeTensor(`output-${n}`, 0.1),
+          stateN: makeTensor(`state-${n}`),
+        };
+      },
+    };
+
+    try {
+      await (engine as any).processFrame(new Float32Array(512));
+      await (engine as any).processFrame(new Float32Array(512));
+
+      // First frame should dispose state-0, input-1, output-1; second frame should dispose state-1, input-2, output-2
+      expect(disposedIds).toContain('state-0');
+      expect(disposedIds).toContain('output-1');
+      expect(disposedIds).toContain('state-1');
+      expect(disposedIds).toContain('output-2');
+
+      // Single-flight busy-drop guard inside enqueueSamples
+      useSlowRun = true;
+      (engine as any).enqueueSamples(new Float32Array(512));
+      expect(engine.getDebugStats().inferenceInFlight).toBe(true);
+      (engine as any).enqueueSamples(new Float32Array(512));
+      (engine as any).enqueueSamples(new Float32Array(512));
+      expect(engine.getDebugStats().droppedBusyFrames).toBe(2);
+
+      // Finish slow frame & stop clean
+      while (!slowRunStarted) {
+        await new Promise((r) => setTimeout(r, 2));
+      }
+      resolveSlowRun();
+      await (engine as any).activeRunPromise;
+      expect(engine.getDebugStats().inferenceInFlight).toBe(false);
+    } finally {
+      (engine as any).running = false;
+      (engine as any).session = null;
+      (engine as any).disposeVadTensors();
+    }
+
+    // 2. Vosk Standby Wake Gate trips circuit breaker on 3 failures in 5m and forcibly terminates worker
+    resetWakeGateCircuitBreaker();
+    let workerTerminated = 0;
+    let modelTerminated = 0;
+    const listeners = new Map<string, Array<(ev?: any) => void>>();
+
+    class HangingRecognizer extends EventTarget {
+      setWords(_v: boolean) {}
+      acceptWaveformFloat(_pcm: Float32Array, _sr: number) {}
+      retrieveFinalResult() {}
+      remove() {}
+    }
+
+    const fakeModel = {
+      KaldiRecognizer: HangingRecognizer,
+      worker: {
+        terminate: () => {
+          workerTerminated += 1;
+        },
+      },
+      terminate: () => {
+        modelTerminated += 1;
+      },
+      on: (event: string, cb: (ev?: any) => void) => {
+        const arr = listeners.get(event) || [];
+        arr.push(cb);
+        listeners.set(event, arr);
+      },
+    } as any;
+
+    setStandbyWakeModelLoaderForTest(async () => fakeModel);
+    const pcm = new Float32Array(8000);
+    const grammarJson = buildStandbyWakeGrammar('timer');
+    let fakeNow = 1_750_000_000_000;
+
+    try {
+      // Failure 1 (first timeout -> soft timedOut)
+      const f1 = await transcribeStandbyWakeGateWithVosk(
+        'http://127.0.0.1/mock.tar.gz',
+        pcm,
+        grammarJson,
+        25,
+        () => fakeNow,
+      );
+      expect(f1.timedOut).toBe(true);
+      expect(isWakeGateCircuitTripped()).toBe(false);
+
+      // Failure 2 (second timeout -> rejects timed out twice, not yet 3rd strike)
+      fakeNow += 1000;
+      let err2 = '';
+      try {
+        await transcribeStandbyWakeGateWithVosk(
+          'http://127.0.0.1/mock.tar.gz',
+          pcm,
+          grammarJson,
+          25,
+          () => fakeNow,
+        );
+      } catch (err) {
+        err2 = err instanceof Error ? err.message : String(err);
+      }
+      expect(err2).toMatch(/timed out twice/i);
+      expect(isWakeGateCircuitTripped()).toBe(false);
+
+      // Failure 3 within 5 minutes -> trips circuit breaker & terminates WASM worker
+      fakeNow += 1000;
+      let err3 = '';
+      try {
+        await transcribeStandbyWakeGateWithVosk(
+          'http://127.0.0.1/mock.tar.gz',
+          pcm,
+          grammarJson,
+          25,
+          () => fakeNow,
+        );
+      } catch (err) {
+        err3 = err instanceof Error ? err.message : String(err);
+      }
+      expect(err3).toMatch(/circuit breaker tripped/i);
+      expect(isWakeGateCircuitTripped()).toBe(true);
+      expect(modelTerminated).toBeGreaterThanOrEqual(1);
+      expect(workerTerminated).toBeGreaterThanOrEqual(1);
+
+      // While tripped, calls fail immediately without spawning worker/recognizer
+      let errOpen = '';
+      try {
+        await transcribeStandbyWakeGateWithVosk(
+          'http://127.0.0.1/mock.tar.gz',
+          pcm,
+          grammarJson,
+          25,
+          () => fakeNow,
+        );
+      } catch (err) {
+        errOpen = err instanceof Error ? err.message : String(err);
+      }
+      expect(errOpen).toMatch(/circuit breaker is open/i);
+      expect(getStandbyWakeRecognizerDebugInfo(fakeNow).circuitTripped).toBe(true);
+    } finally {
+      resetWakeGateCircuitBreaker();
+      releaseStandbyWakeRecognizer();
+      setStandbyWakeModelLoaderForTest(null);
+    }
   });
 });

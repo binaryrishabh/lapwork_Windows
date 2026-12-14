@@ -3,6 +3,7 @@ import { getSubjectMeta } from '../utils/subjects';
 import { formatMmSs, computePomodoroDisplay } from '../utils/pomodoro';
 import { splitInkClock, splitInkClockSeconds } from '../utils/inkClock';
 import type {
+  MiniDockStatePayload,
   MiniNudgeStatePayload,
   TimerSnapshotPayload,
 } from '../types/global';
@@ -13,6 +14,7 @@ import {
   IconMinus,
   IconPause,
   IconPlay,
+  IconPushPin,
   IconX,
 } from './icons';
 
@@ -63,13 +65,56 @@ function MiniStopwatch() {
     null,
   );
   const [snoozeOpen, setSnoozeOpen] = useState(false);
+  const [dockState, setDockState] = useState<MiniDockStatePayload>({
+    mode: 'docked',
+    edge: 'right',
+    expanded: false,
+    dockedY: null,
+    floatBounds: null,
+    promptActive: false,
+  });
 
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
   const nudgeActiveRef = useRef(false);
   nudgeActiveRef.current = Boolean(nudgeState?.active);
+  const microBreakActiveRef = useRef(false);
+  microBreakActiveRef.current = Boolean(snapshot.microBreak);
   const snoozeOpenRef = useRef(false);
   snoozeOpenRef.current = snoozeOpen;
+  const dockModeRef = useRef<'docked' | 'floating'>(dockState.mode);
+  dockModeRef.current = dockState.mode;
+  const dockExpandedRef = useRef(dockState.expanded);
+  dockExpandedRef.current = dockState.expanded;
+  const hoveredRef = useRef(false);
+  const draggingRef = useRef(false);
+  const lastRenderedSecRef = useRef<number | null>(null);
+  const hoverExpandTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const leaveRetractTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const blurRetractTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pointerCleanupRef = useRef<(() => void) | null>(null);
+
+  const clearDockTimers = () => {
+    if (hoverExpandTimerRef.current !== null) {
+      clearTimeout(hoverExpandTimerRef.current);
+      hoverExpandTimerRef.current = null;
+    }
+    if (leaveRetractTimerRef.current !== null) {
+      clearTimeout(leaveRetractTimerRef.current);
+      leaveRetractTimerRef.current = null;
+    }
+    if (blurRetractTimerRef.current !== null) {
+      clearTimeout(blurRetractTimerRef.current);
+      blurRetractTimerRef.current = null;
+    }
+  };
+
+  const canAutoRetract = () =>
+    dockModeRef.current === 'docked' &&
+    !draggingRef.current &&
+    !nudgeActiveRef.current &&
+    !microBreakActiveRef.current &&
+    !snoozeOpenRef.current;
 
   useEffect(() => {
     const syncTheme = () => {
@@ -138,9 +183,11 @@ function MiniStopwatch() {
       setSnapshot(next);
       if (next.onBreak) {
         const rem = next.breakRemainingSec || 0;
+        lastRenderedSecRef.current = rem;
         setBreakRemainingSecLive(rem);
         setDisplayMs(Math.max(0, rem * 1000));
       } else {
+        lastRenderedSecRef.current = Math.floor(next.elapsedMs / 1000);
         setDisplayMs(next.elapsedMs);
       }
     });
@@ -156,6 +203,22 @@ function MiniStopwatch() {
           setVoiceListening(ev.status === 'listening');
         } else if (ev.type === 'error') {
           setVoiceListening(false);
+        }
+      });
+    }
+
+    let unsubDock: (() => void) | undefined;
+    if (api.onMiniDockState) {
+      unsubDock = api.onMiniDockState((nextDock) => {
+        if (nextDock) {
+          setDockState(nextDock);
+        }
+      });
+    }
+    if (api.getMiniDockState) {
+      void api.getMiniDockState().then((initialDock) => {
+        if (initialDock) {
+          setDockState(initialDock);
         }
       });
     }
@@ -179,53 +242,87 @@ function MiniStopwatch() {
       });
     }
 
+    const handleBlur = () => {
+      if (!canAutoRetract() || hoveredRef.current) return;
+      if (hoverExpandTimerRef.current !== null) {
+        clearTimeout(hoverExpandTimerRef.current);
+        hoverExpandTimerRef.current = null;
+      }
+      if (blurRetractTimerRef.current !== null) {
+        clearTimeout(blurRetractTimerRef.current);
+      }
+      blurRetractTimerRef.current = setTimeout(() => {
+        blurRetractTimerRef.current = null;
+        if (canAutoRetract() && !hoveredRef.current) {
+          void api.setMiniDockExpanded?.(false);
+        }
+      }, 500);
+    };
+
+    const handleFocus = () => {
+      if (blurRetractTimerRef.current !== null) {
+        clearTimeout(blurRetractTimerRef.current);
+        blurRetractTimerRef.current = null;
+      }
+    };
+
+    api.onWindowBlur?.(handleBlur);
+    api.onWindowFocus?.(handleFocus);
+
     return () => {
+      clearDockTimers();
+      pointerCleanupRef.current?.();
       window.removeEventListener('storage', syncTheme);
       window.removeEventListener('focus', syncTheme);
       api.removeStopwatchStateListener();
       api.removeVoiceEventListener?.();
+      api.removeWindowBlurListener?.();
+      api.removeWindowFocusListener?.();
+      unsubDock?.();
       unsubNudge?.();
     };
   }, []);
 
-  // Smooth rAF interpolation between 250ms main-window snapshots
+  // Whole-second ticker (updates React state only when displayed second changes)
   useEffect(() => {
     if (snapshot.onBreak) {
       const baseSec = snapshot.breakRemainingSec || 0;
+      lastRenderedSecRef.current = baseSec;
       setBreakRemainingSecLive(baseSec);
       if (snapshot.status !== 'running') {
         setDisplayMs(Math.max(0, baseSec * 1000));
         return;
       }
-      let rafId = 0;
-      const tick = () => {
+      const id = setInterval(() => {
         const snap = snapshotRef.current;
         const elapsedDeltaSec = Math.floor(
           Math.max(0, Date.now() - (snap.receivedAt || Date.now())) / 1000,
         );
         const rem = (snap.breakRemainingSec || 0) - elapsedDeltaSec;
+        if (lastRenderedSecRef.current === rem) return;
+        lastRenderedSecRef.current = rem;
         setBreakRemainingSecLive(rem);
         setDisplayMs(Math.max(0, rem * 1000));
-        rafId = requestAnimationFrame(tick);
-      };
-      rafId = requestAnimationFrame(tick);
-      return () => cancelAnimationFrame(rafId);
+      }, 250);
+      return () => clearInterval(id);
     }
 
     if (snapshot.status !== 'running') {
+      lastRenderedSecRef.current = Math.floor(snapshot.elapsedMs / 1000);
       setDisplayMs(snapshot.elapsedMs);
       return;
     }
 
-    let rafId = 0;
-    const tick = () => {
+    const id = setInterval(() => {
       const snap = snapshotRef.current;
       const delta = Math.max(0, Date.now() - (snap.receivedAt || Date.now()));
-      setDisplayMs(snap.elapsedMs + delta);
-      rafId = requestAnimationFrame(tick);
-    };
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
+      const nextMs = snap.elapsedMs + delta;
+      const wholeSec = Math.floor(nextMs / 1000);
+      if (lastRenderedSecRef.current === wholeSec) return;
+      lastRenderedSecRef.current = wholeSec;
+      setDisplayMs(nextMs);
+    }, 250);
+    return () => clearInterval(id);
   }, [
     snapshot.status,
     snapshot.elapsedMs,
@@ -236,18 +333,20 @@ function MiniStopwatch() {
 
   const hasPromptBanner = Boolean(nudgeState?.active || snapshot.microBreak);
 
-  // Expand/shrink Mini height smoothly above or below for Idle Nudge / Micro-Break
+  // Expand/shrink Mini height smoothly for Idle Nudge / Micro-Break
   useEffect(() => {
     const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
     if (!api) return;
     if (snoozeOpen && nudgeState?.active) {
-      void api.resizeMiniForPrompt?.(true, 100);
-    } else if (hasPromptBanner) {
-      void api.resizeMiniForPrompt?.(true, 80);
+      void api.resizeMiniForPrompt?.(true, 112);
+    } else if (nudgeState?.active) {
+      void api.resizeMiniForPrompt?.(true, 96);
+    } else if (snapshot.microBreak) {
+      void api.resizeMiniForPrompt?.(true, 88);
     } else {
       void api.resizeMiniForPrompt?.(false, 80);
     }
-  }, [hasPromptBanner, snoozeOpen, nudgeState?.active]);
+  }, [hasPromptBanner, snoozeOpen, nudgeState?.active, snapshot.microBreak]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -392,12 +491,165 @@ function MiniStopwatch() {
     .filter(Boolean)
     .join(' · ');
 
+  const isWideClock = clockParts.main.length > 5 || Boolean(clockParts.prefix);
+
+  useEffect(() => {
+    void window.electronAPI?.setMiniDockWideClock?.(isWideClock);
+  }, [isWideClock]);
+
+  const isCollapsedEdgeStrip =
+    dockState.mode === 'docked' && !dockState.expanded && !hasPromptBanner;
+
+  const handleRootMouseEnter = () => {
+    hoveredRef.current = true;
+    if (leaveRetractTimerRef.current !== null) {
+      clearTimeout(leaveRetractTimerRef.current);
+      leaveRetractTimerRef.current = null;
+    }
+    if (blurRetractTimerRef.current !== null) {
+      clearTimeout(blurRetractTimerRef.current);
+      blurRetractTimerRef.current = null;
+    }
+    if (dockModeRef.current === 'docked' && !dockExpandedRef.current) {
+      if (hoverExpandTimerRef.current !== null) {
+        clearTimeout(hoverExpandTimerRef.current);
+      }
+      hoverExpandTimerRef.current = setTimeout(() => {
+        hoverExpandTimerRef.current = null;
+        if (hoveredRef.current && dockModeRef.current === 'docked') {
+          void window.electronAPI?.setMiniDockExpanded?.(true);
+        }
+      }, 100);
+    }
+  };
+
+  const handleRootMouseLeave = () => {
+    hoveredRef.current = false;
+    if (hoverExpandTimerRef.current !== null) {
+      clearTimeout(hoverExpandTimerRef.current);
+      hoverExpandTimerRef.current = null;
+    }
+    if (!canAutoRetract()) return;
+    if (leaveRetractTimerRef.current !== null) {
+      clearTimeout(leaveRetractTimerRef.current);
+    }
+    leaveRetractTimerRef.current = setTimeout(() => {
+      leaveRetractTimerRef.current = null;
+      if (!hoveredRef.current && canAutoRetract()) {
+        void window.electronAPI?.setMiniDockExpanded?.(false);
+      }
+    }, 1200);
+  };
+
+  const handleRootPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    if (
+      e.target instanceof Element &&
+      e.target.closest('button, input, form, a, select, textarea, .mini-no-drag')
+    ) {
+      return;
+    }
+    pointerCleanupRef.current?.();
+    const api = window.electronAPI;
+    if (!api) return;
+
+    const startScreenX = e.screenX;
+    const startScreenY = e.screenY;
+    let startedDrag = false;
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
+      if (pointerCleanupRef.current === cleanup) {
+        pointerCleanupRef.current = null;
+      }
+    };
+
+    const onPointerMove = (ev: PointerEvent) => {
+      const dist = Math.hypot(ev.screenX - startScreenX, ev.screenY - startScreenY);
+      if (!startedDrag && dist >= 5) {
+        startedDrag = true;
+        draggingRef.current = true;
+        clearDockTimers();
+        void api.startMiniDrag?.();
+      }
+      if (startedDrag) {
+        api.moveMiniDrag?.();
+      }
+    };
+
+    const finishPointer = (isCancel: boolean) => {
+      cleanup();
+      if (startedDrag) {
+        draggingRef.current = false;
+        void api.endMiniDrag?.();
+        return;
+      }
+      if (!isCancel) {
+        void api.restoreMainWindow?.();
+      }
+    };
+
+    const onPointerUp = () => finishPointer(false);
+    const onPointerCancel = () => finishPointer(true);
+
+    pointerCleanupRef.current = cleanup;
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerCancel);
+  };
+
   return (
-    <div className="mini-shell">
-      {/* Top Optional Prompt Area (+80px above when active) */}
-      {nudgeState?.active ? (
-        <IdleNudgePrompt
-          variant="mini"
+    <div
+      className="mini-window-root"
+      onMouseEnter={handleRootMouseEnter}
+      onMouseLeave={handleRootMouseLeave}
+      onPointerDown={handleRootPointerDown}
+    >
+      {isCollapsedEdgeStrip ? (
+        <div
+          className={`mini-edge-strip edge-${dockState.edge}`}
+          role="button"
+          tabIndex={0}
+          title="Hover to expand controls · Click to open full window · Drag to move"
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              void window.electronAPI?.restoreMainWindow?.();
+            }
+          }}
+        >
+          <span className="mini-edge-bar" aria-hidden="true" />
+          <span className="mini-edge-dot" aria-hidden="true" />
+          <span
+            className={`mini-edge-clock num ${
+              docState === 'ready'
+                ? 'is-muted'
+                : docState === 'overtime'
+                  ? 'is-overtime'
+                  : snapshot.onBreak
+                    ? 'is-break'
+                    : ''
+            }`}
+          >
+            {clockParts.prefix}
+            {clockParts.main}
+            <span className="secs">{clockParts.secs}</span>
+          </span>
+          {isVoiceAwake && (
+            <span
+              className="mini-edge-awake-dot"
+              title="Voice awake"
+              aria-label="Voice awake"
+            />
+          )}
+        </div>
+      ) : (
+        <div className={`mini-shell mode-${dockState.mode} edge-${dockState.edge}`}>
+          {/* Top Optional Prompt Area (+88-112px above when active) */}
+          {nudgeState?.active ? (
+            <IdleNudgePrompt
+              variant="mini"
           idleMinutes={nudgeState.idleMinutes}
           onStartStudy={() => {
             void window.electronAPI?.dismissIdleNudge?.('acknowledged');
@@ -503,6 +755,23 @@ function MiniStopwatch() {
         </div>
 
         <div className="mini-window-controls mini-no-drag">
+          <button
+            type="button"
+            className={`mini-icon-btn ${dockState.mode === 'floating' ? 'is-pinned' : ''}`}
+            title={
+              dockState.mode === 'floating'
+                ? 'Dock to screen edge'
+                : 'Undock & resize floating mini window'
+            }
+            aria-label={
+              dockState.mode === 'floating'
+                ? 'Dock mini window to edge'
+                : 'Pin as resizable floating window'
+            }
+            onClick={() => void window.electronAPI?.toggleMiniDockMode?.()}
+          >
+            <IconPushPin size={13} active={dockState.mode === 'floating'} />
+          </button>
           <button
             type="button"
             className="mini-icon-btn"
@@ -671,6 +940,8 @@ function MiniStopwatch() {
             className="mini-progress-edge-fill"
             style={{ width: `${Math.round(progressFraction * 100)}%` }}
           />
+        </div>
+      )}
         </div>
       )}
     </div>

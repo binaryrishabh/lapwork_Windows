@@ -1,7 +1,7 @@
 /* ==========================================================================
-   LAPWORK v3.8 — MINI WINDOW (328 × 132) INK & RULE
+   LAPWORK v3.8.1 — EDGE-DOCKED & FLOATING MINI WINDOW (INK & RULE)
    Flat --surface canvas, 1px --line border, zero transparent cutout,
-   zero hex colours, zero uppercase, zero animations.
+   zero hex colours, zero uppercase, calm nudge blink on idle alerts.
    ========================================================================== */
 
 *, *::before, *::after {
@@ -31,23 +31,119 @@ b, strong {
   font-optical-sizing: auto;
 }
 
+.mini-window-root {
+  width: 100%;
+  height: 100%;
+}
+
+.mini-edge-strip {
+  width: 100%;
+  height: 100%;
+  background: var(--surface);
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 10px;
+  cursor: pointer;
+}
+
+.mini-edge-strip.edge-right {
+  border-top: 1px solid var(--line-strong);
+  border-bottom: 1px solid var(--line-strong);
+  border-left: 1px solid var(--line-strong);
+  border-right: none;
+  padding-left: 12px;
+}
+
+.mini-edge-strip.edge-left {
+  border-top: 1px solid var(--line-strong);
+  border-bottom: 1px solid var(--line-strong);
+  border-right: 1px solid var(--line-strong);
+  border-left: none;
+  padding-right: 12px;
+}
+
+.mini-edge-bar {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--state);
+}
+
+.mini-edge-strip.edge-right .mini-edge-bar {
+  left: 0;
+}
+
+.mini-edge-strip.edge-left .mini-edge-bar {
+  right: 0;
+}
+
+.mini-edge-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--state);
+  flex-shrink: 0;
+}
+
+.mini-edge-clock {
+  font-family: var(--font-serif);
+  font-size: 16px;
+  font-weight: 400;
+  line-height: 1;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.mini-edge-clock.is-muted {
+  color: var(--ink-3);
+}
+
+.mini-edge-clock.is-overtime {
+  color: var(--overtime);
+}
+
+.mini-edge-clock.is-break {
+  color: var(--break);
+}
+
+.mini-edge-clock .secs {
+  color: var(--ink-3);
+}
+
+.mini-edge-awake-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--focus);
+  flex-shrink: 0;
+}
+
 .mini-shell {
   width: 100%;
   height: 100%;
   background: var(--surface);
-  border: 1px solid var(--line);
-  padding: 12px 16px 14px;
+  border: 1px solid var(--line-strong);
+  padding: clamp(6px, 4vh, 12px) clamp(10px, 4vw, 16px) clamp(8px, 4vh, 14px);
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
   position: relative;
-  -webkit-app-region: drag;
+  cursor: grab;
+}
+
+.mini-shell:active {
+  cursor: grabbing;
 }
 
 .mini-shell button,
 .mini-shell input,
 .mini-no-drag {
-  -webkit-app-region: no-drag;
+  cursor: default;
 }
 
 .mini-shell button {
@@ -97,7 +193,42 @@ b, strong {
   gap: 8px;
 }
 
-/* Row A (24px): State dot + status/voice word + Eye | Expand + Minimise */
+@keyframes lapwork-mini-nudge-blink {
+  0%, 100% {
+    border-color: var(--overtime);
+    box-shadow: inset 0 0 0 1px var(--overtime);
+  }
+  50% {
+    border-color: var(--focus);
+    box-shadow: inset 0 0 0 2px var(--focus);
+  }
+}
+
+.mini-prompt-banner.nudge-blink {
+  border: 1px solid var(--overtime);
+  border-radius: var(--r-1);
+  padding: 8px 10px;
+  margin-bottom: 6px;
+  cursor: pointer;
+  animation: lapwork-mini-nudge-blink 1.4s ease-in-out infinite !important;
+}
+
+.mini-prompt-banner.nudge-snooze-paused {
+  border: 1.5px solid var(--focus);
+  border-radius: var(--r-1);
+  padding: 8px 10px;
+  margin-bottom: 6px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mini-prompt-banner.nudge-blink {
+    animation: none !important;
+    border: 2px solid var(--overtime);
+    box-shadow: none;
+  }
+}
+
+/* Row A (24px): State dot + status/voice word + Eye | Pin + Minimise + Expand + Close */
 .mini-row-a {
   height: 24px;
   display: flex;
@@ -176,10 +307,15 @@ b, strong {
   color: var(--ink);
 }
 
-/* Row B (48px): Serif 40px/44px clock left | Play/Pause + Save/Skip right */
+.mini-icon-btn.is-pinned {
+  color: var(--focus);
+}
+
+/* Row B: Fluid serif Clock | Primary Play/Pause + Save/Skip */
 .mini-row-b {
   margin-top: 4px;
-  height: 48px;
+  min-height: 36px;
+  flex: 1;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -188,9 +324,9 @@ b, strong {
 
 .mini-clock {
   font-family: var(--font-serif);
-  font-size: 40px;
+  font-size: clamp(28px, 8vw, 40px);
   font-weight: 300;
-  line-height: 44px;
+  line-height: 1.08;
   letter-spacing: -0.01em;
   color: var(--ink);
   white-space: nowrap;
@@ -220,8 +356,8 @@ b, strong {
 }
 
 .mini-btn-primary {
-  width: 44px;
-  height: 44px;
+  width: clamp(36px, 12vw, 44px);
+  height: clamp(32px, 28vh, 44px);
   border-radius: var(--r-2);
   border: 1px solid var(--action);
   background: var(--action);
@@ -232,8 +368,8 @@ b, strong {
 }
 
 .mini-btn-outline {
-  min-width: 44px;
-  height: 44px;
+  min-width: clamp(36px, 12vw, 44px);
+  height: clamp(32px, 28vh, 44px);
   padding: 0 12px;
   border-radius: var(--r-2);
   border: 1px solid var(--line-strong);
@@ -251,8 +387,8 @@ b, strong {
 }
 
 .mini-btn-save {
-  width: 64px;
-  height: 44px;
+  width: clamp(50px, 18vw, 64px);
+  height: clamp(32px, 28vh, 44px);
   border-radius: var(--r-2);
   border: 1px solid var(--line-strong);
   background: transparent;

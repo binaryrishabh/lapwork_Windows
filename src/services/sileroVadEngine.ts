@@ -228,10 +228,28 @@ function concatFrames(frames: Float32Array[]): Float32Array {
 
 const WORKLET_CODE = `
 class LapworkVadProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.buffer = new Float32Array(512);
+    this.offset = 0;
+  }
   process(inputs) {
     const input = inputs && inputs[0] && inputs[0][0];
     if (input && input.length > 0) {
-      this.port.postMessage(new Float32Array(input));
+      let idx = 0;
+      while (idx < input.length) {
+        const space = this.buffer.length - this.offset;
+        const count = Math.min(space, input.length - idx);
+        this.buffer.set(input.subarray(idx, idx + count), this.offset);
+        this.offset += count;
+        idx += count;
+        if (this.offset >= this.buffer.length) {
+          const out = this.buffer;
+          this.buffer = new Float32Array(512);
+          this.offset = 0;
+          this.port.postMessage(out, [out.buffer]);
+        }
+      }
     }
     return true;
   }
@@ -326,7 +344,9 @@ export class SileroVadEngine {
   private lastLevelEmitMs = 0;
   private trackMutedSinceMs = 0;
   private running = false;
-  private processingQueue: Promise<void> = Promise.resolve();
+  private inferenceInFlight = false;
+  private activeRunPromise: Promise<void> | null = null;
+  private droppedBusyFrames = 0;
   private callbacks: SileroVadCallbacks | null = null;
   private currentSileroUrl = '';
 
@@ -352,6 +372,20 @@ export class SileroVadEngine {
 
   public isRunning(): boolean {
     return this.running;
+  }
+
+  public getDebugStats(): {
+    inferenceInFlight: boolean;
+    droppedBusyFrames: number;
+    hasVadState: boolean;
+    hasSrTensor: boolean;
+  } {
+    return {
+      inferenceInFlight: this.inferenceInFlight,
+      droppedBusyFrames: this.droppedBusyFrames,
+      hasVadState: Boolean(this.vadState),
+      hasSrTensor: Boolean(this.srTensor),
+    };
   }
 
   public isPlaybackMuted(): boolean {
@@ -508,22 +542,41 @@ export class SileroVadEngine {
         this.enqueueSamples(chunk16k);
       };
 
-      if (this.audioCtx.audioWorklet) {
-        const blob = new Blob([WORKLET_CODE], { type: 'application/javascript' });
-        this.workletBlobUrl = URL.createObjectURL(blob);
-        await this.audioCtx.audioWorklet.addModule(this.workletBlobUrl);
-        this.workletNode = new AudioWorkletNode(
-          this.audioCtx,
-          'lapwork-vad-processor',
-        );
-        this.workletNode.port.onmessage = (event: MessageEvent) => {
-          if (event.data instanceof Float32Array) {
-            handleChunk(event.data);
+      let workletAttached = false;
+      if (this.audioCtx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+        try {
+          const blob = new Blob([WORKLET_CODE], { type: 'application/javascript' });
+          this.workletBlobUrl = URL.createObjectURL(blob);
+          await this.audioCtx.audioWorklet.addModule(this.workletBlobUrl);
+          this.workletNode = new AudioWorkletNode(
+            this.audioCtx,
+            'lapwork-vad-processor',
+          );
+          this.workletNode.port.onmessage = (event: MessageEvent) => {
+            if (event.data instanceof Float32Array) {
+              handleChunk(event.data);
+            }
+          };
+          this.micGainNode.connect(this.workletNode);
+          this.workletNode.connect(this.zeroGain);
+          workletAttached = true;
+        } catch {
+          if (this.workletBlobUrl) {
+            try {
+              URL.revokeObjectURL(this.workletBlobUrl);
+            } catch {}
+            this.workletBlobUrl = null;
           }
-        };
-        this.micGainNode.connect(this.workletNode);
-        this.workletNode.connect(this.zeroGain);
-      } else {
+          if (this.workletNode) {
+            try {
+              this.workletNode.port.onmessage = null;
+              this.workletNode.disconnect();
+            } catch {}
+            this.workletNode = null;
+          }
+        }
+      }
+      if (!workletAttached) {
         this.processorNode = this.audioCtx.createScriptProcessor(1024, 1, 1);
         this.processorNode.onaudioprocess = (ev: AudioProcessingEvent) => {
           handleChunk(new Float32Array(ev.inputBuffer.getChannelData(0)));
@@ -542,7 +595,19 @@ export class SileroVadEngine {
     }
   }
 
+  private disposeVadTensors(): void {
+    try {
+      this.vadState?.dispose?.();
+    } catch {}
+    this.vadState = null;
+    try {
+      this.srTensor?.dispose?.();
+    } catch {}
+    this.srTensor = null;
+  }
+
   private resetVadState(): void {
+    this.disposeVadTensors();
     this.vadState = new ort.Tensor(
       'float32',
       new Float32Array(2 * 1 * 128),
@@ -583,32 +648,55 @@ export class SileroVadEngine {
       this.callbacks?.onLevel?.(level);
     }
 
-    const merged = new Float32Array(
-      this.pendingSamples.length + chunk16k.length,
-    );
-    merged.set(this.pendingSamples, 0);
-    merged.set(chunk16k, this.pendingSamples.length);
-
     const completeFrames: Float32Array[] = [];
-    let offset = 0;
-    while (offset + FRAME_SAMPLES <= merged.length) {
-      completeFrames.push(merged.subarray(offset, offset + FRAME_SAMPLES));
-      offset += FRAME_SAMPLES;
+    if (this.pendingSamples.length === 0 && chunk16k.length === FRAME_SAMPLES) {
+      completeFrames.push(chunk16k);
+    } else {
+      const merged = new Float32Array(
+        this.pendingSamples.length + chunk16k.length,
+      );
+      merged.set(this.pendingSamples, 0);
+      merged.set(chunk16k, this.pendingSamples.length);
+
+      let offset = 0;
+      while (offset + FRAME_SAMPLES <= merged.length) {
+        completeFrames.push(
+          new Float32Array(merged.subarray(offset, offset + FRAME_SAMPLES)),
+        );
+        offset += FRAME_SAMPLES;
+      }
+      this.pendingSamples =
+        offset < merged.length ? new Float32Array(merged.subarray(offset)) : new Float32Array(0);
     }
-    this.pendingSamples = merged.slice(offset);
 
     if (completeFrames.length === 0) return;
 
-    this.processingQueue = this.processingQueue
-      .then(async () => {
-        for (const frame of completeFrames) {
+    // Strict single-flight busy-drop guard: never pile up ONNX inference calls on the main UI thread
+    if (this.inferenceInFlight) {
+      this.droppedBusyFrames += completeFrames.length;
+      return;
+    }
+
+    const framesToRun =
+      completeFrames.length > 2 ? completeFrames.slice(-2) : completeFrames;
+
+    this.inferenceInFlight = true;
+    const runPromise = (async () => {
+      try {
+        for (const frame of framesToRun) {
           if (!this.running) break;
           await this.processFrame(frame);
         }
-      })
-      .catch(() => {
+      } catch {
         // swallow transient closed-session frame errors during shutdown
-      });
+      } finally {
+        this.inferenceInFlight = false;
+        if (this.activeRunPromise === runPromise) {
+          this.activeRunPromise = null;
+        }
+      }
+    })();
+    this.activeRunPromise = runPromise;
   }
 
   private async processFrame(frame: Float32Array): Promise<void> {
@@ -644,20 +732,49 @@ export class SileroVadEngine {
       return;
     }
 
-    const inputTensor = new ort.Tensor('float32', frame, [1, FRAME_SAMPLES]);
-    const outputs = await this.session.run({
-      input: inputTensor,
-      state: this.vadState,
-      sr: this.srTensor,
-    });
+    const inputTensor = new ort.Tensor(
+      'float32',
+      new Float32Array(frame),
+      [1, FRAME_SAMPLES],
+    );
+    let outputs: Record<string, ort.Tensor | undefined> | null = null;
+    let prob = 0;
+    try {
+      outputs = await this.session.run({
+        input: inputTensor,
+        state: this.vadState,
+        sr: this.srTensor,
+      });
+
+      if (!this.running) return;
+
+      if (outputs.stateN) {
+        const prevState = this.vadState;
+        this.vadState = outputs.stateN;
+        if (prevState && prevState !== outputs.stateN) {
+          try {
+            prevState.dispose?.();
+          } catch {}
+        }
+      }
+      const probData = outputs.output?.data;
+      prob = probData && probData.length > 0 ? Number(probData[0]) : 0;
+    } finally {
+      try {
+        inputTensor.dispose?.();
+      } catch {}
+      if (outputs) {
+        for (const [k, tensor] of Object.entries(outputs)) {
+          if (tensor && tensor !== this.vadState && (k !== 'stateN' || !this.running)) {
+            try {
+              tensor.dispose?.();
+            } catch {}
+          }
+        }
+      }
+    }
 
     if (!this.running) return;
-
-    if (outputs.stateN) {
-      this.vadState = outputs.stateN;
-    }
-    const probData = outputs.output?.data;
-    const prob = probData && probData.length > 0 ? Number(probData[0]) : 0;
 
     const accumulateSpeechEnergy = (samples: Float32Array) => {
       for (let i = 0; i < samples.length; i++) {
@@ -770,11 +887,17 @@ export class SileroVadEngine {
     this.callbacks?.onSpeechStateChange?.(false);
     this.callbacks?.onLevel?.(0);
 
-    try {
-      await this.processingQueue;
-    } catch {
-      // ignore
+    if (this.activeRunPromise) {
+      try {
+        await this.activeRunPromise;
+      } catch {
+        // ignore
+      }
+      this.activeRunPromise = null;
     }
+    this.inferenceInFlight = false;
+    this.droppedBusyFrames = 0;
+    this.disposeVadTensors();
 
     if (this.workletNode) {
       try {
