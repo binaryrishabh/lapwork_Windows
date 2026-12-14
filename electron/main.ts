@@ -93,6 +93,7 @@ import {
   type MiniDockMode,
   type MiniDockPrefs,
 } from "./miniDockMath";
+import { WindowModeStateMachine } from "./windowModeState";
 
 let stagingSyncScheduler: StagingSyncScheduler | null = null;
 
@@ -173,11 +174,10 @@ let SQL: any = null;
 let isRunning = false;
 let currentTimerStatus: "idle" | "running" | "paused" = "idle";
 let currentOnBreak = false;
-let isMinimizingFromMini = false;
-let isMinimizingToTaskbar = false;
+const windowModeState = new WindowModeStateMachine();
 let taskbarGuardTimer: ReturnType<typeof setTimeout> | null = null;
-let wasMainWindowMaximized = false;
-let suppressMiniOnMinimize = false;
+let mainLoopWatchdog: ReturnType<typeof setInterval> | null = null;
+let lastMainLoopLagDiagnosticAt = 0;
 
 function notifyWindowVisibility(
   mode: "full" | "mini" | "taskbar" | "tray",
@@ -226,6 +226,24 @@ let mainWindowUnresponsive = false;
 let mainWindowLastUnresponsiveAt = 0;
 let rendererVoiceStateSummary = "off";
 
+function getAppMetricsSummary(): Array<{
+  pid: number;
+  type: string;
+  cpu: number;
+  workingSetMb: number;
+}> {
+  try {
+    return app.getAppMetrics().map((m) => ({
+      pid: m.pid,
+      type: m.type,
+      cpu: Math.round((m.cpu?.percentCPUUsage || 0) * 10) / 10,
+      workingSetMb: Math.round((m.memory?.workingSetSize || 0) / 1024),
+    }));
+  } catch {
+    return [];
+  }
+}
+
 export interface MiniDockStatePayload {
   mode: MiniDockMode;
   edge: MiniDockEdge;
@@ -263,7 +281,9 @@ async function writeFreezeDiagnostic(
         dockEdge: miniDockPrefs.edge,
         expanded: miniDockExpanded,
       },
+      windowMode: windowModeState.getSnapshot(),
       memInfo,
+      appMetrics: getAppMetricsSummary(),
       ...(extra ? { extra } : {}),
     };
     fs.appendFileSync(logPath, `${JSON.stringify(entry)}\n`);
@@ -540,7 +560,11 @@ function safeSend(
   ...args: any[]
 ) {
   try {
-    if (win === mainWindow && mainWindowUnresponsive) {
+    if (
+      win === mainWindow &&
+      mainWindowUnresponsive &&
+      channel !== "app:window-visibility-changed"
+    ) {
       return;
     }
     if (
@@ -1089,54 +1113,111 @@ function saveDatabase() {
   fs.renameSync(tempPath, dbPath);
 }
 
+function closeMiniWindowCleanly(): void {
+  stopMiniTopmostWatchdog();
+  miniIsDragging = false;
+  miniIsResizing = false;
+  miniDragSession = null;
+  if (miniWindow && !miniWindow.isDestroyed()) {
+    try {
+      miniWindow.close();
+    } catch {}
+  }
+}
+
+function hideMainToTray(showBalloon = false): void {
+  closeMiniWindowCleanly();
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const { seq } = windowModeState.beginHideToTray({
+    isVisible: mainWindow.isVisible(),
+    isMinimized: mainWindow.isMinimized(),
+    isMaximized: mainWindow.isMaximized(),
+  });
+  try {
+    mainWindow.hide();
+    notifyWindowVisibility("tray");
+  } finally {
+    windowModeState.endTransition(seq);
+  }
+  if (showBalloon && !shownTrayStandbyBalloon && tray) {
+    shownTrayStandbyBalloon = true;
+    try {
+      tray.displayBalloon({
+        title: "lapwork",
+        content:
+          "Lapwork is running in System Tray — say 'Timer' anytime, or right-click tray icon to Quit",
+        noSound: true,
+      });
+    } catch {}
+  }
+}
+
 function bringMainWindowToFront(win: BrowserWindow | null = mainWindow): boolean {
   if (!win || win.isDestroyed()) return false;
   miniSentToBack = false;
-  if (miniWindow && !miniWindow.isDestroyed()) {
-    stopMiniTopmostWatchdog();
-    miniWindow.close();
-  }
-  isMinimizingToTaskbar = false;
-  suppressMiniOnMinimize = false;
-  isMinimizingFromMini = false;
+  closeMiniWindowCleanly();
   if (taskbarGuardTimer !== null) {
     clearTimeout(taskbarGuardTimer);
     taskbarGuardTimer = null;
   }
-  win.setSkipTaskbar(false);
-  if (win.isMinimized()) {
-    win.restore();
-  }
-  if (!win.isVisible()) {
+  const { seq, shouldMaximize } = windowModeState.beginRestoreToFull();
+  try {
+    win.setSkipTaskbar(false);
+    if (win.isMinimized()) {
+      win.restore();
+    }
+    // Explicitly call show() even if SW_RESTORE made isVisible() true so
+    // Aura/Chromium compositor wakes cleanly from 0-1 Hz hidden/occluded throttling.
     win.show();
-  }
-  if (wasMainWindowMaximized && !win.isMaximized()) {
-    win.maximize();
-  }
-  try {
-    win.webContents.invalidate();
-  } catch {}
-  try {
-    win.setAlwaysOnTop(true, "screen-saver", 1);
-    win.moveTop();
-    app.focus({ steal: true });
-    win.focus();
-  } catch {
+    if (shouldMaximize && !win.isMaximized()) {
+      win.maximize();
+    }
     try {
-      win.focus();
+      win.webContents.setBackgroundThrottling(false);
+      win.webContents.invalidate();
     } catch {}
-  }
-  if (bringFrontResetTimer !== null) {
-    clearTimeout(bringFrontResetTimer);
-  }
-  bringFrontResetTimer = setTimeout(() => {
-    bringFrontResetTimer = null;
-    if (!win.isDestroyed()) {
+    try {
+      win.moveTop();
+      app.focus({ steal: true });
+      win.focus();
+    } catch {
       try {
-        win.setAlwaysOnTop(false);
+        win.focus();
       } catch {}
     }
-  }, 150);
+    if (
+      process.platform === "win32" &&
+      windowModeState.shouldPulseTopmostForFocus(win.isFocused())
+    ) {
+      try {
+        win.setAlwaysOnTop(true, "screen-saver", 1);
+        win.moveTop();
+        app.focus({ steal: true });
+        win.focus();
+      } catch {}
+      if (bringFrontResetTimer !== null) {
+        clearTimeout(bringFrontResetTimer);
+      }
+      bringFrontResetTimer = setTimeout(() => {
+        bringFrontResetTimer = null;
+        if (!win.isDestroyed()) {
+          try {
+            win.setAlwaysOnTop(false);
+          } catch {}
+        }
+      }, 120);
+    } else if (bringFrontResetTimer !== null) {
+      clearTimeout(bringFrontResetTimer);
+      bringFrontResetTimer = null;
+      try {
+        if (win.isAlwaysOnTop()) {
+          win.setAlwaysOnTop(false);
+        }
+      } catch {}
+    }
+  } finally {
+    windowModeState.endTransition(seq);
+  }
   notifyWindowVisibility("full");
   return true;
 }
@@ -1185,59 +1266,71 @@ async function enterMiniWindowMode(options?: {
   miniSentToBack = false;
   miniDockExpanded =
     miniDockPrefs.mode === "floating" || isMiniPromptCurrentlyActive();
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    if (mainWindow.isVisible() && !mainWindow.isMinimized()) {
-      wasMainWindowMaximized = mainWindow.isMaximized();
+  const { seq } = windowModeState.beginEnterMini(
+    mainWindow && !mainWindow.isDestroyed()
+      ? {
+          isVisible: mainWindow.isVisible(),
+          isMinimized: mainWindow.isMinimized(),
+          isMaximized: mainWindow.isMaximized(),
+        }
+      : undefined,
+  );
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.hide();
     }
-    mainWindow.hide();
-  }
-  if (!miniWindow || miniWindow.isDestroyed()) {
-    await createMiniWindow({ focus: options?.focus ?? false });
-  } else if (!miniWindow.isVisible()) {
-    applyMiniLayout();
-    if (options?.focus) {
-      miniWindow.show();
-      miniWindow.focus();
+    if (!miniWindow || miniWindow.isDestroyed()) {
+      await createMiniWindow({ focus: options?.focus ?? false });
+    } else if (!miniWindow.isVisible()) {
+      applyMiniLayout();
+      if (options?.focus) {
+        miniWindow.show();
+        miniWindow.focus();
+      } else {
+        miniWindow.showInactive();
+      }
+      enforceMiniAlwaysOnTop(miniWindow, { allowMoveTop: true });
+      startMiniTopmostWatchdog(miniWindow);
     } else {
-      miniWindow.showInactive();
+      applyMiniLayout();
+      enforceMiniAlwaysOnTop(miniWindow, { allowMoveTop: true });
+      startMiniTopmostWatchdog(miniWindow);
     }
-    enforceMiniAlwaysOnTop(miniWindow, { allowMoveTop: true });
-    startMiniTopmostWatchdog(miniWindow);
-  } else {
-    applyMiniLayout();
-    enforceMiniAlwaysOnTop(miniWindow, { allowMoveTop: true });
-    startMiniTopmostWatchdog(miniWindow);
+    if (windowModeState.getSnapshot().transitionSeq !== seq) {
+      return false;
+    }
+  } finally {
+    windowModeState.endTransition(seq);
   }
   notifyWindowVisibility("mini");
   return true;
 }
 
 function minimizeMiniToTaskbar(): void {
-  isMinimizingToTaskbar = true;
-  suppressMiniOnMinimize = true;
-  miniIsDragging = false;
-  miniIsResizing = false;
-  miniDragSession = null;
+  const { seq } = windowModeState.beginMinimizeToTaskbar();
   if (taskbarGuardTimer !== null) {
     clearTimeout(taskbarGuardTimer);
   }
   taskbarGuardTimer = setTimeout(() => {
     taskbarGuardTimer = null;
-    isMinimizingToTaskbar = false;
-    suppressMiniOnMinimize = false;
+    windowModeState.clearTaskbarMinimizeSuppression(seq);
   }, 600);
-  if (miniWindow && !miniWindow.isDestroyed()) {
-    stopMiniTopmostWatchdog();
-    miniWindow.close();
-  }
+  closeMiniWindowCleanly();
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.setSkipTaskbar(false);
     if (!mainWindow.isVisible()) {
+      // showInactive() on a previously minimized hidden window fires synchronous
+      // restore before minimize(); windowModeState.shouldIgnoreRestoreEvent()
+      // prevents restore from clearing suppressMinimizeNext or recreating Mini.
       mainWindow.showInactive();
     }
     mainWindow.minimize();
-    notifyWindowVisibility("taskbar");
+    if (windowModeState.getSnapshot().suppressMinimizeNext && mainWindow.isMinimized()) {
+      windowModeState.clearTaskbarMinimizeSuppression(seq);
+      notifyWindowVisibility("taskbar");
+    }
   }
+  windowModeState.endTransition(seq);
 }
 
 function exitMiniWindowMode(): boolean {
@@ -2168,13 +2261,7 @@ function setupIpcHandlers() {
   });
 
   ipcMain.handle("minimize-to-tray", () => {
-    if (miniWindow && !miniWindow.isDestroyed()) miniWindow.close();
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      isMinimizingFromMini = true;
-
-      mainWindow.minimize();
-      mainWindow.hide();
-    }
+    hideMainToTray(false);
   });
 
   ipcMain.on("sync-elapsed-to-main", (_event, elapsedMs: number) =>
@@ -3065,35 +3152,13 @@ function setupIpcHandlers() {
     "app:open-main-from-presence-pause",
     () => {
       idleNudgeManager.markOpenedByNudge(false);
-      if (miniWindow && !miniWindow.isDestroyed()) {
-        miniWindow.close();
-      }
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.setSkipTaskbar(false);
-        if (mainWindow.isMinimized()) {
-          mainWindow.restore();
-        }
-        mainWindow.show();
-        if (wasMainWindowMaximized && !mainWindow.isMaximized()) {
-          mainWindow.maximize();
-        }
-        mainWindow.focus();
-      }
+      bringMainWindowToFront(mainWindow);
       return { ok: true };
     },
   );
 
   ipcMain.handle("app:hide-to-tray-from-voice", () => {
-    if (miniWindow && !miniWindow.isDestroyed()) {
-      miniWindow.close();
-    }
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      if (mainWindow.isVisible() && !mainWindow.isMinimized()) {
-        wasMainWindowMaximized = mainWindow.isMaximized();
-      }
-      mainWindow.hide();
-      notifyWindowVisibility("tray");
-    }
+    hideMainToTray(false);
     return { ok: true };
   });
 
@@ -3294,7 +3359,11 @@ function attachRenderGuards(win: BrowserWindow, label: "main" | "mini" = "main")
   win.webContents.on("did-finish-load", () => {
     if (label === "main" || win === mainWindow) {
       mainWindowUnresponsive = false;
+      mainWindowLastUnresponsiveAt = 0;
     }
+    try {
+      win.webContents.setBackgroundThrottling(false);
+    } catch {}
     failures = 0;
   });
 }
@@ -3369,6 +3438,9 @@ async function createMiniWindow(options?: { focus?: boolean }) {
   });
 
   miniWindow = win;
+  try {
+    win.webContents.setBackgroundThrottling(false);
+  } catch {}
   attachRenderGuards(win, "mini");
 
   let readyResolve: (() => void) | null = null;
@@ -3577,6 +3649,9 @@ function createWindow() {
   }
 
   attachRenderGuards(mainWindow);
+  try {
+    mainWindow.webContents.setBackgroundThrottling(false);
+  } catch {}
 
   const isDev = !app.isPackaged;
   if (isDev) {
@@ -3588,73 +3663,67 @@ function createWindow() {
 
   mainWindow.once("ready-to-show", () => {
     if (!isHiddenVoiceLaunch) {
-      wasMainWindowMaximized = false;
+      windowModeState.setInitialMaximized(false);
       mainWindow?.show();
     }
   });
 
   mainWindow.on("show", () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
+    mainWindowUnresponsive = false;
     try {
+      mainWindow.webContents.setBackgroundThrottling(false);
       mainWindow.webContents.invalidate();
     } catch {}
-    if (!isMinimizingToTaskbar && !mainWindow.isMinimized()) {
+    if (
+      !windowModeState.shouldIgnoreRestoreEvent() &&
+      windowModeState.getMode() !== "taskbar" &&
+      !mainWindow.isMinimized()
+    ) {
       notifyWindowVisibility("full");
     }
   });
 
   mainWindow.on("maximize", () => {
-    wasMainWindowMaximized = true;
+    windowModeState.onMainMaximize();
   });
 
   mainWindow.on("unmaximize", () => {
-    if (
-      !suppressMiniOnMinimize &&
-      mainWindow &&
-      !mainWindow.isDestroyed() &&
-      !mainWindow.isMinimized() &&
-      mainWindow.isVisible()
-    ) {
-      wasMainWindowMaximized = false;
-    }
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    windowModeState.onMainUnmaximize({
+      isMinimized: mainWindow.isMinimized(),
+      isVisible: mainWindow.isVisible(),
+    });
+  });
+
+  mainWindow.on("focus", () => {
+    mainWindowUnresponsive = false;
   });
 
   mainWindow.on("restore", () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
-    isMinimizingToTaskbar = false;
-    suppressMiniOnMinimize = false;
-    isMinimizingFromMini = false;
-    if (taskbarGuardTimer !== null) {
-      clearTimeout(taskbarGuardTimer);
-      taskbarGuardTimer = null;
+    if (windowModeState.shouldIgnoreRestoreEvent()) {
+      return;
     }
-    try {
-      mainWindow.setSkipTaskbar(false);
-    } catch {}
-    if (miniWindow && !miniWindow.isDestroyed()) {
-      try {
-        miniWindow.close();
-      } catch {}
-    }
-    if (wasMainWindowMaximized && !mainWindow.isMaximized()) {
-      mainWindow.maximize();
-    }
-    try {
-      mainWindow.webContents.invalidate();
-    } catch {}
-    notifyWindowVisibility("full");
+    bringMainWindowToFront(mainWindow);
   });
 
   mainWindow.on("minimize", () => {
-    if (isMinimizingToTaskbar || suppressMiniOnMinimize || isMinimizingFromMini) {
-      isMinimizingToTaskbar = false;
-      suppressMiniOnMinimize = false;
-      isMinimizingFromMini = false;
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    const action = windowModeState.handleMinimizeEvent({
+      isVisible: mainWindow.isVisible(),
+      isMinimized: mainWindow.isMinimized(),
+      isMaximized: mainWindow.isMaximized(),
+    });
+    if (action === "taskbar") {
       if (taskbarGuardTimer !== null) {
         clearTimeout(taskbarGuardTimer);
         taskbarGuardTimer = null;
       }
       notifyWindowVisibility("taskbar");
+      return;
+    }
+    if (action === "ignore") {
       return;
     }
     void enterMiniWindowMode({ focus: false });
@@ -3666,30 +3735,7 @@ function createWindow() {
     }
     event.preventDefault();
     if (closeToTrayEnabled) {
-      if (
-        mainWindow &&
-        !mainWindow.isDestroyed() &&
-        mainWindow.isVisible() &&
-        !mainWindow.isMinimized()
-      ) {
-        wasMainWindowMaximized = mainWindow.isMaximized();
-      }
-      if (miniWindow && !miniWindow.isDestroyed()) {
-        miniWindow.close();
-      }
-      mainWindow?.hide();
-      notifyWindowVisibility("tray");
-      if (!shownTrayStandbyBalloon && tray) {
-        shownTrayStandbyBalloon = true;
-        try {
-          tray.displayBalloon({
-            title: "lapwork",
-            content:
-              "Lapwork is running in System Tray — say 'Timer' anytime, or right-click tray icon to Quit",
-            noSound: true,
-          });
-        } catch {}
-      }
+      hideMainToTray(true);
       return;
     }
     safeSend(mainWindow, "before-close");
@@ -3727,6 +3773,18 @@ app.whenReady().then(async () => {
     createTray();
     idleNudgeManager.start();
     stagingSyncScheduler?.start();
+
+    let lastWatchdogTick = Date.now();
+    mainLoopWatchdog = setInterval(() => {
+      const now = Date.now();
+      const lagMs = now - lastWatchdogTick - 1000;
+      lastWatchdogTick = now;
+      if (lagMs > 1000 && now - lastMainLoopLagDiagnosticAt >= 15_000) {
+        lastMainLoopLagDiagnosticAt = now;
+        void writeFreezeDiagnostic("main-loop-lag", { lagMs });
+      }
+    }, 1000);
+    mainLoopWatchdog.unref?.();
 
     try {
       globalShortcut.register("CommandOrControl+Shift+V", () => {
@@ -3913,6 +3971,10 @@ app.on("before-quit", () => {
   if (taskbarGuardTimer !== null) {
     clearTimeout(taskbarGuardTimer);
     taskbarGuardTimer = null;
+  }
+  if (mainLoopWatchdog !== null) {
+    clearInterval(mainLoopWatchdog);
+    mainLoopWatchdog = null;
   }
   try {
     if (miniWindow && !miniWindow.isDestroyed()) {

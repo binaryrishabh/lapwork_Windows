@@ -3276,4 +3276,145 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
       setStandbyWakeModelLoaderForTest(null);
     }
   });
+
+  test('v3.8.2: ensureAudioPipelineAlive flags closed AudioContext, resumes interrupted state, and ElectronHybridVoiceController.ensureAudioAlive coalesces concurrent recovery calls', async () => {
+    // 1. Closed AudioContext must trigger needsRestart=true so dead audio pipelines recover cleanly
+    const closedRes = await ensureAudioPipelineAlive({
+      audioCtx: { state: 'closed' as AudioContextState },
+      mediaStream: {
+        getAudioTracks: () => [{ readyState: 'live', muted: false }],
+      },
+    });
+    expect(closedRes.needsRestart).toBe(true);
+    expect(closedRes.resumedAudio).toBe(false);
+
+    // 2. Interrupted AudioContext attempts resume() safely
+    let resumeAttempts = 0;
+    const interruptedCtx = {
+      state: 'interrupted' as unknown as AudioContextState,
+      resume: async () => {
+        resumeAttempts += 1;
+        (interruptedCtx as any).state = 'running';
+      },
+    };
+    const interruptedRes = await ensureAudioPipelineAlive({
+      audioCtx: interruptedCtx,
+      mediaStream: {
+        getAudioTracks: () => [{ readyState: 'live', muted: false }],
+      },
+    });
+    expect(resumeAttempts).toBe(1);
+    expect(interruptedRes.resumedAudio).toBe(true);
+    expect(interruptedRes.needsRestart).toBe(false);
+
+    // 3. Concurrent ensureAudioAlive() calls during rapid Mini/Blur transitions coalesce to 1 flight
+    const ctrl = new ElectronHybridVoiceController();
+    let vadEnsureCalls = 0;
+    let startCalls = 0;
+    let resolveVad!: (val: { resumedAudio: boolean; needsRestart: boolean }) => void;
+
+    (ctrl as any).active = true;
+    (ctrl as any).activeStartArgs = {
+      context: { wakeWord: 'timer', voiceEngineMode: 'auto' },
+      onEvent: () => {},
+    };
+    (ctrl as any).vad = {
+      isPlaybackMuted: () => false,
+      setPlaybackMuted: () => {},
+      ensureAudioAlive: () => {
+        vadEnsureCalls += 1;
+        return new Promise<{ resumedAudio: boolean; needsRestart: boolean }>(
+          (resolve) => {
+            resolveVad = resolve;
+          },
+        );
+      },
+    };
+    (ctrl as any).start = async () => {
+      startCalls += 1;
+      return { ok: true };
+    };
+
+    const p1 = ctrl.ensureAudioAlive(100_000);
+    const p2 = ctrl.ensureAudioAlive(100_050);
+    const p3 = ctrl.ensureAudioAlive(100_100);
+    expect(vadEnsureCalls).toBe(1);
+
+    resolveVad({ resumedAudio: true, needsRestart: true });
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    expect(startCalls).toBe(1);
+    expect(r1).toEqual({ resumedAudio: true, restarted: true });
+    expect(r2).toEqual(r1);
+    expect(r3).toEqual(r1);
+  });
+
+  test('v3.8.2: ElectronHybridVoiceController.start() aborts cleanly when stop() runs while prior teardown is awaiting', async () => {
+    const ctrl = new ElectronHybridVoiceController();
+    const stopResolvers: Array<() => void> = [];
+    let vadStartCalls = 0;
+    let prepareCalls = 0;
+
+    (ctrl as any).vad = {
+      stop: () =>
+        new Promise<void>((resolve) => {
+          stopResolvers.push(resolve);
+        }),
+      start: async () => {
+        vadStartCalls += 1;
+      },
+    };
+
+    const prevWindow = (globalThis as any).window;
+    (globalThis as any).window = {
+      electronAPI: {
+        voicePrepareHybridRuntime: async () => {
+          prepareCalls += 1;
+          return {
+            ok: true,
+            sileroUrl: 'http://127.0.0.1/silero.onnx',
+            ortBaseUrl: 'http://127.0.0.1/ort/',
+            statuses: {
+              silero: { ready: true },
+              whisper: { ready: true },
+              vosk: { ready: false },
+            },
+          };
+        },
+        voiceGetGeminiConfig: async () => ({ configured: false, model: 'gemini-3.5-flash-lite' }),
+      },
+    };
+
+    try {
+      const startPromise = ctrl.start(
+        {
+          wakeWord: 'timer',
+          voiceEngineMode: 'auto',
+          tags: [],
+          getCommandContext: () => ({
+            wakeStage: 'standby',
+            activeTimer: {
+              status: 'idle',
+              lectureName: '',
+              subject: 'General',
+              netMinutes: 0,
+            },
+            tags: [],
+            canUndoDiscard: false,
+          }),
+        },
+        () => {},
+      );
+
+      // While start() is still awaiting stopInternal(), external stop() arrives
+      const stopPromise = ctrl.stop();
+      stopResolvers.forEach((r) => r());
+      await Promise.all([startPromise, stopPromise]);
+
+      expect(prepareCalls).toBe(0);
+      expect(vadStartCalls).toBe(0);
+      expect((ctrl as any).active).toBe(false);
+    } finally {
+      (globalThis as any).window = prevWindow;
+    }
+  });
 });

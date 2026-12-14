@@ -4122,6 +4122,9 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
 
   async setVoiceWakeStage(stage: 'standby' | 'awake') {
     const state = get();
+    if (state.voiceStatus === 'starting') {
+      return;
+    }
     if (state.voiceStatus !== 'listening') {
       if (stage === 'awake') {
         await state.startVoiceListening();

@@ -282,7 +282,8 @@ export async function ensureAudioPipelineAlive(
 
   if (
     input.audioCtx &&
-    input.audioCtx.state === 'suspended' &&
+    (input.audioCtx.state === 'suspended' ||
+      (input.audioCtx.state as string) === 'interrupted') &&
     typeof input.audioCtx.resume === 'function'
   ) {
     try {
@@ -291,6 +292,8 @@ export async function ensureAudioPipelineAlive(
     } catch {
       // ignore resume errors while audio device reinitializes
     }
+  } else if (input.audioCtx && input.audioCtx.state === 'closed') {
+    needsRestart = true;
   }
 
   const tracks = input.mediaStream?.getAudioTracks?.();
@@ -344,6 +347,7 @@ export class SileroVadEngine {
   private lastLevelEmitMs = 0;
   private trackMutedSinceMs = 0;
   private running = false;
+  private startSeq = 0;
   private inferenceInFlight = false;
   private activeRunPromise: Promise<void> | null = null;
   private droppedBusyFrames = 0;
@@ -445,8 +449,29 @@ export class SileroVadEngine {
     },
   ): Promise<void> {
     if (this.running) return;
+    const seq = ++this.startSeq;
     this.callbacks = callbacks;
     this.stage = callbacks.getWakeStage?.() || 'standby';
+
+    let localStream: MediaStream | null = null;
+    let localCtx: AudioContext | null = null;
+    const abortLocal = async () => {
+      if (localCtx) {
+        try {
+          localCtx.onstatechange = null;
+          await localCtx.close();
+        } catch {}
+        localCtx = null;
+      }
+      if (localStream) {
+        for (const track of localStream.getTracks()) {
+          try {
+            track.stop();
+          } catch {}
+        }
+        localStream = null;
+      }
+    };
 
     try {
       const normalizedOrt = ortBaseUrl.endsWith('/')
@@ -468,16 +493,25 @@ export class SileroVadEngine {
           }
           this.session = null;
         }
+        if (seq !== this.startSeq) return;
         callbacks.onStatus?.('Loading Silero neural VAD...');
         const resp = await fetch(sileroUrl);
         if (!resp.ok) {
           throw new Error(`Failed to fetch Silero VAD (${resp.status})`);
         }
         const modelBuf = await resp.arrayBuffer();
-        this.session = await ort.InferenceSession.create(modelBuf, {
+        if (seq !== this.startSeq) return;
+        const createdSession = await ort.InferenceSession.create(modelBuf, {
           executionProviders: ['wasm'],
           graphOptimizationLevel: 'all',
         });
+        if (seq !== this.startSeq) {
+          try {
+            await createdSession.release();
+          } catch {}
+          return;
+        }
+        this.session = createdSession;
         this.currentSileroUrl = sileroUrl;
       }
 
@@ -490,7 +524,7 @@ export class SileroVadEngine {
         throw new Error('Microphone capture API is unavailable.');
       }
 
-      this.mediaStream = await navigator.mediaDevices.getUserMedia({
+      localStream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
           sampleRate: TARGET_SAMPLE_RATE,
@@ -501,16 +535,30 @@ export class SileroVadEngine {
         },
         video: false,
       });
+      if (seq !== this.startSeq) {
+        await abortLocal();
+        return;
+      }
 
-      this.audioCtx = new AudioContext({ sampleRate: TARGET_SAMPLE_RATE });
-      this.audioCtx.onstatechange = () => {
-        if (this.running && this.audioCtx?.state === 'suspended') {
-          void this.audioCtx.resume().catch(() => {});
+      localCtx = new AudioContext({ sampleRate: TARGET_SAMPLE_RATE });
+      localCtx.onstatechange = () => {
+        const st = localCtx?.state as string | undefined;
+        if (this.running && this.audioCtx === localCtx && (st === 'suspended' || st === 'interrupted')) {
+          void localCtx?.resume().catch(() => {});
         }
       };
-      if (this.audioCtx.state === 'suspended') {
-        await this.audioCtx.resume();
+      if (localCtx.state === 'suspended') {
+        await localCtx.resume();
       }
+      if (seq !== this.startSeq) {
+        await abortLocal();
+        return;
+      }
+
+      this.mediaStream = localStream;
+      this.audioCtx = localCtx;
+      localStream = null;
+      localCtx = null;
       this.trackMutedSinceMs = 0;
 
       this.sourceNode = this.audioCtx.createMediaStreamSource(this.mediaStream);
@@ -548,6 +596,9 @@ export class SileroVadEngine {
           const blob = new Blob([WORKLET_CODE], { type: 'application/javascript' });
           this.workletBlobUrl = URL.createObjectURL(blob);
           await this.audioCtx.audioWorklet.addModule(this.workletBlobUrl);
+          if (seq !== this.startSeq || !this.running || !this.audioCtx || this.audioCtx.state === 'closed') {
+            return;
+          }
           this.workletNode = new AudioWorkletNode(
             this.audioCtx,
             'lapwork-vad-processor',
@@ -576,6 +627,9 @@ export class SileroVadEngine {
           }
         }
       }
+      if (seq !== this.startSeq || !this.running || !this.audioCtx || this.audioCtx.state === 'closed') {
+        return;
+      }
       if (!workletAttached) {
         this.processorNode = this.audioCtx.createScriptProcessor(1024, 1, 1);
         this.processorNode.onaudioprocess = (ev: AudioProcessingEvent) => {
@@ -588,6 +642,8 @@ export class SileroVadEngine {
       this.zeroGain.connect(this.audioCtx.destination);
       callbacks.onStatus?.('Silero VAD active');
     } catch (err: any) {
+      await abortLocal();
+      if (seq !== this.startSeq) return;
       await this.stop();
       const message = err?.message || 'Failed to start microphone VAD.';
       callbacks.onError?.('VAD_START_ERROR', message);
@@ -883,6 +939,7 @@ export class SileroVadEngine {
   }
 
   public async stop(releaseModelSession = false): Promise<void> {
+    this.startSeq += 1;
     this.running = false;
     this.callbacks?.onSpeechStateChange?.(false);
     this.callbacks?.onLevel?.(0);

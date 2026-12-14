@@ -550,6 +550,10 @@ export class ElectronHybridVoiceController {
     onEvent: HybridEventCallback;
   } | null = null;
   private audioRecoveryInFlight = false;
+  private audioRecoveryPromise: Promise<{
+    resumedAudio: boolean;
+    restarted: boolean;
+  }> | null = null;
   private lastAudioRecoveryRestartAt = 0;
   private statusListeners = new Set<(status: HybridEngineStatus) => void>();
   private lastFailoverToastAt = 0;
@@ -682,36 +686,54 @@ export class ElectronHybridVoiceController {
   public async ensureAudioAlive(
     nowMs = Date.now(),
   ): Promise<{ resumedAudio: boolean; restarted: boolean }> {
+    if (this.audioRecoveryPromise) {
+      return this.audioRecoveryPromise;
+    }
     if (!this.active || !this.vad || this.audioRecoveryInFlight) {
       return { resumedAudio: false, restarted: false };
     }
-    if (
-      !isSpeaking() &&
-      this.playbackMuteFailsafeTimer === null &&
-      this.vad.isPlaybackMuted()
-    ) {
-      this.setPlaybackMuted(false);
-    }
-    const health = await this.vad.ensureAudioAlive(nowMs);
-    if (
-      health.needsRestart &&
-      !this.audioRecoveryInFlight &&
-      this.activeStartArgs &&
-      nowMs - this.lastAudioRecoveryRestartAt >= 10_000
-    ) {
-      this.lastAudioRecoveryRestartAt = nowMs;
-      this.audioRecoveryInFlight = true;
-      const savedArgs = this.activeStartArgs;
-      try {
-        await this.start(savedArgs.context, savedArgs.onEvent);
-        return { resumedAudio: health.resumedAudio, restarted: true };
-      } catch {
-        return { resumedAudio: health.resumedAudio, restarted: false };
-      } finally {
-        this.audioRecoveryInFlight = false;
+    const run = (async () => {
+      if (!this.active || !this.vad) {
+        return { resumedAudio: false, restarted: false };
+      }
+      if (
+        !isSpeaking() &&
+        this.playbackMuteFailsafeTimer === null &&
+        this.vad.isPlaybackMuted()
+      ) {
+        this.setPlaybackMuted(false);
+      }
+      const health = await this.vad.ensureAudioAlive(nowMs);
+      if (
+        this.active &&
+        health.needsRestart &&
+        !this.audioRecoveryInFlight &&
+        this.activeStartArgs &&
+        nowMs - this.lastAudioRecoveryRestartAt >= 10_000
+      ) {
+        this.lastAudioRecoveryRestartAt = nowMs;
+        this.audioRecoveryInFlight = true;
+        const savedArgs = this.activeStartArgs;
+        try {
+          await this.start(savedArgs.context, savedArgs.onEvent);
+          return { resumedAudio: health.resumedAudio, restarted: true };
+        } catch {
+          return { resumedAudio: health.resumedAudio, restarted: false };
+        } finally {
+          this.audioRecoveryInFlight = false;
+        }
+      }
+      return { resumedAudio: health.resumedAudio, restarted: false };
+    })();
+
+    this.audioRecoveryPromise = run;
+    try {
+      return await run;
+    } finally {
+      if (this.audioRecoveryPromise === run) {
+        this.audioRecoveryPromise = null;
       }
     }
-    return { resumedAudio: health.resumedAudio, restarted: false };
   }
 
   public setStage(stage: 'off' | 'standby' | 'awake'): void {
@@ -772,8 +794,9 @@ export class ElectronHybridVoiceController {
       return;
     }
 
-    await this.stop({ preserveOfflineState: false });
     const seq = ++this.startSequence;
+    await this.stopInternal({ preserveOfflineState: false, bumpSequence: false });
+    if (seq !== this.startSequence) return;
 
     onEvent({ type: 'status', status: 'starting', locale: 'hybrid' });
 
@@ -1356,7 +1379,10 @@ export class ElectronHybridVoiceController {
   private async refreshElectronRuntimeUrlsIfNeeded(): Promise<void> {
     const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
     if (!api?.voicePrepareHybridRuntime) return;
-    if (this.hfModelRootUrl && this.ortBaseUrl && this.voskUrl) return;
+    const st = this.sm.getStatus();
+    const whisperResolved = !st.whisperReady || Boolean(this.hfModelRootUrl);
+    const voskResolved = !st.voskReady || Boolean(this.voskUrl);
+    if (this.ortBaseUrl && whisperResolved && voskResolved) return;
 
     try {
       const prep = await api.voicePrepareHybridRuntime({
@@ -1568,11 +1594,22 @@ export class ElectronHybridVoiceController {
   }
 
   public async stop(_options?: { preserveOfflineState?: boolean }): Promise<void> {
-    this.startSequence += 1;
+    await this.stopInternal({ ..._options, bumpSequence: true });
+  }
+
+  private async stopInternal(options?: {
+    preserveOfflineState?: boolean;
+    bumpSequence?: boolean;
+  }): Promise<void> {
+    if (options?.bumpSequence !== false) {
+      this.startSequence += 1;
+    }
     this.active = false;
     this.activeStartArgs = null;
     this.utteranceQueue = [];
     this.voskWakeGateFailed = false;
+    this.audioRecoveryInFlight = false;
+    this.audioRecoveryPromise = null;
     resetWakeGateCircuitBreaker();
     this.voskBackgroundPrepInFlight = false;
     this.standbyWakeCheckInFlight = false;

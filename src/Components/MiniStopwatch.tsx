@@ -109,6 +109,11 @@ function MiniStopwatch() {
     }
   };
 
+  const restoreMainWindowCleanly = () => {
+    clearDockTimers();
+    void window.electronAPI?.restoreMainWindow?.();
+  };
+
   const canAutoRetract = () =>
     dockModeRef.current === 'docked' &&
     !draggingRef.current &&
@@ -368,7 +373,7 @@ function MiniStopwatch() {
         window.electronAPI?.sendStopwatchCommand('save');
       } else if (e.code === 'KeyF' || e.code === 'Escape') {
         e.preventDefault();
-        void window.electronAPI?.restoreMainWindow();
+        restoreMainWindowCleanly();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -587,7 +592,7 @@ function MiniStopwatch() {
         return;
       }
       if (!isCancel) {
-        void api.restoreMainWindow?.();
+        restoreMainWindowCleanly();
       }
     };
 
@@ -615,7 +620,7 @@ function MiniStopwatch() {
           title="Hover to expand controls · Click to open full window · Drag to move"
           onKeyDown={(e) => {
             if (e.key === 'Enter') {
-              void window.electronAPI?.restoreMainWindow?.();
+              restoreMainWindowCleanly();
             }
           }}
         >
@@ -777,7 +782,10 @@ function MiniStopwatch() {
             className="mini-icon-btn"
             title="Minimize to Taskbar"
             aria-label="Minimize to Taskbar"
-            onClick={() => void window.electronAPI?.minimizeMiniToTaskbar()}
+            onClick={() => {
+              clearDockTimers();
+              void window.electronAPI?.minimizeMiniToTaskbar();
+            }}
           >
             <IconMinus size={13} />
           </button>
@@ -786,7 +794,7 @@ function MiniStopwatch() {
             className="mini-icon-btn"
             title="Expand to full window (F)"
             aria-label="Expand to full window"
-            onClick={() => void window.electronAPI?.restoreMainWindow()}
+            onClick={restoreMainWindowCleanly}
           >
             <IconMaximize size={13} />
           </button>
@@ -800,6 +808,7 @@ function MiniStopwatch() {
             }
             aria-label="Close mini timer"
             onClick={() => {
+              clearDockTimers();
               if (snapshot.status === 'idle' && displayMs < 1000) {
                 void window.electronAPI?.confirmQuit();
               } else {
