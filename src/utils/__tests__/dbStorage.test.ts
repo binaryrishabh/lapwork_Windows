@@ -57,12 +57,18 @@ describe('dbStorage (v3.8.4 startup resilience & non-clobber guard)', () => {
     const cwdBefore = process.cwd();
     const unrelatedDir = path.resolve(os.tmpdir());
 
+    const packagedRoot =
+      process.platform === 'win32' ? 'C:\\Program Files\\lapwork' : '/opt/lapwork';
+    const packagedResources = path.join(packagedRoot, 'resources');
     const packagedCandidates = buildSqlWasmCandidates({
       isPackaged: true,
-      resourcesPath: 'C:\\Program Files\\lapwork\\resources',
-      appPath: 'C:\\Program Files\\lapwork\\resources\\app.asar',
-      execPath: 'C:\\Program Files\\lapwork\\lapwork.exe',
-      dirName: 'C:\\Program Files\\lapwork\\resources\\app.asar\\electron',
+      resourcesPath: packagedResources,
+      appPath: path.join(packagedResources, 'app.asar'),
+      execPath: path.join(
+        packagedRoot,
+        process.platform === 'win32' ? 'lapwork.exe' : 'lapwork',
+      ),
+      dirName: path.join(packagedResources, 'app.asar', 'electron'),
     });
 
     expect(packagedCandidates.length).toBeGreaterThanOrEqual(3);
@@ -71,7 +77,7 @@ describe('dbStorage (v3.8.4 startup resilience & non-clobber guard)', () => {
       expect(c.toLowerCase()).not.toContain('system32');
     }
     expect(packagedCandidates[0]).toBe(
-      path.resolve('C:\\Program Files\\lapwork\\resources', 'sql-wasm.wasm'),
+      path.resolve(packagedResources, 'sql-wasm.wasm'),
     );
 
     // Even if process.cwd() were System32 or tmpdir, resolveSqlWasmBinary ignores cwd
@@ -92,7 +98,7 @@ describe('dbStorage (v3.8.4 startup resilience & non-clobber guard)', () => {
     const waits: number[] = [];
     const expected = Buffer.from('SQLite format 3\0payload');
 
-    const result = await readFileWithRetry('C:\\fake\\lapwork.db', {
+    const result = await readFileWithRetry(path.join(os.tmpdir(), 'fake', 'lapwork.db'), {
       retryDelaysMs: [10, 20, 30, 40],
       sleep: async (ms) => {
         waits.push(ms);
