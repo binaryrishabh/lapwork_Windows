@@ -15,7 +15,15 @@ import {
 } from "electron";
 import path from "path";
 import fs from "fs";
+import os from "os";
 import { autoUpdater } from "electron-updater";
+import {
+  hasNonEmptyFileOnDisk,
+  isTransientFsError,
+  loadOrRecoverDatabase,
+  resolveSqlWasmBinary,
+  saveDatabaseSafe,
+} from "./dbStorage";
 import { VoiceEngineManager } from "./voiceEngine";
 import {
   deleteModel,
@@ -110,10 +118,29 @@ declare global {
   }
 }
 
+function resolveLogDir(): string {
+  try {
+    const userData = app.getPath("userData");
+    if (userData) {
+      if (!fs.existsSync(userData)) {
+        fs.mkdirSync(userData, { recursive: true });
+      }
+      return userData;
+    }
+  } catch {
+    // ignore and fall back to temp dir
+  }
+  try {
+    return app.getPath("temp");
+  } catch {
+    return os.tmpdir();
+  }
+}
+
 // ===== CRASH LOGGING =====
 function writeCrashLog(message: string) {
   try {
-    const logDir = app.isReady() ? app.getPath("userData") : process.cwd();
+    const logDir = resolveLogDir();
     const logPath = path.join(logDir, "crash.log");
     fs.appendFileSync(logPath, `[${new Date().toISOString()}] ${message}\n`);
   } catch {
@@ -181,6 +208,13 @@ let miniWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let db: any = null;
 let SQL: any = null;
+let dbInitFailed = false;
+let dbReadOnlyFallback = false;
+let lastDbDiagnostics = {
+  dbPath: "",
+  wasmPath: "",
+  searchedWasmPaths: [] as string[],
+};
 let isRunning = false;
 let currentTimerStatus: "idle" | "running" | "paused" = "idle";
 let currentOnBreak = false;
@@ -268,7 +302,7 @@ async function writeFreezeDiagnostic(
   extra?: Record<string, unknown>,
 ): Promise<void> {
   try {
-    const logDir = app.isReady() ? app.getPath("userData") : process.cwd();
+    const logDir = resolveLogDir();
     const logPath = path.join(logDir, "freeze-diagnostics.log");
     let memInfo: unknown = null;
     try {
@@ -867,155 +901,128 @@ function loadAppIcon(kind: "window" | "tray" = "window") {
 
 // ===== DATABASE FUNCTIONS =====
 async function initDatabase() {
-  // Windows: Set proper working directory
-  if (process.platform === "win32" && app.isPackaged) {
-    try {
-      process.chdir(path.dirname(app.getPath("exe")));
-    } catch {}
-  }
-
-  const sqlModule: any = await import("sql.js");
-  const initSqlJs = sqlModule.default || sqlModule;
-
-  // Try multiple WASM locations
-  let wasmBinary: Uint8Array | null = null;
-  let wasmFound = false;
-
-  const candidates = app.isPackaged
-    ? [
-        // PRIMARY: where extraResources puts it
-        path.join(process.resourcesPath, "sql-wasm.wasm"),
-        // FALLBACK: unpacked location
-        path.join(
-          process.resourcesPath,
-          "app.asar.unpacked",
-          "node_modules",
-          "sql.js",
-          "dist",
-          "sql-wasm.wasm",
-        ),
-        // LEGACY FALLBACK
-        path.join(
-          path.dirname(app.getPath("exe")),
-          "resources",
-          "sql-wasm.wasm",
-        ),
-      ]
-    : [
-        path.join(
-          __dirname,
-          "..",
-          "node_modules",
-          "sql.js",
-          "dist",
-          "sql-wasm.wasm",
-        ),
-      ];
-
-  for (const p of candidates) {
-    try {
-      if (fs.existsSync(p)) {
-        wasmBinary = fs.readFileSync(p);
-        wasmFound = true;
-        console.log("[DB] WASM found at:", p);
-        break;
-      }
-    } catch {}
-  }
-
-  if (!wasmFound) {
-    console.warn("[DB] WASM not found, using in-memory fallback");
-    // Use in-memory SQLite without WASM file
-    SQL = await initSqlJs({
-      locateFile: () => {
-        // Try one more time with bundled path
-        return path.join(process.resourcesPath, "sql-wasm.wasm");
-      },
-    });
-  } else {
-    // Initialize with WASM binary
-    SQL = await initSqlJs({ wasmBinary });
-  }
-
-  const dbPath = getDbPath();
+  dbInitFailed = false;
+  dbReadOnlyFallback = false;
+  let dbPath = "";
 
   try {
-    if (fs.existsSync(dbPath)) {
-      const buffer = fs.readFileSync(dbPath);
-      db = new SQL.Database(buffer);
-    } else {
-      db = new SQL.Database();
+    const sqlModule: any = await import("sql.js");
+    const initSqlJs = sqlModule.default || sqlModule;
+
+    let resolvedModuleWasm: string | null = null;
+    const wasmResolution = resolveSqlWasmBinary({
+      isPackaged: app.isPackaged,
+      resourcesPath: process.resourcesPath,
+      appPath: app.getAppPath(),
+      execPath: app.getPath("exe"),
+      dirName: __dirname,
+      resolveModulePath: () => {
+        try {
+          resolvedModuleWasm = require.resolve("sql.js/dist/sql-wasm.wasm");
+          return resolvedModuleWasm;
+        } catch {
+          return null;
+        }
+      },
+    });
+
+    lastDbDiagnostics = {
+      dbPath: "",
+      wasmPath: wasmResolution.wasmPath || "",
+      searchedWasmPaths: wasmResolution.searchedPaths,
+    };
+
+    if (!wasmResolution.wasmBinary || !wasmResolution.wasmPath) {
+      throw new Error(
+        `sql-wasm.wasm not found (cwd=${process.cwd()}, searched=${wasmResolution.searchedPaths.join(", ")})`,
+      );
     }
-  } catch (err) {
-    writeCrashLog(
-      `DB unreadable, starting fresh: ${err instanceof Error ? err.stack : String(err)}`,
-    );
-    try {
-      if (fs.existsSync(dbPath)) {
-        fs.renameSync(dbPath, `${dbPath}.corrupt-${Date.now()}`);
-      }
-    } catch {}
-    db = new SQL.Database();
-  }
 
-  db.run("PRAGMA foreign_keys = ON");
+    const resolvedWasmPath = wasmResolution.wasmPath;
+    console.log("[DB] WASM found at:", resolvedWasmPath);
+    SQL = await initSqlJs({
+      wasmBinary: wasmResolution.wasmBinary,
+      locateFile: () => resolvedWasmPath,
+    });
 
-  db.run(`CREATE TABLE IF NOT EXISTS sessions (
+    dbPath = getDbPath();
+    lastDbDiagnostics.dbPath = dbPath;
+
+    const loaded = await loadOrRecoverDatabase({
+      SQL,
+      dbPath,
+      onLog: (msg) => writeCrashLog(`[DB] ${msg}`),
+    });
+
+    db = loaded.db;
+    dbReadOnlyFallback = loaded.readOnlyFallback;
+
+    if (loaded.source === "backup") {
+      console.warn(`[DB] Recovered local storage from backup for ${dbPath}`);
+    } else if (loaded.source === "fresh-after-corrupt") {
+      console.warn(
+        `[DB] Initialized fresh storage after preserving corrupt file at ${loaded.corruptBackupPath}`,
+      );
+    }
+
+    db.run("PRAGMA foreign_keys = ON");
+
+    db.run(`CREATE TABLE IF NOT EXISTS sessions (
       id TEXT PRIMARY KEY, name TEXT NOT NULL, date TEXT NOT NULL, total_ms INTEGER NOT NULL DEFAULT 0,
       note TEXT DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
     )`);
 
-  db.run(`CREATE TABLE IF NOT EXISTS laps (
+    db.run(`CREATE TABLE IF NOT EXISTS laps (
       id TEXT PRIMARY KEY, session_id TEXT NOT NULL, number INTEGER NOT NULL, lap_time_ms INTEGER NOT NULL,
       split_ms INTEGER NOT NULL, note TEXT DEFAULT '', flagged INTEGER DEFAULT 0, timestamp TEXT NOT NULL
     )`);
 
-  db.run(`CREATE TABLE IF NOT EXISTS distractions (
+    db.run(`CREATE TABLE IF NOT EXISTS distractions (
       id TEXT PRIMARY KEY, session_id TEXT NOT NULL, name TEXT DEFAULT '', start_ms INTEGER NOT NULL,
       duration_ms INTEGER NOT NULL DEFAULT 0, note TEXT DEFAULT '', timestamp TEXT NOT NULL
     )`);
 
-  // Non-destructive v3 column migrations on sessions
-  const existingColumns = new Set<string>();
-  const colStmt = db.prepare("PRAGMA table_info(sessions)");
-  try {
-    while (colStmt.step()) {
-      const row = colStmt.getAsObject();
-      if (typeof row.name === "string") {
-        existingColumns.add(row.name);
+    // Non-destructive v3 column migrations on sessions
+    const existingColumns = new Set<string>();
+    const colStmt = db.prepare("PRAGMA table_info(sessions)");
+    try {
+      while (colStmt.step()) {
+        const row = colStmt.getAsObject();
+        if (typeof row.name === "string") {
+          existingColumns.add(row.name);
+        }
+      }
+    } finally {
+      colStmt.free();
+    }
+
+    const sessionMigrations: Array<[string, string]> = [
+      ["subject", "TEXT NOT NULL DEFAULT 'General'"],
+      ["started_at", "TEXT NOT NULL DEFAULT ''"],
+      ["ended_at", "TEXT NOT NULL DEFAULT ''"],
+      ["raw_ms", "INTEGER NOT NULL DEFAULT 0"],
+      ["subtracted_ms", "INTEGER NOT NULL DEFAULT 0"],
+      ["deleted_at", "TEXT DEFAULT NULL"],
+      ["sync_status", "TEXT NOT NULL DEFAULT 'pending'"],
+      ["device_id", "TEXT NOT NULL DEFAULT ''"],
+      ["video_duration_seconds", "INTEGER DEFAULT NULL"],
+      ["chapter", "TEXT DEFAULT NULL"],
+      ["subtracted_seconds", "INTEGER NOT NULL DEFAULT 0"],
+      ["item_type", "TEXT DEFAULT NULL"],
+      ["notes_done", "INTEGER DEFAULT NULL"],
+    ];
+
+    for (const [col, def] of sessionMigrations) {
+      if (!existingColumns.has(col)) {
+        db.run(`ALTER TABLE sessions ADD COLUMN ${col} ${def}`);
       }
     }
-  } finally {
-    colStmt.free();
-  }
 
-  const sessionMigrations: Array<[string, string]> = [
-    ["subject", "TEXT NOT NULL DEFAULT 'General'"],
-    ["started_at", "TEXT NOT NULL DEFAULT ''"],
-    ["ended_at", "TEXT NOT NULL DEFAULT ''"],
-    ["raw_ms", "INTEGER NOT NULL DEFAULT 0"],
-    ["subtracted_ms", "INTEGER NOT NULL DEFAULT 0"],
-    ["deleted_at", "TEXT DEFAULT NULL"],
-    ["sync_status", "TEXT NOT NULL DEFAULT 'pending'"],
-    ["device_id", "TEXT NOT NULL DEFAULT ''"],
-    ["video_duration_seconds", "INTEGER DEFAULT NULL"],
-    ["chapter", "TEXT DEFAULT NULL"],
-    ["subtracted_seconds", "INTEGER NOT NULL DEFAULT 0"],
-    ["item_type", "TEXT DEFAULT NULL"],
-    ["notes_done", "INTEGER DEFAULT NULL"],
-  ];
+    db.run(
+      "UPDATE sessions SET raw_ms = total_ms WHERE raw_ms = 0 AND total_ms > 0",
+    );
 
-  for (const [col, def] of sessionMigrations) {
-    if (!existingColumns.has(col)) {
-      db.run(`ALTER TABLE sessions ADD COLUMN ${col} ${def}`);
-    }
-  }
-
-  db.run(
-    "UPDATE sessions SET raw_ms = total_ms WHERE raw_ms = 0 AND total_ms > 0",
-  );
-
-  db.run(`CREATE TABLE IF NOT EXISTS staging_push_log (
+    db.run(`CREATE TABLE IF NOT EXISTS staging_push_log (
       date TEXT PRIMARY KEY,
       status TEXT NOT NULL,
       pushed_at TEXT,
@@ -1024,19 +1031,19 @@ async function initDatabase() {
       pushed_session_ids TEXT
     )`);
 
-  db.run(`CREATE TABLE IF NOT EXISTS app_settings (
+    db.run(`CREATE TABLE IF NOT EXISTS app_settings (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL,
       updated_at TEXT NOT NULL
     )`);
 
-  db.run(`CREATE TABLE IF NOT EXISTS active_timer_state (
+    db.run(`CREATE TABLE IF NOT EXISTS active_timer_state (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       payload TEXT NOT NULL,
       updated_at TEXT NOT NULL
     )`);
 
-  db.run(`CREATE TABLE IF NOT EXISTS chapters (
+    db.run(`CREATE TABLE IF NOT EXISTS chapters (
       id TEXT PRIMARY KEY,
       subject TEXT NOT NULL,
       name TEXT NOT NULL,
@@ -1046,108 +1053,110 @@ async function initDatabase() {
       updated_at TEXT NOT NULL
     )`);
 
-  try {
-    db.run(
-      `CREATE UNIQUE INDEX IF NOT EXISTS idx_chapters_subject_name_ci ON chapters (LOWER(subject), LOWER(name))`,
-    );
-  } catch {
-    // ignore if pre-existing duplicates prevent index creation
-  }
-
-  try {
-    const nudgeStmt = db.prepare(
-      "SELECT key, value FROM app_settings WHERE key IN ('close_to_tray', 'idle_nudge_enabled', 'idle_nudge_first_minutes', 'idle_nudge_repeat_minutes', 'app_theme', 'mini_dock_mode', 'mini_dock_edge', 'mini_dock_y', 'mini_float_bounds')",
-    );
-    const cfgPatch: Record<string, any> = {};
-    let storedTheme: string | null = null;
-    while (nudgeStmt.step()) {
-      const row = nudgeStmt.getAsObject();
-      const k = String(row.key ?? "");
-      const v = String(row.value ?? "");
-      if (k === "close_to_tray") {
-        closeToTrayEnabled = v !== "false";
-      } else if (k === "idle_nudge_enabled") {
-        cfgPatch.enabled = v !== "false";
-      } else if (k === "idle_nudge_first_minutes") {
-        cfgPatch.firstMinutes = Number(v);
-      } else if (k === "idle_nudge_repeat_minutes") {
-        cfgPatch.repeatMinutes = Number(v);
-      } else if (k === "app_theme") {
-        storedTheme = v;
-      } else if (k === "mini_dock_mode") {
-        miniDockPrefs.mode = parseMiniDockMode(v);
-      } else if (k === "mini_dock_edge") {
-        miniDockPrefs.edge = parseMiniDockEdge(v);
-      } else if (k === "mini_dock_y") {
-        miniDockPrefs.dockedY = parseMiniDockedY(v);
-      } else if (k === "mini_float_bounds") {
-        miniDockPrefs.floatBounds = parseMiniFloatBounds(v);
-      }
+    try {
+      db.run(
+        `CREATE UNIQUE INDEX IF NOT EXISTS idx_chapters_subject_name_ci ON chapters (LOWER(subject), LOWER(name))`,
+      );
+    } catch {
+      // ignore if pre-existing duplicates prevent index creation
     }
-    nudgeStmt.free();
-    idleNudgeManager.configure(cfgPatch);
-    if (storedTheme === "light" || storedTheme === "dark") {
-      activeWindowTheme = storedTheme;
-    } else {
+
+    try {
+      const nudgeStmt = db.prepare(
+        "SELECT key, value FROM app_settings WHERE key IN ('close_to_tray', 'idle_nudge_enabled', 'idle_nudge_first_minutes', 'idle_nudge_repeat_minutes', 'app_theme', 'mini_dock_mode', 'mini_dock_edge', 'mini_dock_y', 'mini_float_bounds')",
+      );
+      const cfgPatch: Record<string, any> = {};
+      let storedTheme: string | null = null;
+      while (nudgeStmt.step()) {
+        const row = nudgeStmt.getAsObject();
+        const k = String(row.key ?? "");
+        const v = String(row.value ?? "");
+        if (k === "close_to_tray") {
+          closeToTrayEnabled = v !== "false";
+        } else if (k === "idle_nudge_enabled") {
+          cfgPatch.enabled = v !== "false";
+        } else if (k === "idle_nudge_first_minutes") {
+          cfgPatch.firstMinutes = Number(v);
+        } else if (k === "idle_nudge_repeat_minutes") {
+          cfgPatch.repeatMinutes = Number(v);
+        } else if (k === "app_theme") {
+          storedTheme = v;
+        } else if (k === "mini_dock_mode") {
+          miniDockPrefs.mode = parseMiniDockMode(v);
+        } else if (k === "mini_dock_edge") {
+          miniDockPrefs.edge = parseMiniDockEdge(v);
+        } else if (k === "mini_dock_y") {
+          miniDockPrefs.dockedY = parseMiniDockedY(v);
+        } else if (k === "mini_float_bounds") {
+          miniDockPrefs.floatBounds = parseMiniFloatBounds(v);
+        }
+      }
+      nudgeStmt.free();
+      idleNudgeManager.configure(cfgPatch);
+      if (storedTheme === "light" || storedTheme === "dark") {
+        activeWindowTheme = storedTheme;
+      } else {
+        activeWindowTheme = nativeTheme.shouldUseDarkColors ? "dark" : "light";
+      }
+    } catch {
+      closeToTrayEnabled = true;
       activeWindowTheme = nativeTheme.shouldUseDarkColors ? "dark" : "light";
     }
-  } catch {
-    closeToTrayEnabled = true;
-    activeWindowTheme = nativeTheme.shouldUseDarkColors ? "dark" : "light";
-  }
 
-  saveDatabase();
+    let sessionCount = 0;
+    try {
+      const cntRes = db.exec("SELECT COUNT(*) FROM sessions");
+      sessionCount = Number(cntRes?.[0]?.values?.[0]?.[0] ?? 0);
+    } catch {
+      sessionCount = 0;
+    }
+
+    saveDatabase();
+    console.log(
+      `[DB] Ready (source=${loaded.source}, sessions=${sessionCount}, readOnlyFallback=${dbReadOnlyFallback}, dbPath=${dbPath})`,
+    );
+  } catch (err) {
+    dbInitFailed = true;
+    dbReadOnlyFallback = dbPath ? hasNonEmptyFileOnDisk(dbPath) : false;
+    if (db) {
+      try {
+        db.close?.();
+      } catch {
+        // ignore
+      }
+      db = null;
+    }
+    throw err;
+  }
 }
 
 function getDbPath(): string {
+  let userData: string;
   try {
-    const userData = app.getPath("userData");
-    if (!fs.existsSync(userData)) {
-      fs.mkdirSync(userData, { recursive: true });
-    }
-    return app.isPackaged
-      ? path.join(userData, "lapwork.db")
-      : path.join(userData, "lapwork-dev.db");
-  } catch (err) {
-    // Fallback to temp directory if userData fails
+    userData = app.getPath("userData");
+  } catch {
+    // Only fall back to temp if Electron cannot resolve userData at all
     return path.join(app.getPath("temp"), "lapwork.db");
   }
+  if (!fs.existsSync(userData)) {
+    fs.mkdirSync(userData, { recursive: true });
+  }
+  return app.isPackaged
+    ? path.join(userData, "lapwork.db")
+    : path.join(userData, "lapwork-dev.db");
 }
 
 function saveDatabase() {
-  if (!db) return;
-  const data = Buffer.from(db.export());
+  if (!db || dbInitFailed || dbReadOnlyFallback) return;
   const dbPath = getDbPath();
-  const tempPath = `${dbPath}.${process.pid}.tmp`;
-  fs.writeFileSync(tempPath, data);
-  let renamed = false;
-  let lastRenameErr: unknown = null;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      fs.renameSync(tempPath, dbPath);
-      renamed = true;
-      break;
-    } catch (err: any) {
-      lastRenameErr = err;
-      const code = err?.code;
-      if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") {
-        break;
-      }
-    }
-  }
-  if (!renamed) {
-    try {
-      // Fallback for Windows AV/indexer transient rename locks: overwrite in place
-      fs.copyFileSync(tempPath, dbPath);
-      renamed = true;
-    } finally {
-      try {
-        if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
-      } catch {}
-    }
-    if (!renamed && lastRenameErr) {
-      throw lastRenameErr;
-    }
+  const res = saveDatabaseSafe({
+    db,
+    dbPath,
+    dbInitFailed,
+    dbReadOnlyFallback,
+  });
+  if (res.blocked) {
+    console.warn(`[DB] saveDatabase blocked (${res.reason}) to protect ${dbPath}`);
   }
 }
 
@@ -3851,6 +3860,10 @@ function createWindow() {
 
 // ===== APP LIFECYCLE =====
 app.whenReady().then(async () => {
+  if (!gotTheLock) {
+    app.quit();
+    return;
+  }
   try {
     if (process.platform === "win32") {
       app.setAppUserModelId("com.lapwork.app");
@@ -3860,10 +3873,26 @@ app.whenReady().then(async () => {
     }
 
     try {
-      await initDatabase();
+      let lastInitErr: unknown = null;
+      const bootRetryDelays = isHiddenVoiceLaunch ? [400, 800, 1200] : [300, 700];
+      for (let attempt = 0; attempt <= bootRetryDelays.length; attempt++) {
+        try {
+          await initDatabase();
+          lastInitErr = null;
+          break;
+        } catch (err) {
+          lastInitErr = err;
+          if (!isTransientFsError(err) || attempt >= bootRetryDelays.length) {
+            throw err;
+          }
+          await new Promise((r) => setTimeout(r, bootRetryDelays[attempt]));
+        }
+      }
+      if (lastInitErr) throw lastInitErr;
     } catch (err) {
+      const errDetail = err instanceof Error ? err.stack || err.message : String(err);
       writeCrashLog(
-        `DB init failed completely: ${err instanceof Error ? err.stack : String(err)}`,
+        `DB init failed completely (cwd=${process.cwd()}, hidden=${isHiddenVoiceLaunch}, dbPath=${lastDbDiagnostics.dbPath}, wasmPath=${lastDbDiagnostics.wasmPath}, searched=${lastDbDiagnostics.searchedWasmPaths.join(";")}): ${errDetail}`,
       );
       dialog.showErrorBox(
         "lapwork",
