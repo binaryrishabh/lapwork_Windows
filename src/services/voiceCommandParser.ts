@@ -680,7 +680,7 @@ export function parseVoiceTranscript(
   // mentioning "timer" never false-triggers.
   if (remainder === null) {
     const commandVerbRe =
-      /^(?:start|begin|pause|hold|break|take|resume|continue|unpause|minus|subtract|remove|deduct|plus|add|save|finish|done|stop|end|next|rename|change|title|discard|delete|cancel|drop|undo|restore|total|daily|today|todays|today's|status|check|current|what|show|open|maximize|hide|minimize|close|quit|exit|band|send|back|peeche|background|go|mic|mute|sleep|standby|go\s+to\s+sleep|voice|rok|ruko|isko|hata)\b/;
+      /^(?:start|begin|shuru|pause|hold|break|take|resume|continue|unpause|minus|subtract|remove|deduct|plus|add|save|finish|complete|done|stop|end|next|rename|change|title|discard|delete|reset|cancel|drop|undo|restore|total|daily|today|todays|today's|status|check|current|what|show|open|expand|full|maximize|hide|minimize|mini|close|quit|exit|band|send|back|peeche|background|go|mic|mute|sleep|stand\s*by|voice|rok|roko|ruko|isko|hata)\b/;
     for (const w of wakeVariants) {
       const escapedWake = w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const boundaryRe = new RegExp(`(?:^|\\s)${escapedWake}\\s+(.+)$`);
@@ -897,7 +897,7 @@ export function parseVoiceTranscript(
   if (
     matchesRelaxedCommand(
       remainder,
-      ['open mini window', 'show mini window', 'mini window kholo', 'mini window open karo', 'mini timer'],
+      ['open mini window', 'show mini window', 'mini window kholo', 'mini window open karo', 'mini timer', 'mini'],
       [],
     )
   ) {
@@ -1235,6 +1235,8 @@ export function parseVoiceTranscript(
         'delete this session',
         'cancel session',
         'drop session',
+        'reset',
+        'cancel',
         'session delete kar do',
         'session hata do',
         'session hatao',
@@ -1499,7 +1501,7 @@ export function parseVoiceTranscript(
   if (
     matchesRelaxedCommand(
       remainder,
-      ['pause', 'pause timer', 'pause session', 'pause the session', 'hold', 'break', 'rok do', 'ruko'],
+      ['pause', 'pause timer', 'pause session', 'pause the session', 'hold', 'break', 'rok do', 'ruko', 'roko', 'rok', 'pause karo'],
       [],
     )
   ) {
@@ -1511,11 +1513,11 @@ export function parseVoiceTranscript(
     return { type: 'resume' };
   }
 
-  // Save / Finish / Done / Stop / End (never discards data)
+  // Save / Finish / Complete / Done / Stop / End (never discards data)
   if (
     matchesRelaxedCommand(
       remainder,
-      ['save', 'finish', 'done', 'stop', 'end'],
+      ['save', 'finish', 'complete', 'done', 'stop', 'end'],
       ['save and reset'],
     )
   ) {
@@ -1543,24 +1545,44 @@ export function parseVoiceTranscript(
     return { type: 'total' };
   }
 
-  // Open / show / maximize main window
+  // Open / show / expand / full / maximize main window
   if (
     matchesRelaxedCommand(
       remainder,
-      ['open window', 'open', 'show window', 'show', 'maximize', 'open app'],
+      ['open window', 'open', 'show window', 'show', 'expand', 'full', 'full window', 'maximize', 'open app'],
       [],
     )
   ) {
     return { type: 'open_window' };
   }
 
-  // Start / Begin
-  if (remainder === 'start' || remainder === 'begin') {
+  // Start / Begin / Shuru
+  if (
+    remainder === 'start' ||
+    remainder === 'begin' ||
+    remainder === 'shuru' ||
+    remainder === 'shuru karo' ||
+    remainder === 'start karo' ||
+    remainder === 'start timer' ||
+    remainder === 'begin timer' ||
+    remainder === 'start the timer'
+  ) {
     return { type: 'start', lectureName: '' };
   }
-  for (const startPrefix of ['start ', 'begin ']) {
+  for (const startPrefix of ['start ', 'begin ', 'shuru ']) {
     if (remainder.startsWith(startPrefix)) {
       const arg = remainder.slice(startPrefix.length).trim();
+      if (
+        !arg ||
+        arg === 'karo' ||
+        arg === 'kar do' ||
+        arg === 'timer' ||
+        arg === 'the timer' ||
+        arg === 'my timer' ||
+        arg === 'session'
+      ) {
+        return { type: 'start', lectureName: '' };
+      }
       const { lectureName, subject } = extractSubjectAndLecture(arg, customTags);
       return {
         type: 'start',

@@ -38,6 +38,7 @@ export default defineConfig({
       input: {
         main: path.resolve(__dirname, 'src/index.html'),
         mini: path.resolve(__dirname, 'src/mini.html'),
+        nudge: path.resolve(__dirname, 'src/nudge.html'),
       },
     },
   },

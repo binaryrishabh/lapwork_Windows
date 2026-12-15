@@ -1,6 +1,6 @@
 {
   "name": "lapwork",
-  "version": "3.8.6",
+  "version": "3.8.7",
   "description": "lapwork - personal productivity tracker",
   "main": "electron/main.js",
   "type": "commonjs",

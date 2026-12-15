@@ -188,8 +188,9 @@ export interface MiniNudgeStatePayload {
   active: boolean;
   durationMs: number;
   idleMinutes: number;
-  target?: 'main' | 'mini';
+  target?: 'main' | 'mini' | 'standalone';
   activatedAtMs?: number;
+  theme?: 'light' | 'dark';
 }
 
 export interface MiniDockStatePayload {
@@ -422,7 +423,10 @@ export interface ElectronAPI {
   appGetIdleNudgeStatus: () => Promise<IdleNudgeLiveStatusPayload>;
   getMiniNudgeState: () => Promise<MiniNudgeStatePayload>;
   getMainNudgeState?: () => Promise<MiniNudgeStatePayload>;
+  getNudgeState?: () => Promise<MiniNudgeStatePayload>;
   setMainNudgeHover?: (hovering: boolean) => Promise<{ ok: boolean }>;
+  setNudgeSnoozeOpen?: (open: boolean) => Promise<{ ok: boolean }>;
+  focusNudgeWindow?: () => Promise<{ ok: boolean }>;
   appSetIdleNudgeConfig: (
     patch: Partial<IdleNudgeConfigPayload>,
   ) => Promise<IdleNudgeStatusPayload>;
@@ -442,6 +446,9 @@ export interface ElectronAPI {
     callback: (payload: MiniNudgeStatePayload) => void,
   ) => () => void;
   onMainNudgeState?: (
+    callback: (payload: MiniNudgeStatePayload) => void,
+  ) => () => void;
+  onNudgeState?: (
     callback: (payload: MiniNudgeStatePayload) => void,
   ) => () => void;
 

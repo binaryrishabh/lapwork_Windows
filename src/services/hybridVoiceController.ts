@@ -9,8 +9,8 @@ import {
   type VoiceCommand,
 } from './voiceCommandParser';
 import {
+  buildOfflineCommandGrammar,
   buildStandbyWakeGrammar,
-  buildVoskGrammar,
   classifyStandbyWakeUtterance,
   getVoskVoiceEngine,
   isWakeGateCircuitTripped,
@@ -499,6 +499,11 @@ export interface HybridStartContext {
     pcm16k: Float32Array,
     grammarJson: string,
   ) => Promise<VoskWakeGateTranscript>;
+  transcribeOfflineVoskFn?: (
+    modelUrl: string,
+    pcm16k: Float32Array,
+    grammarJson?: string,
+  ) => Promise<string>;
   tags: StudyTag[];
   getCommandContext: () => {
     wakeStage: 'off' | 'standby' | 'awake';
@@ -1025,7 +1030,10 @@ export class ElectronHybridVoiceController {
     const mode = context.voskMode === 'open' ? 'open' : 'focused';
     const grammarJson =
       mode === 'focused'
-        ? buildVoskGrammar(context.wakeWord, context.tags)
+        ? buildOfflineCommandGrammar(
+            context.getWakeWord?.() || context.wakeWord,
+            context.tags,
+          )
         : undefined;
 
     const resolvedMicSensitivity =
@@ -1172,6 +1180,7 @@ export class ElectronHybridVoiceController {
     seq: number = this.startSequence,
     options?: {
       localWakeModelUrl?: string;
+      localOfflineVoskUrl?: string;
       bypassActiveCheck?: boolean;
     },
   ): Promise<void> {
@@ -1460,15 +1469,33 @@ export class ElectronHybridVoiceController {
       // Fall through cleanly and replay the EXACT captured PCM clip offline!
     }
 
-    onEvent({ type: 'partial', text: 'Transcribing offline...' });
-    const text = await this.transcribeOffline(segment.pcm16k, context);
-    if (seq !== this.startSequence || !this.active) return;
+    onEvent({ type: 'partial', text: 'Understanding...' });
+    const offlineOut = await this.transcribeOffline(
+      segment.pcm16k,
+      context,
+      options?.localOfflineVoskUrl,
+    );
+    if (
+      !options?.bypassActiveCheck &&
+      (seq !== this.startSequence || !this.active)
+    ) {
+      return;
+    }
 
-    if (text) {
-      this.setLastVoiceDiagnostic(`Last heard: "${text}" (offline)`);
-      onEvent({ type: 'transcript', text });
+    if (offlineOut.text) {
+      this.setLastVoiceDiagnostic(
+        `Last heard: "${offlineOut.text}" (${offlineOut.engine})`,
+      );
+      onEvent({ type: 'transcript', text: offlineOut.text });
+    } else if (offlineOut.error) {
+      this.setLastVoiceDiagnostic(
+        `Local voice error (${offlineOut.engine}): ${offlineOut.error}`,
+      );
+      onEvent({ type: 'partial', text: '' });
     } else {
-      this.setLastVoiceDiagnostic('Last clip: [silence/unrecognized] (offline)');
+      this.setLastVoiceDiagnostic(
+        `Last clip: [silence/unrecognized] (${offlineOut.engine})`,
+      );
       onEvent({ type: 'partial', text: '' });
     }
   }
@@ -1476,42 +1503,64 @@ export class ElectronHybridVoiceController {
   private async transcribeOffline(
     pcm16k: Float32Array,
     context: HybridStartContext,
-  ): Promise<string> {
+    voskUrlOverride?: string,
+  ): Promise<{ text: string; engine: string; error?: string }> {
     // Refresh disk availability if user just downloaded Whisper/Vosk while idle
     await this.refreshElectronRuntimeUrlsIfNeeded();
 
     const st = this.sm.getStatus();
+    let whisperErr: string | undefined;
     if (st.whisperReady && this.hfModelRootUrl && this.ortBaseUrl) {
       try {
         await this.ensureWhisperWorkerReady(
           this.hfModelRootUrl,
           this.ortBaseUrl,
         );
-        return await this.runWhisperTranscribe(pcm16k);
-      } catch {
-        // If Whisper fails, try Vosk secondary backup if present
+        const whisperText = await this.runWhisperTranscribe(pcm16k);
+        if (whisperText) {
+          return { text: whisperText, engine: 'offline-whisper' };
+        }
+      } catch (err: any) {
+        whisperErr = err?.message || 'Whisper decode failed';
       }
     }
 
-    if (st.voskReady && this.voskUrl) {
+    const activeVoskUrl = voskUrlOverride ?? this.voskUrl;
+    if (st.voskReady && activeVoskUrl) {
       try {
         this.sm.setOfflineRamState('loaded');
-        const mode = context.voskMode === 'open' ? 'open' : 'focused';
-        const grammarJson =
-          mode === 'focused'
-            ? buildVoskGrammar(context.wakeWord, context.tags)
-            : undefined;
-        return await transcribePcm16kWithVosk(
-          this.voskUrl,
-          pcm16k,
-          grammarJson,
+        const activeWakeWord = context.getWakeWord?.() || context.wakeWord;
+        const grammarJson = buildOfflineCommandGrammar(
+          activeWakeWord,
+          context.tags,
         );
-      } catch {
-        return '';
+        const voskTransFn =
+          context.transcribeOfflineVoskFn ?? transcribePcm16kWithVosk;
+        const voskText = await voskTransFn(activeVoskUrl, pcm16k, grammarJson);
+        return { text: voskText, engine: 'offline-vosk' };
+      } catch (err: any) {
+        return {
+          text: '',
+          engine: 'offline-vosk',
+          error: err?.message || 'Vosk command decode failed',
+        };
       }
     }
 
-    return '';
+    if (whisperErr) {
+      return { text: '', engine: 'offline-whisper', error: whisperErr };
+    }
+    if (!st.whisperReady && !st.voskReady) {
+      return {
+        text: '',
+        engine: 'offline',
+        error: 'No offline voice model downloaded (Settings -> Voice)',
+      };
+    }
+    return {
+      text: '',
+      engine: st.whisperReady ? 'offline-whisper' : 'offline-vosk',
+    };
   }
 
   private async refreshElectronRuntimeUrlsIfNeeded(): Promise<void> {

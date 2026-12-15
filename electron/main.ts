@@ -78,6 +78,14 @@ import {
   type IdleNudgePayload,
 } from "./idleNudgeManager";
 import {
+  computeStandaloneNudgeBounds,
+  MINI_NUDGE_BASE_EXTRA_HEIGHT,
+  resolveIdleNudgeTarget,
+  STANDALONE_NUDGE_HEIGHT,
+  STANDALONE_NUDGE_SNOOZE_HEIGHT,
+  STANDALONE_NUDGE_WIDTH,
+} from "./idleNudgeMath";
+import {
   synthesizeNeuralTts,
   type NeuralTtsSynthRequest,
 } from "./neuralTtsService";
@@ -379,6 +387,7 @@ app.on("web-contents-created", (_event, contents) => {
 
 let mainWindow: BrowserWindow | null = null;
 let miniWindow: BrowserWindow | null = null;
+let nudgeWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let db: any = null;
 let SQL: any = null;
@@ -610,7 +619,7 @@ function applyMiniLayout(): void {
   const disp = getMiniDisplay();
   const promptActive = isMiniPromptCurrentlyActive();
   const effectiveExtra = promptActive
-    ? Math.max(80, Math.min(180, Math.round(miniPromptExtraHeight || 96)))
+    ? Math.max(64, Math.min(180, Math.round(miniPromptExtraHeight || MINI_NUDGE_BASE_EXTRA_HEIGHT)))
     : 0;
   const effectiveExpanded =
     miniDockPrefs.mode === "floating" || miniDockExpanded || promptActive;
@@ -687,6 +696,15 @@ function applyWindowThemeColors(theme: "light" | "dark"): void {
   if (miniWindow && !miniWindow.isDestroyed()) {
     try {
       miniWindow.setBackgroundColor(c.surface);
+    } catch {}
+  }
+  if (nudgeWindow && !nudgeWindow.isDestroyed()) {
+    try {
+      nudgeWindow.setBackgroundColor(c.surface);
+      safeSend(nudgeWindow, "nudge:state", {
+        ...latestStandaloneNudgePayload,
+        theme,
+      });
     } catch {}
   }
 }
@@ -815,6 +833,14 @@ let latestMainNudgePayload: IdleNudgePayload = {
   idleMinutes: 0,
 };
 
+let latestStandaloneNudgePayload: IdleNudgePayload = {
+  active: false,
+  durationMs: 0,
+  idleMinutes: 0,
+};
+
+let standaloneNudgeSnoozeOpen = false;
+
 let latestMiniSnapshot: Record<string, any> | null = null;
 let voicePowerSaveBlockerId: number | null = null;
 
@@ -925,6 +951,189 @@ function isCursorOverMiniBounds(): boolean {
   }
 }
 
+function getNudgeDisplay(): Electron.Display {
+  try {
+    if (
+      mainWindow &&
+      !mainWindow.isDestroyed() &&
+      mainWindow.isVisible() &&
+      !mainWindow.isMinimized()
+    ) {
+      return screen.getDisplayMatching(mainWindow.getBounds());
+    }
+    return screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  } catch {
+    return screen.getPrimaryDisplay();
+  }
+}
+
+function applyStandaloneNudgeBounds(): void {
+  if (!nudgeWindow || nudgeWindow.isDestroyed()) return;
+  try {
+    const disp = getNudgeDisplay();
+    const bounds = computeStandaloneNudgeBounds({
+      workArea: disp.workArea,
+      snoozeOpen: standaloneNudgeSnoozeOpen,
+    });
+    nudgeWindow.setMinimumSize(1, 1);
+    nudgeWindow.setMaximumSize(4000, 4000);
+    nudgeWindow.setBounds(bounds);
+    nudgeWindow.setMinimumSize(bounds.width, bounds.height);
+    nudgeWindow.setMaximumSize(bounds.width, bounds.height);
+  } catch {}
+}
+
+function isCursorOverNudgeBounds(): boolean {
+  if (!nudgeWindow || nudgeWindow.isDestroyed() || !nudgeWindow.isVisible()) {
+    return false;
+  }
+  try {
+    const b = nudgeWindow.getBounds();
+    const pt = screen.getCursorScreenPoint();
+    return (
+      pt.x >= b.x &&
+      pt.x <= b.x + b.width &&
+      pt.y >= b.y &&
+      pt.y <= b.y + b.height
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function createNudgeWindow(): Promise<void> {
+  if (nudgeWindow && !nudgeWindow.isDestroyed()) return;
+
+  const disp = getNudgeDisplay();
+  const initialBounds = computeStandaloneNudgeBounds({
+    workArea: disp.workArea,
+    snoozeOpen: standaloneNudgeSnoozeOpen,
+  });
+
+  const nudgeIcon = loadAppIcon("window");
+  const win = new BrowserWindow({
+    x: initialBounds.x,
+    y: initialBounds.y,
+    width: initialBounds.width,
+    height: initialBounds.height,
+    minWidth: STANDALONE_NUDGE_WIDTH,
+    minHeight: STANDALONE_NUDGE_HEIGHT,
+    maxWidth: STANDALONE_NUDGE_WIDTH,
+    maxHeight: STANDALONE_NUDGE_SNOOZE_HEIGHT,
+    frame: false,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    resizable: false,
+    transparent: false,
+    backgroundColor: INK_RULE_THEME[activeWindowTheme].surface,
+    show: false,
+    roundedCorners: true,
+    ...(nudgeIcon ? { icon: nudgeIcon } : {}),
+    webPreferences: {
+      preload: path.join(app.getAppPath(), "electron", "preload.cjs"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      backgroundThrottling: false,
+      webSecurity: false,
+      allowRunningInsecureContent: false,
+    },
+  });
+
+  nudgeWindow = win;
+  try {
+    win.webContents.setBackgroundThrottling(false);
+  } catch {}
+
+  let readyResolve: (() => void) | null = null;
+  const readyPromise = new Promise<void>((resolve) => {
+    readyResolve = resolve;
+  });
+  const readyFallbackTimer = setTimeout(() => {
+    if (readyResolve) {
+      readyResolve();
+      readyResolve = null;
+    }
+  }, 1500);
+
+  const isDev = !app.isPackaged;
+  if (isDev) {
+    win.loadURL("http://localhost:5173/nudge.html");
+  } else {
+    win.loadFile(path.join(app.getAppPath(), "dist", "nudge.html"));
+  }
+
+  win.once("ready-to-show", () => {
+    clearTimeout(readyFallbackTimer);
+    try {
+      win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    } catch {}
+    if (readyResolve) {
+      readyResolve();
+      readyResolve = null;
+    }
+  });
+
+  win.webContents.on("did-finish-load", () => {
+    safeSend(win, "nudge:state", {
+      ...latestStandaloneNudgePayload,
+      theme: activeWindowTheme,
+    });
+  });
+
+  win.on("close", (event) => {
+    if (app.isQuitting || isInstallingUpdate) return;
+    event.preventDefault();
+    try {
+      win.hide();
+    } catch {}
+  });
+
+  win.on("closed", () => {
+    clearTimeout(readyFallbackTimer);
+    if (readyResolve) {
+      readyResolve();
+      readyResolve = null;
+    }
+    if (nudgeWindow === win) {
+      nudgeWindow = null;
+    }
+  });
+
+  await readyPromise;
+}
+
+async function showStandaloneNudgeWindow(): Promise<void> {
+  if (!nudgeWindow || nudgeWindow.isDestroyed()) {
+    await createNudgeWindow();
+  }
+  if (!nudgeWindow || nudgeWindow.isDestroyed()) return;
+  applyStandaloneNudgeBounds();
+  try {
+    nudgeWindow.setAlwaysOnTop(true, "screen-saver", 1);
+    if (!nudgeWindow.isVisible()) {
+      nudgeWindow.showInactive();
+    }
+    nudgeWindow.moveTop();
+  } catch {}
+}
+
+function hideStandaloneNudgeWindow(): void {
+  standaloneNudgeSnoozeOpen = false;
+  latestStandaloneNudgePayload = { active: false, durationMs: 0, idleMinutes: 0 };
+  if (nudgeWindow && !nudgeWindow.isDestroyed()) {
+    safeSend(nudgeWindow, "nudge:state", {
+      ...latestStandaloneNudgePayload,
+      theme: activeWindowTheme,
+    });
+    try {
+      if (nudgeWindow.isVisible()) {
+        nudgeWindow.hide();
+      }
+    } catch {}
+  }
+}
+
 const idleNudgeManager = new IdleNudgeManager({
   getTimerStatus: () => currentTimerStatus,
   isMainWindowFocused: () =>
@@ -935,79 +1144,65 @@ const idleNudgeManager = new IdleNudgeManager({
         !mainWindow.isMinimized() &&
         mainWindow.isFocused(),
     ),
-  isMainWindowVisibleActive: () =>
-    Boolean(
-      mainWindow &&
-        !mainWindow.isDestroyed() &&
-        mainWindow.isVisible() &&
-        !mainWindow.isMinimized() &&
-        mainWindow.isFocused(),
-    ),
   isCursorOverMiniWindow: isCursorOverMiniBounds,
-  isPointerOverMainNudge: () => miniMainNudgeHover,
-  showNudgeSurface: async (payload, preferMainWindow) => {
-    const canShowOnMain =
-      preferMainWindow &&
-      Boolean(
-        mainWindow &&
-          !mainWindow.isDestroyed() &&
-          mainWindow.isVisible() &&
-          !mainWindow.isMinimized(),
-      );
-
-    if (canShowOnMain) {
-      miniMainNudgeHover = false;
-      latestNudgePayload = { active: false, durationMs: 0, idleMinutes: 0 };
-      safeSend(miniWindow, "mini-nudge-state", latestNudgePayload);
-      latestMainNudgePayload = { ...payload, target: "main" };
-      safeSend(mainWindow, "main-nudge-state", latestMainNudgePayload);
-      return "main";
-    }
-
-    latestMainNudgePayload = { active: false, durationMs: 0, idleMinutes: 0 };
-    safeSend(mainWindow, "main-nudge-state", latestMainNudgePayload);
-
-    const alreadyOpen = Boolean(
+  isCursorOverStandaloneNudge: isCursorOverNudgeBounds,
+  showNudgeSurface: async (payload) => {
+    const isMiniOpen = Boolean(
       miniWindow && !miniWindow.isDestroyed() && miniWindow.isVisible(),
     );
-    if (!alreadyOpen) {
-      idleNudgeManager.markOpenedByNudge(true);
-    }
-    miniPromptExtraHeight = Math.max(miniPromptExtraHeight, 108);
-    latestNudgePayload = { ...payload, target: "mini" };
+    const target = resolveIdleNudgeTarget({
+      windowMode: windowModeState.getMode(),
+      isMiniWindowOpen: isMiniOpen,
+    });
 
-    if (!miniWindow || miniWindow.isDestroyed()) {
-      await createMiniWindow({ focus: false });
-    } else if (!miniWindow.isVisible()) {
-      applyMiniLayout();
-      miniWindow.showInactive();
-      enforceMiniAlwaysOnTop(miniWindow, { allowMoveTop: true });
-      startMiniTopmostWatchdog(miniWindow);
-    } else {
-      applyMiniLayout();
-      enforceMiniAlwaysOnTop(miniWindow, { allowMoveTop: true });
-      startMiniTopmostWatchdog(miniWindow);
-    }
-    safeSend(miniWindow, "mini-nudge-state", latestNudgePayload);
-    return "mini";
-  },
-  hideNudgeMiniWindow: () => {
-    miniMainNudgeHover = false;
-    miniPromptExtraHeight = 0;
-    miniDockExpanded = false;
-    latestNudgePayload = { active: false, durationMs: 0, idleMinutes: 0 };
+    // Zero duplicate overlay inside mainWindow on desktop
     latestMainNudgePayload = { active: false, durationMs: 0, idleMinutes: 0 };
     safeSend(mainWindow, "main-nudge-state", latestMainNudgePayload);
-    if (miniWindow && !miniWindow.isDestroyed()) {
-      miniWindow.close();
+
+    if (target === "mini" && miniWindow && !miniWindow.isDestroyed()) {
+      hideStandaloneNudgeWindow();
+      miniPromptExtraHeight = Math.max(
+        miniPromptExtraHeight,
+        MINI_NUDGE_BASE_EXTRA_HEIGHT,
+      );
+      latestNudgePayload = { ...payload, target: "mini" };
+      applyMiniLayout();
+      enforceMiniAlwaysOnTop(miniWindow, { allowMoveTop: true });
+      startMiniTopmostWatchdog(miniWindow);
+      safeSend(miniWindow, "mini-nudge-state", latestNudgePayload);
+      return "mini";
     }
+
+    // Never open Mini-Window when Mini-Window is not already open!
+    latestNudgePayload = { active: false, durationMs: 0, idleMinutes: 0 };
+    safeSend(miniWindow, "mini-nudge-state", latestNudgePayload);
+
+    standaloneNudgeSnoozeOpen = false;
+    latestStandaloneNudgePayload = {
+      ...payload,
+      target: "standalone",
+      theme: activeWindowTheme,
+    };
+    await showStandaloneNudgeWindow();
+    safeSend(nudgeWindow, "nudge:state", latestStandaloneNudgePayload);
+    return "standalone";
+  },
+  hideStandaloneNudgeWindow: () => {
+    hideStandaloneNudgeWindow();
   },
   sendNudgePayload: (payload) => {
+    latestMainNudgePayload = { active: false, durationMs: 0, idleMinutes: 0 };
+    safeSend(mainWindow, "main-nudge-state", latestMainNudgePayload);
+
     if (!payload.active) {
       miniMainNudgeHover = false;
       latestNudgePayload = { active: false, durationMs: 0, idleMinutes: 0 };
-      latestMainNudgePayload = { active: false, durationMs: 0, idleMinutes: 0 };
-      safeSend(mainWindow, "main-nudge-state", latestMainNudgePayload);
+      latestStandaloneNudgePayload = {
+        active: false,
+        durationMs: 0,
+        idleMinutes: 0,
+      };
+      standaloneNudgeSnoozeOpen = false;
       if (miniPromptExtraHeight > 0) {
         miniPromptExtraHeight = 0;
       }
@@ -1018,17 +1213,21 @@ const idleNudgeManager = new IdleNudgeManager({
         applyMiniLayout();
       }
       safeSend(miniWindow, "mini-nudge-state", latestNudgePayload);
+      safeSend(nudgeWindow, "nudge:state", {
+        ...latestStandaloneNudgePayload,
+        theme: activeWindowTheme,
+      });
       return;
     }
 
-    if (payload.target === "main") {
-      latestMainNudgePayload = payload;
-      safeSend(mainWindow, "main-nudge-state", payload);
+    if (payload.target === "mini") {
+      latestNudgePayload = payload;
+      safeSend(miniWindow, "mini-nudge-state", payload);
       return;
     }
 
-    latestNudgePayload = payload;
-    safeSend(miniWindow, "mini-nudge-state", payload);
+    latestStandaloneNudgePayload = { ...payload, theme: activeWindowTheme };
+    safeSend(nudgeWindow, "nudge:state", latestStandaloneNudgePayload);
   },
 });
 
@@ -1395,6 +1594,9 @@ function hideMainToTray(showBalloon = false): void {
   } finally {
     windowModeState.endTransition(seq);
   }
+  if (idleNudgeManager.isNudgeActive()) {
+    void idleNudgeManager.handoffActiveSurface();
+  }
   if (showBalloon && !shownTrayStandbyBalloon && tray) {
     shownTrayStandbyBalloon = true;
     try {
@@ -1475,6 +1677,9 @@ function bringMainWindowToFront(win: BrowserWindow | null = mainWindow): boolean
     windowModeState.endTransition(seq);
   }
   notifyWindowVisibility("full");
+  if (idleNudgeManager.isNudgeActive()) {
+    void idleNudgeManager.handoffActiveSurface();
+  }
   return true;
 }
 
@@ -1559,6 +1764,9 @@ async function enterMiniWindowMode(options?: {
     windowModeState.endTransition(seq);
   }
   notifyWindowVisibility("mini");
+  if (idleNudgeManager.isNudgeActive()) {
+    void idleNudgeManager.handoffActiveSurface();
+  }
   return true;
 }
 
@@ -1587,6 +1795,9 @@ function minimizeMiniToTaskbar(): void {
     }
   }
   windowModeState.endTransition(seq);
+  if (idleNudgeManager.isNudgeActive()) {
+    void idleNudgeManager.handoffActiveSurface();
+  }
 }
 
 function exitMiniWindowMode(): boolean {
@@ -2947,7 +3158,7 @@ function setupIpcHandlers() {
         };
       } else {
         const promptExtra = isMiniPromptCurrentlyActive()
-          ? Math.max(80, miniPromptExtraHeight || 96)
+          ? Math.max(64, miniPromptExtraHeight || MINI_NUDGE_BASE_EXTRA_HEIGHT)
           : 0;
         const baseH = Math.max(MINI_FLOAT_MIN_HEIGHT, b.height - promptExtra);
         miniDockPrefs = {
@@ -3362,6 +3573,29 @@ function setupIpcHandlers() {
     return latestMainNudgePayload;
   });
 
+  ipcMain.handle("nudge:get-state", () => {
+    return {
+      ...latestStandaloneNudgePayload,
+      theme: activeWindowTheme,
+    };
+  });
+
+  ipcMain.handle("nudge:set-snooze-open", (_event, open: boolean) => {
+    standaloneNudgeSnoozeOpen = Boolean(open);
+    idleNudgeManager.setInteracting(standaloneNudgeSnoozeOpen);
+    applyStandaloneNudgeBounds();
+    return { ok: true };
+  });
+
+  ipcMain.handle("nudge:focus-window", () => {
+    if (nudgeWindow && !nudgeWindow.isDestroyed() && nudgeWindow.isVisible()) {
+      try {
+        nudgeWindow.focus();
+      } catch {}
+    }
+    return { ok: true };
+  });
+
   ipcMain.handle("idle-nudge-set-main-hover", (_event, hovering: boolean) => {
     miniMainNudgeHover = Boolean(hovering);
     return { ok: true };
@@ -3643,7 +3877,6 @@ function setupIpcHandlers() {
   ipcMain.handle(
     "app:open-main-from-presence-pause",
     () => {
-      idleNudgeManager.markOpenedByNudge(false);
       bringMainWindowToFront(mainWindow);
       return { ok: true };
     },
@@ -3757,6 +3990,12 @@ function setupIpcHandlers() {
       if (miniWindow && !miniWindow.isDestroyed()) {
         miniWindow.destroy();
         miniWindow = null;
+      }
+    } catch {}
+    try {
+      if (nudgeWindow && !nudgeWindow.isDestroyed()) {
+        nudgeWindow.destroy();
+        nudgeWindow = null;
       }
     } catch {}
 
@@ -3874,7 +4113,7 @@ async function createMiniWindow(options?: { focus?: boolean }) {
   const effectiveExpanded =
     miniDockPrefs.mode === "floating" || miniDockExpanded || promptActive;
   const effectiveExtra = promptActive
-    ? Math.max(80, Math.min(180, Math.round(miniPromptExtraHeight || 96)))
+    ? Math.max(64, Math.min(180, Math.round(miniPromptExtraHeight || MINI_NUDGE_BASE_EXTRA_HEIGHT)))
     : 0;
   const initialBounds =
     miniDockPrefs.mode === "floating"
@@ -4051,7 +4290,7 @@ async function createMiniWindow(options?: { focus?: boolean }) {
       const b = win.getBounds();
       const d = screen.getDisplayMatching(b);
       const extra = isMiniPromptCurrentlyActive()
-        ? Math.max(80, Math.min(180, Math.round(miniPromptExtraHeight || 96)))
+        ? Math.max(64, Math.min(180, Math.round(miniPromptExtraHeight || MINI_NUDGE_BASE_EXTRA_HEIGHT)))
         : 0;
       const baseH = Math.max(MINI_FLOAT_MIN_HEIGHT, b.height - extra);
       const clamped = clampFloatingBounds(
@@ -4088,8 +4327,15 @@ async function createMiniWindow(options?: { focus?: boolean }) {
     miniDragSession = null;
     miniPromptExtraHeight = 0;
     miniDockExpanded = false;
-    idleNudgeManager.markOpenedByNudge(false);
     miniWindow = null;
+    if (
+      !app.isQuitting &&
+      !isInstallingUpdate &&
+      idleNudgeManager.isNudgeActive() &&
+      idleNudgeManager.getActiveTarget() === "mini"
+    ) {
+      void idleNudgeManager.handoffActiveSurface();
+    }
   });
 
   await readyPromise;
@@ -4544,6 +4790,12 @@ app.on("before-quit", () => {
     if (miniWindow && !miniWindow.isDestroyed()) {
       miniWindow.destroy();
       miniWindow = null;
+    }
+  } catch {}
+  try {
+    if (nudgeWindow && !nudgeWindow.isDestroyed()) {
+      nudgeWindow.destroy();
+      nudgeWindow = null;
     }
   } catch {}
   try {

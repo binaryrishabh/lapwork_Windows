@@ -346,6 +346,139 @@ export function buildVoskGrammar(
   return JSON.stringify(grammarList);
 }
 
+function sanitizeOfflinePhrase(raw: string): string {
+  return (raw || '')
+    .toLowerCase()
+    .replace(/\[unk\]|<unk>/gi, ' ')
+    .replace(/[^a-z\s]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Dedicated phrase-first Lapwork Command Grammar for Offline-only Vosk recognition.
+ * Restricts tiny 36MB Kaldi decoding to exact Lapwork command phrases, wake variants,
+ * multi-char subject/tag phrases, and [unk] (avoiding isolated single-letter noise).
+ */
+export function buildOfflineCommandGrammar(
+  wakeWord = 'timer',
+  customTags: ReadonlyArray<StudyTag> = [],
+): string {
+  const cleanWake = sanitizeOfflinePhrase(wakeWord) || 'timer';
+  const phrases = new Set<string>([
+    cleanWake,
+    'timer',
+    'undo',
+    `hey ${cleanWake}`,
+    `ok ${cleanWake}`,
+    `okay ${cleanWake}`,
+  ]);
+  if (cleanWake !== 'timer') {
+    phrases.add('hey timer');
+    phrases.add('ok timer');
+    phrases.add('okay timer');
+  }
+
+  const coreCommands = [
+    'start',
+    'start timer',
+    'timer start',
+    'resume',
+    'continue',
+    'pause',
+    'pause timer',
+    'timer pause',
+    'stop',
+    'hold',
+    'save',
+    'finish',
+    'complete',
+    'end',
+    'discard',
+    'reset',
+    'cancel',
+    'discard and quit',
+    'quit',
+    'close',
+    'open',
+    'show',
+    'expand',
+    'full',
+    'minimize',
+    'mini',
+    'hide',
+    'sleep',
+    'standby',
+    'break',
+    'take a break',
+    'micro break',
+    'shuru',
+    'shuru karo',
+    'roko',
+    'band karo',
+    'undo discard',
+    'restore',
+    'status',
+    'total',
+    'today total',
+    'save and next',
+    'save and reset',
+    'next',
+    'minus five',
+    'minus ten',
+    'minus fifteen',
+    'plus five',
+    'plus ten',
+    'plus fifteen',
+    'subtract five',
+    'subtract ten',
+    'subtract fifteen',
+    'add five',
+    'add ten',
+    'add fifteen',
+    'skip break',
+    'end break',
+    'pause break',
+    'resume break',
+    'start break',
+    'zen mode',
+    'dark mode',
+    'light mode',
+    'open mini window',
+    'close mini window',
+    'send to back',
+    'mic off',
+  ];
+
+  for (const cmd of coreCommands) {
+    const clean = sanitizeOfflinePhrase(cmd);
+    if (!clean) continue;
+    phrases.add(clean);
+    if (!clean.startsWith(`${cleanWake} `) && !clean.startsWith('timer ')) {
+      phrases.add(`${cleanWake} ${clean}`);
+    }
+  }
+
+  for (const tag of [...ALL_BUILTIN_TAGS, ...customTags]) {
+    const code = sanitizeOfflinePhrase(tag.code);
+    const label = sanitizeOfflinePhrase(tag.label);
+    for (const entry of [code, label]) {
+      if (entry.length >= 2) {
+        phrases.add(entry);
+        phrases.add(`start ${entry}`);
+        phrases.add(`set tag ${entry}`);
+        phrases.add(`rename ${entry}`);
+      }
+    }
+  }
+
+  phrases.delete('[unk]');
+  phrases.delete('unk');
+  const list = Array.from(phrases);
+  list.push('[unk]');
+  return JSON.stringify(list);
+}
+
 const WORKLET_PROCESSOR_CODE = `
 class LapworkMicProcessor extends AudioWorkletProcessor {
   constructor() {
@@ -451,7 +584,7 @@ async function loadVoskModel(modelUrl: string): Promise<Model> {
 
     await new Promise<void>((resolve, reject) => {
       let settled = false;
-      const timer = window.setTimeout(() => {
+      const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
         forceTerminateVoskModel(model);
@@ -461,7 +594,7 @@ async function loadVoskModel(modelUrl: string): Promise<Model> {
       model.on('load', (msg) => {
         if (settled) return;
         settled = true;
-        window.clearTimeout(timer);
+        clearTimeout(timer);
         if (msg && 'result' in msg && msg.result) {
           resolve();
         } else {
@@ -473,7 +606,7 @@ async function loadVoskModel(modelUrl: string): Promise<Model> {
       model.on('error', (msg) => {
         if (settled) return;
         settled = true;
-        window.clearTimeout(timer);
+        clearTimeout(timer);
         forceTerminateVoskModel(model);
         const errText =
           msg && 'error' in msg && typeof msg.error === 'string'
@@ -508,18 +641,27 @@ async function loadVoskModel(modelUrl: string): Promise<Model> {
 }
 
 export const STANDBY_WAKE_GATE_TIMEOUT_MS = 1500;
+export const STANDBY_WAKE_GATE_COLD_TIMEOUT_MS = 4000;
+export const STANDBY_WAKE_GATE_WARM_TIMEOUT_MS = 2500;
+export const OFFLINE_COMMAND_COLD_TIMEOUT_MS = 4000;
+export const OFFLINE_COMMAND_WARM_TIMEOUT_MS = 2500;
 export const WAKE_GATE_CIRCUIT_WINDOW_MS = 5 * 60_000;
 export const WAKE_GATE_CIRCUIT_MAX_FAILURES = 3;
 
-let cachedStandbyWakeRecognizer: {
+interface CachedVoskRecognizerEntry {
   model: Model;
   modelUrl: string;
   grammarJson: string;
   recognizer: KaldiRecognizer;
   consecutiveTimeouts: number;
   totalAudioSec: number;
-} | null = null;
+  decodeCount: number;
+}
+
+let cachedStandbyWakeRecognizer: CachedVoskRecognizerEntry | null = null;
+let cachedOfflineCommandRecognizer: CachedVoskRecognizerEntry | null = null;
 let wakeGateInFlight = false;
+let offlineCommandInFlight = false;
 let wakeGateFailureTimestamps: number[] = [];
 let wakeGateCircuitTripped = false;
 let wakeModelLoaderOverride: ((modelUrl: string) => Promise<Model>) | null = null;
@@ -585,8 +727,19 @@ export function releaseStandbyWakeRecognizer(): void {
   wakeGateInFlight = false;
 }
 
+export function releaseOfflineCommandRecognizer(): void {
+  if (cachedOfflineCommandRecognizer) {
+    try {
+      cachedOfflineCommandRecognizer.recognizer.remove();
+    } catch {}
+    cachedOfflineCommandRecognizer = null;
+  }
+  offlineCommandInFlight = false;
+}
+
 export function releaseCachedVoskModel(): void {
   releaseStandbyWakeRecognizer();
+  releaseOfflineCommandRecognizer();
   if (cachedModel) {
     forceTerminateVoskModel(cachedModel);
     cachedModel = null;
@@ -1115,8 +1268,8 @@ export const STANDBY_WAKE_DISTRACTOR_TOKENS: readonly string[] = [
   'to',
 ];
 
-export const STANDBY_WAKE_MIN_WORD_CONF = 0.68;
-export const STANDBY_WAKE_MIN_WORD_DURATION_SEC = 0.16;
+export const STANDBY_WAKE_MIN_WORD_CONF = 0.50;
+export const STANDBY_WAKE_MIN_WORD_DURATION_SEC = 0.12;
 export const STANDBY_WAKE_MIN_CLIP_DURATION_MS = 150;
 export const STANDBY_WAKE_MIN_SPEECH_RMS_DB = -51;
 export const STANDBY_WAKE_MIN_PCM_RMS = 0.004;
@@ -1408,30 +1561,82 @@ export function classifyStandbyWakeUtterance(params: {
   };
 }
 
-async function getOrCreateStandbyWakeRecognizer(
+const VOSK_TRAILING_SILENCE_PAD_SAMPLES = 4000; // 250ms @ 16kHz to flush Kaldi final phoneme
+
+export function preparePcm16kForVosk(
+  pcm16k: Float32Array,
+  options?: { trimTrailingSilence?: boolean },
+): Float32Array {
+  if (!pcm16k || pcm16k.length === 0) return pcm16k;
+
+  let slice = pcm16k;
+  if (options?.trimTrailingSilence) {
+    const activeEndSec = estimatePcmActiveSpeechEndSec(pcm16k, 16000);
+    const maxFedSamples =
+      activeEndSec > 0
+        ? Math.min(pcm16k.length, Math.ceil((activeEndSec + 0.22) * 16000))
+        : pcm16k.length;
+    if (maxFedSamples > 0 && maxFedSamples < pcm16k.length) {
+      slice = pcm16k.subarray(0, maxFedSamples);
+    }
+  }
+
+  let peak = 0;
+  for (let i = 0; i < slice.length; i++) {
+    const abs = slice[i] < 0 ? -slice[i] : slice[i];
+    if (abs > peak) peak = abs;
+  }
+
+  const gain =
+    peak > 1e-4 && peak < 0.25 ? Math.min(4.0, 0.6 / peak) : 1.0;
+
+  const out = new Float32Array(slice.length + VOSK_TRAILING_SILENCE_PAD_SAMPLES);
+  if (gain > 1.001) {
+    for (let i = 0; i < slice.length; i++) {
+      const scaled = slice[i] * gain;
+      out[i] = scaled > 1 ? 1 : scaled < -1 ? -1 : scaled;
+    }
+  } else {
+    out.set(slice, 0);
+  }
+  return out;
+}
+
+async function getOrCreateCachedRecognizer(
+  slot: 'standby' | 'offline',
   modelUrl: string,
   grammarJson: string,
+  setWords: boolean,
 ): Promise<{
   recognizer: KaldiRecognizer;
-  cacheEntry: NonNullable<typeof cachedStandbyWakeRecognizer>;
+  cacheEntry: CachedVoskRecognizerEntry;
 }> {
   const model = wakeModelLoaderOverride
     ? await wakeModelLoaderOverride(modelUrl)
     : await loadVoskModel(modelUrl);
 
+  const existing =
+    slot === 'standby'
+      ? cachedStandbyWakeRecognizer
+      : cachedOfflineCommandRecognizer;
+
   if (
-    cachedStandbyWakeRecognizer &&
-    cachedStandbyWakeRecognizer.model === model &&
-    cachedStandbyWakeRecognizer.modelUrl === modelUrl &&
-    cachedStandbyWakeRecognizer.grammarJson === grammarJson
+    existing &&
+    existing.model === model &&
+    existing.modelUrl === modelUrl &&
+    existing.grammarJson === grammarJson
   ) {
     return {
-      recognizer: cachedStandbyWakeRecognizer.recognizer,
-      cacheEntry: cachedStandbyWakeRecognizer,
+      recognizer: existing.recognizer,
+      cacheEntry: existing,
     };
   }
 
-  releaseStandbyWakeRecognizer();
+  if (slot === 'standby') {
+    releaseStandbyWakeRecognizer();
+  } else {
+    releaseOfflineCommandRecognizer();
+  }
 
   let recognizer: KaldiRecognizer;
   if (grammarJson) {
@@ -1443,29 +1648,207 @@ async function getOrCreateStandbyWakeRecognizer(
   } else {
     recognizer = new model.KaldiRecognizer(16000);
   }
-  recognizer.setWords(true);
+  recognizer.setWords(setWords);
 
-  cachedStandbyWakeRecognizer = {
+  const entry: CachedVoskRecognizerEntry = {
     model,
     modelUrl,
     grammarJson,
     recognizer,
     consecutiveTimeouts: 0,
     totalAudioSec: 0,
+    decodeCount: 0,
   };
 
-  return { recognizer, cacheEntry: cachedStandbyWakeRecognizer };
+  if (slot === 'standby') {
+    cachedStandbyWakeRecognizer = entry;
+  } else {
+    cachedOfflineCommandRecognizer = entry;
+  }
+
+  return { recognizer, cacheEntry: entry };
+}
+
+function parseVoskResultEventDetail(msg: any): {
+  rawText: string;
+  words: VoskWakeWordTiming[];
+} {
+  const resObj =
+    msg && 'result' in msg && msg.result ? (msg.result as any) : null;
+  const rawText =
+    resObj && typeof resObj.text === 'string' ? resObj.text.trim() : '';
+  const words: VoskWakeWordTiming[] = Array.isArray(resObj?.result)
+    ? resObj.result
+        .filter(
+          (w: any) =>
+            w &&
+            typeof w.word === 'string' &&
+            Number.isFinite(w.start) &&
+            Number.isFinite(w.end),
+        )
+        .map((w: any) => ({
+          word: String(w.word),
+          start: Number(w.start),
+          end: Number(w.end),
+          conf: Number.isFinite(w.conf) ? Number(w.conf) : undefined,
+        }))
+    : [];
+  return { rawText, words };
+}
+
+async function decodeWithKaldiRecognizer(params: {
+  recognizer: KaldiRecognizer;
+  cacheEntry: CachedVoskRecognizerEntry;
+  fedPcm: Float32Array;
+  timeoutMs: number;
+  onTimeout: () =>
+    | { kind: 'resolve'; value: VoskWakeGateTranscript }
+    | { kind: 'reject'; error: Error };
+  onError: (errMsg: string) => Error;
+}): Promise<VoskWakeGateTranscript> {
+  const { recognizer, cacheEntry, fedPcm, timeoutMs, onTimeout, onError } = params;
+  const clipTimeOffsetSec = cacheEntry.totalAudioSec;
+
+  let onPartialListener: ((ev: Event) => void) | null = null;
+  let onResultListener: ((ev: Event) => void) | null = null;
+  let onErrorListener: ((ev: Event) => void) | null = null;
+
+  try {
+    return await new Promise<VoskWakeGateTranscript>((resolve, reject) => {
+      let settled = false;
+      let sawPartialResult = false;
+      let drainTimer: ReturnType<typeof setTimeout> | null = null;
+      const chunks: Array<{ rawText: string; words: VoskWakeWordTiming[] }> = [];
+
+      const cleanupListeners = () => {
+        if (drainTimer !== null) {
+          clearTimeout(drainTimer);
+          drainTimer = null;
+        }
+        if (onPartialListener) {
+          recognizer.removeEventListener('partialresult', onPartialListener);
+          onPartialListener = null;
+        }
+        if (onResultListener) {
+          recognizer.removeEventListener('result', onResultListener);
+          onResultListener = null;
+        }
+        if (onErrorListener) {
+          recognizer.removeEventListener('error', onErrorListener);
+          onErrorListener = null;
+        }
+      };
+
+      const mergeAndFinish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        cleanupListeners();
+        cacheEntry.consecutiveTimeouts = 0;
+        cacheEntry.decodeCount += 1;
+        const rawText = chunks
+          .map((c) => c.rawText)
+          .filter(Boolean)
+          .join(' ')
+          .trim();
+        const words = chunks.flatMap((c) => c.words);
+        resolve({
+          rawText,
+          text: stripVoskUnknownTokens(rawText),
+          words,
+          clipTimeOffsetSec,
+        });
+      };
+
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        if (chunks.length > 0) {
+          cacheEntry.consecutiveTimeouts = 0;
+          cacheEntry.decodeCount += 1;
+          const rawText = chunks
+            .map((c) => c.rawText)
+            .filter(Boolean)
+            .join(' ')
+            .trim();
+          resolve({
+            rawText,
+            text: stripVoskUnknownTokens(rawText),
+            words: chunks.flatMap((c) => c.words),
+            clipTimeOffsetSec,
+          });
+          return;
+        }
+        const action = onTimeout();
+        if (action.kind === 'resolve') {
+          resolve(action.value);
+        } else {
+          reject(action.error);
+        }
+      }, Math.max(20, timeoutMs));
+
+      onPartialListener = () => {
+        sawPartialResult = true;
+      };
+
+      onResultListener = (ev: Event) => {
+        const parsed = parseVoskResultEventDetail((ev as CustomEvent)?.detail);
+        chunks.push(parsed);
+        if (sawPartialResult || chunks.length >= 2) {
+          mergeAndFinish();
+          return;
+        }
+        // AcceptWaveform emitted an internal endpoint result before retrieveFinalResult();
+        // briefly drain for the trailing FinalResult event without stalling single-event mocks.
+        if (drainTimer === null) {
+          const drainMs = Math.min(30, Math.max(5, Math.floor(timeoutMs / 4)));
+          drainTimer = setTimeout(() => {
+            drainTimer = null;
+            mergeAndFinish();
+          }, drainMs);
+        }
+      };
+
+      onErrorListener = (ev: Event) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        cleanupListeners();
+        const msg = (ev as CustomEvent)?.detail;
+        reject(onError(msg?.error || 'Vosk recognizer error'));
+      };
+
+      recognizer.addEventListener('partialresult', onPartialListener);
+      recognizer.addEventListener('result', onResultListener);
+      recognizer.addEventListener('error', onErrorListener);
+
+      cacheEntry.totalAudioSec += fedPcm.length / 16000;
+      recognizer.acceptWaveformFloat(fedPcm, 16000);
+      recognizer.retrieveFinalResult();
+    });
+  } finally {
+    if (onPartialListener) {
+      recognizer.removeEventListener('partialresult', onPartialListener);
+    }
+    if (onResultListener) {
+      recognizer.removeEventListener('result', onResultListener);
+    }
+    if (onErrorListener) {
+      recognizer.removeEventListener('error', onErrorListener);
+    }
+  }
 }
 
 /**
- * Reuses a SINGLE persistent KaldiRecognizer with the tiny constrained wake grammar
- * (strict 1500ms timeout + in-flight drop guard) so Standby never freezes the renderer.
+ * Reuses a SINGLE persistent KaldiRecognizer with the constrained wake grammar
+ * (4000ms cold / 2500ms warm timeout + in-flight drop guard) so Standby never freezes the renderer.
  */
 export async function transcribeStandbyWakeGateWithVosk(
   modelUrl: string,
   pcm16k: Float32Array,
   grammarJson: string = buildStandbyWakeGrammar('timer'),
-  timeoutMs: number = STANDBY_WAKE_GATE_TIMEOUT_MS,
+  timeoutMs?: number,
   nowFn: () => number = () => Date.now(),
 ): Promise<VoskWakeGateTranscript> {
   if (!modelUrl || pcm16k.length === 0) {
@@ -1479,119 +1862,60 @@ export async function transcribeStandbyWakeGateWithVosk(
   }
 
   wakeGateInFlight = true;
-  let recognizerRef: KaldiRecognizer | null = null;
   let modelRef: Model | null = null;
-  let onResultListener: ((ev: Event) => void) | null = null;
-  let onErrorListener: ((ev: Event) => void) | null = null;
 
   try {
-    const { recognizer, cacheEntry } = await getOrCreateStandbyWakeRecognizer(
+    const { recognizer, cacheEntry } = await getOrCreateCachedRecognizer(
+      'standby',
       modelUrl,
       grammarJson,
+      true,
     );
-    recognizerRef = recognizer;
     modelRef = cacheEntry.model;
 
-    // Trim excess trailing silence (> 160ms) before feeding Vosk so acceptWaveformFloat
-    // does not fire a premature endpoint 'result' before retrieveFinalResult() completes.
-    // Leading samples stay intact so cumulative word timestamps align with segment.pcm16k.
-    const activeEndSec = estimatePcmActiveSpeechEndSec(pcm16k, 16000);
-    const maxFedSamples =
-      activeEndSec > 0
-        ? Math.min(pcm16k.length, Math.ceil((activeEndSec + 0.16) * 16000))
-        : pcm16k.length;
-    const fedPcm =
-      maxFedSamples > 0 && maxFedSamples < pcm16k.length
-        ? pcm16k.subarray(0, maxFedSamples)
-        : pcm16k;
-    const clipTimeOffsetSec = cacheEntry.totalAudioSec;
+    const effectiveTimeoutMs =
+      typeof timeoutMs === 'number'
+        ? timeoutMs
+        : cacheEntry.decodeCount === 0
+          ? STANDBY_WAKE_GATE_COLD_TIMEOUT_MS
+          : STANDBY_WAKE_GATE_WARM_TIMEOUT_MS;
 
-    return await new Promise<VoskWakeGateTranscript>((resolve, reject) => {
-      let settled = false;
-      const cleanupListeners = () => {
-        if (onResultListener) {
-          recognizer.removeEventListener('result', onResultListener);
-          onResultListener = null;
-        }
-        if (onErrorListener) {
-          recognizer.removeEventListener('error', onErrorListener);
-          onErrorListener = null;
-        }
-      };
+    const fedPcm = preparePcm16kForVosk(pcm16k, { trimTrailingSilence: true });
 
-      const finish = (val: VoskWakeGateTranscript) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        cleanupListeners();
-        resolve(val);
-      };
-
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        cleanupListeners();
+    return await decodeWithKaldiRecognizer({
+      recognizer,
+      cacheEntry,
+      fedPcm,
+      timeoutMs: effectiveTimeoutMs,
+      onTimeout: () => {
         cacheEntry.consecutiveTimeouts += 1;
         const timedOutCount = cacheEntry.consecutiveTimeouts;
         const circuitTripped = recordWakeGateFailure(nowFn());
         if (circuitTripped) {
           releaseCachedVoskModel();
           forceTerminateVoskModel(modelRef);
-          reject(
-            new Error(
+          return {
+            kind: 'reject',
+            error: new Error(
               `Wake gate circuit breaker tripped after ${WAKE_GATE_CIRCUIT_MAX_FAILURES} failures in 5m.`,
             ),
-          );
-          return;
+          };
         }
         if (timedOutCount >= 2) {
           releaseStandbyWakeRecognizer();
-          reject(
-            new Error(
-              `Wake gate timed out twice consecutively (${timeoutMs}ms).`,
+          return {
+            kind: 'reject',
+            error: new Error(
+              `Wake gate timed out twice consecutively (${effectiveTimeoutMs}ms).`,
             ),
-          );
-          return;
+          };
         }
-        resolve({ rawText: '', text: '', words: [], timedOut: true });
-      }, Math.max(20, timeoutMs));
-
-      onResultListener = (ev: Event) => {
-        const msg = (ev as CustomEvent)?.detail;
-        cacheEntry.consecutiveTimeouts = 0;
-        const resObj =
-          msg && 'result' in msg && msg.result ? (msg.result as any) : null;
-        const rawText =
-          resObj && typeof resObj.text === 'string' ? resObj.text.trim() : '';
-        const words: VoskWakeWordTiming[] = Array.isArray(resObj?.result)
-          ? resObj.result
-              .filter(
-                (w: any) =>
-                  w &&
-                  typeof w.word === 'string' &&
-                  Number.isFinite(w.start) &&
-                  Number.isFinite(w.end),
-              )
-              .map((w: any) => ({
-                word: String(w.word),
-                start: Number(w.start),
-                end: Number(w.end),
-                conf: Number.isFinite(w.conf) ? Number(w.conf) : undefined,
-              }))
-          : [];
-        finish({
-          rawText,
-          text: stripVoskUnknownTokens(rawText),
-          words,
-          clipTimeOffsetSec,
-        });
-      };
-
-      onErrorListener = (ev: Event) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        cleanupListeners();
+        return {
+          kind: 'resolve',
+          value: { rawText: '', text: '', words: [], timedOut: true },
+        };
+      },
+      onError: (errMsg) => {
         const circuitTripped = recordWakeGateFailure(nowFn());
         if (circuitTripped) {
           releaseCachedVoskModel();
@@ -1599,86 +1923,66 @@ export async function transcribeStandbyWakeGateWithVosk(
         } else {
           releaseStandbyWakeRecognizer();
         }
-        const msg = (ev as CustomEvent)?.detail;
-        reject(new Error(msg?.error || 'Vosk wake recognizer error'));
-      };
-
-      recognizer.addEventListener('result', onResultListener);
-      recognizer.addEventListener('error', onErrorListener);
-
-      cacheEntry.totalAudioSec += fedPcm.length / 16000;
-      recognizer.acceptWaveformFloat(fedPcm, 16000);
-      recognizer.retrieveFinalResult();
+        return new Error(errMsg || 'Vosk wake recognizer error');
+      },
     });
   } finally {
-    if (recognizerRef && onResultListener) {
-      recognizerRef.removeEventListener('result', onResultListener);
-    }
-    if (recognizerRef && onErrorListener) {
-      recognizerRef.removeEventListener('error', onErrorListener);
-    }
     wakeGateInFlight = false;
   }
 }
 
 /**
- * One-shot offline transcription of a 16kHz Float32 speech segment via Vosk.
- * Used as a fallback inside the Hybrid engine if Gemini fails and Whisper
- * has not been downloaded yet.
+ * Offline command transcription of a 16kHz Float32 speech segment via cached
+ * persistent Vosk KaldiRecognizer (4000ms cold / 2500ms warm timeout + clean result draining).
  */
 export async function transcribePcm16kWithVosk(
   modelUrl: string,
   pcm16k: Float32Array,
   grammarJson?: string,
+  timeoutMs?: number,
 ): Promise<string> {
   if (!modelUrl || pcm16k.length === 0) return '';
-  const model = await loadVoskModel(modelUrl);
+  if (offlineCommandInFlight) return '';
 
-  let recognizer: KaldiRecognizer;
-  if (grammarJson) {
-    try {
-      recognizer = new model.KaldiRecognizer(16000, grammarJson);
-    } catch {
-      recognizer = new model.KaldiRecognizer(16000);
-    }
-  } else {
-    recognizer = new model.KaldiRecognizer(16000);
-  }
-  recognizer.setWords(false);
-
+  offlineCommandInFlight = true;
   try {
-    return await new Promise<string>((resolve) => {
-      let settled = false;
-      const done = (text: string) => {
-        if (settled) return;
-        settled = true;
-        window.clearTimeout(timer);
-        resolve(text);
-      };
+    const { recognizer, cacheEntry } = await getOrCreateCachedRecognizer(
+      'offline',
+      modelUrl,
+      grammarJson || '',
+      false,
+    );
 
-      const timer = window.setTimeout(() => done(''), 3000);
+    const effectiveTimeoutMs =
+      typeof timeoutMs === 'number'
+        ? timeoutMs
+        : cacheEntry.decodeCount === 0
+          ? OFFLINE_COMMAND_COLD_TIMEOUT_MS
+          : OFFLINE_COMMAND_WARM_TIMEOUT_MS;
 
-      recognizer.on('result', (msg) => {
-        const rawText =
-          'result' in msg &&
-          msg.result &&
-          'text' in msg.result &&
-          typeof msg.result.text === 'string'
-            ? msg.result.text.trim()
-            : '';
-        done(stripVoskUnknownTokens(rawText));
-      });
-
-      recognizer.on('error', () => done(''));
-
-      recognizer.acceptWaveformFloat(pcm16k, 16000);
-      recognizer.retrieveFinalResult();
+    const fedPcm = preparePcm16kForVosk(pcm16k, { trimTrailingSilence: false });
+    const res = await decodeWithKaldiRecognizer({
+      recognizer,
+      cacheEntry,
+      fedPcm,
+      timeoutMs: effectiveTimeoutMs,
+      onTimeout: () => {
+        releaseOfflineCommandRecognizer();
+        return {
+          kind: 'reject',
+          error: new Error(
+            `Offline Vosk command decode timed out (${effectiveTimeoutMs}ms).`,
+          ),
+        };
+      },
+      onError: (errMsg) => {
+        releaseOfflineCommandRecognizer();
+        return new Error(errMsg || 'Offline Vosk command recognizer error.');
+      },
     });
+
+    return res.text;
   } finally {
-    try {
-      recognizer.remove();
-    } catch {
-      // ignore
-    }
+    offlineCommandInFlight = false;
   }
 }

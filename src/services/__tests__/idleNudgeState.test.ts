@@ -5,6 +5,19 @@ import {
   IdleNudgeStateMachine,
   sanitizeIdleNudgeConfig,
 } from '../../../electron/idleNudgeState';
+import {
+  computeStandaloneNudgeBounds,
+  MINI_NUDGE_BASE_EXTRA_HEIGHT,
+  resolveIdleNudgeTarget,
+  STANDALONE_NUDGE_HEIGHT,
+  STANDALONE_NUDGE_MARGIN,
+  STANDALONE_NUDGE_SNOOZE_HEIGHT,
+  STANDALONE_NUDGE_WIDTH,
+} from '../../../electron/idleNudgeMath';
+import {
+  MINI_EXPANDED_HEIGHT,
+  MINI_EXPANDED_WIDTH,
+} from '../../../electron/miniDockMath';
 
 describe('Smart Idle Blink Nudge State Machine', () => {
   test('1. Nudges after 5m first active-idle wait, repeats every 10m, and respects running timer reset', () => {
@@ -457,5 +470,53 @@ describe('Smart Idle Blink Nudge State Machine', () => {
         nowMs: shownAt + 10_000,
       }).nextNudgeInSeconds,
     ).toBe(1200);
+  });
+
+  test('6. v3.8.7 Idle Blink Nudge routing & standalone bounds: Mini-only when Mini open, 256x80 / 256x126 bottom-right standalone otherwise', () => {
+    // 1. Strict routing rule: 'mini' ONLY when windowMode === 'mini' AND Mini-Window is already open
+    expect(resolveIdleNudgeTarget({ windowMode: 'mini', isMiniWindowOpen: true })).toBe('mini');
+    expect(resolveIdleNudgeTarget({ windowMode: 'mini', isMiniWindowOpen: false })).toBe('standalone');
+    expect(resolveIdleNudgeTarget({ windowMode: 'full', isMiniWindowOpen: false })).toBe('standalone');
+    expect(resolveIdleNudgeTarget({ windowMode: 'full', isMiniWindowOpen: true })).toBe('standalone');
+    expect(resolveIdleNudgeTarget({ windowMode: 'taskbar', isMiniWindowOpen: false })).toBe('standalone');
+    expect(resolveIdleNudgeTarget({ windowMode: 'tray', isMiniWindowOpen: false })).toBe('standalone');
+
+    // 2. Compact base Mini nudge height <= 76px & standalone strictly smaller than Mini (328x132)
+    expect(MINI_NUDGE_BASE_EXTRA_HEIGHT <= 76).toBe(true);
+    expect(STANDALONE_NUDGE_WIDTH).toBe(256);
+    expect(STANDALONE_NUDGE_HEIGHT).toBe(80);
+    expect(STANDALONE_NUDGE_SNOOZE_HEIGHT).toBe(126);
+    expect(STANDALONE_NUDGE_WIDTH).toBeLessThan(MINI_EXPANDED_WIDTH);
+    expect(STANDALONE_NUDGE_HEIGHT).toBeLessThan(MINI_EXPANDED_HEIGHT);
+
+    // 3. Bottom-right workArea positioning & multi-monitor / small-screen clamping
+    const primary = { x: 0, y: 0, width: 1920, height: 1032 };
+    expect(computeStandaloneNudgeBounds({ workArea: primary, snoozeOpen: false })).toEqual({
+      x: 1920 - 256 - STANDALONE_NUDGE_MARGIN,
+      y: 1032 - 80 - STANDALONE_NUDGE_MARGIN,
+      width: 256,
+      height: 80,
+    });
+    expect(computeStandaloneNudgeBounds({ workArea: primary, snoozeOpen: true })).toEqual({
+      x: 1920 - 256 - STANDALONE_NUDGE_MARGIN,
+      y: 1032 - 126 - STANDALONE_NUDGE_MARGIN,
+      width: 256,
+      height: 126,
+    });
+
+    const secondary = { x: -1920, y: 40, width: 1920, height: 1040 };
+    expect(computeStandaloneNudgeBounds({ workArea: secondary, snoozeOpen: false })).toEqual({
+      x: -256 - STANDALONE_NUDGE_MARGIN,
+      y: 40 + 1040 - 80 - STANDALONE_NUDGE_MARGIN,
+      width: 256,
+      height: 80,
+    });
+
+    const tiny = { x: 10, y: 20, width: 200, height: 100 };
+    const tinyBounds = computeStandaloneNudgeBounds({ workArea: tiny, snoozeOpen: true });
+    expect(tinyBounds.x).toBeGreaterThanOrEqual(10);
+    expect(tinyBounds.y).toBeGreaterThanOrEqual(20);
+    expect(tinyBounds.x + tinyBounds.width <= 210).toBe(true);
+    expect(tinyBounds.y + tinyBounds.height <= 120).toBe(true);
   });
 });

@@ -1690,7 +1690,8 @@ function App() {
       </nav>
 
       <MicroBreakPrompt />
-      {mainNudgeState?.active && (
+      {mainNudgeState?.active &&
+        !(typeof window !== 'undefined' && Boolean(window.electronAPI?.getNudgeState)) && (
         <IdleNudgePrompt
           variant="floating"
           idleMinutes={mainNudgeState.idleMinutes}

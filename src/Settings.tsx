@@ -1830,8 +1830,20 @@ function Settings() {
                         marginTop: 2,
                       }}
                     >
-                      {hybridVoiceState?.lastVoiceDiagnostic ||
-                        'Last clip: waiting for speech'}
+                      {(() => {
+                        const engineTag =
+                          hybridVoiceState?.activeBackend === 'offline-vosk'
+                            ? 'Local engine: Vosk en-IN'
+                            : hybridVoiceState?.activeBackend === 'offline-whisper'
+                              ? 'Local engine: Whisper'
+                              : hybridVoiceState?.activeBackend === 'online-gemini'
+                                ? 'Engine: Gemini AI'
+                                : 'Engine: Not configured';
+                        const diag =
+                          hybridVoiceState?.lastVoiceDiagnostic ||
+                          'Last clip: waiting for speech';
+                        return `${engineTag} · ${diag}`;
+                      })()}
                     </span>
                   )}
                 </div>

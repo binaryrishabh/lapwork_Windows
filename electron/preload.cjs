@@ -174,8 +174,12 @@ contextBridge.exposeInMainWorld("electronAPI", {
   appGetIdleNudgeStatus: () => ipcRenderer.invoke("app:get-idle-nudge-status"),
   getMiniNudgeState: () => ipcRenderer.invoke("idle-nudge-get-mini-state"),
   getMainNudgeState: () => ipcRenderer.invoke("idle-nudge-get-main-state"),
+  getNudgeState: () => ipcRenderer.invoke("nudge:get-state"),
   setMainNudgeHover: (hovering) =>
     ipcRenderer.invoke("idle-nudge-set-main-hover", hovering),
+  setNudgeSnoozeOpen: (open) =>
+    ipcRenderer.invoke("nudge:set-snooze-open", open),
+  focusNudgeWindow: () => ipcRenderer.invoke("nudge:focus-window"),
   appSetIdleNudgeConfig: (patch) =>
     ipcRenderer.invoke("app:set-idle-nudge-config", patch),
   snoozeIdleNudge: (minutes) =>
@@ -187,13 +191,14 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.invoke("idle-nudge-set-interacting", interacting),
   resizeMiniForSnooze: (expanded) =>
     ipcRenderer.invoke("mini-resize-for-snooze", expanded),
-  resizeMiniForPrompt: (expanded, extraHeight = 80) =>
+  resizeMiniForPrompt: (expanded, extraHeight = 76) =>
     ipcRenderer.invoke("app:resize-mini-prompt", expanded, extraHeight),
   testIdleNudgeNow: () => ipcRenderer.invoke("idle-nudge-test"),
   onMiniNudgeState: (callback) =>
     subscribeChannel("mini-nudge-state", callback),
   onMainNudgeState: (callback) =>
     subscribeChannel("main-nudge-state", callback),
+  onNudgeState: (callback) => subscribeChannel("nudge:state", callback),
 
   appGetLaunchMode: () => ipcRenderer.invoke("app:get-launch-mode"),
   appGetLoginItem: () => ipcRenderer.invoke("app:get-login-item"),

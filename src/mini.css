@@ -207,8 +207,9 @@ b, strong {
 .mini-prompt-banner.nudge-blink {
   border: 1px solid var(--overtime);
   border-radius: var(--r-1);
-  padding: 8px 10px;
-  margin-bottom: 6px;
+  padding: 5px 8px;
+  margin-bottom: 4px;
+  gap: 4px;
   cursor: pointer;
   animation: lapwork-mini-nudge-blink 1.4s ease-in-out infinite !important;
 }
@@ -216,8 +217,9 @@ b, strong {
 .mini-prompt-banner.nudge-snooze-paused {
   border: 1.5px solid var(--focus);
   border-radius: var(--r-1);
-  padding: 8px 10px;
-  margin-bottom: 6px;
+  padding: 6px 8px;
+  margin-bottom: 4px;
+  gap: 4px;
 }
 
 @media (prefers-reduced-motion: reduce) {

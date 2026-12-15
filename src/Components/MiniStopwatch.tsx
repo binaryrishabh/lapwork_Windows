@@ -343,13 +343,13 @@ function MiniStopwatch() {
     const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
     if (!api) return;
     if (snoozeOpen && nudgeState?.active) {
-      void api.resizeMiniForPrompt?.(true, 112);
+      void api.resizeMiniForPrompt?.(true, 108);
     } else if (nudgeState?.active) {
-      void api.resizeMiniForPrompt?.(true, 96);
+      void api.resizeMiniForPrompt?.(true, 76);
     } else if (snapshot.microBreak) {
       void api.resizeMiniForPrompt?.(true, 88);
     } else {
-      void api.resizeMiniForPrompt?.(false, 80);
+      void api.resizeMiniForPrompt?.(false, 76);
     }
   }, [hasPromptBanner, snoozeOpen, nudgeState?.active, snapshot.microBreak]);
 

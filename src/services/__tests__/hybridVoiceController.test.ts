@@ -38,10 +38,14 @@ import {
   isGenuineConnectivityError,
 } from '../hybridVoiceController';
 import {
+  buildOfflineCommandGrammar,
   buildStandbyWakeGrammar,
   classifyStandbyWakeUtterance,
   getStandbyWakeRecognizerDebugInfo,
   isWakeGateCircuitTripped,
+  preparePcm16kForVosk,
+  releaseCachedVoskModel,
+  releaseOfflineCommandRecognizer,
   releaseStandbyWakeRecognizer,
   resetWakeGateCircuitBreaker,
   resolveStandbyWakeMinSpeechRmsDb,
@@ -49,6 +53,7 @@ import {
   STANDBY_WAKE_DISTRACTOR_TOKENS,
   STANDBY_WAKE_GATE_TIMEOUT_MS,
   STANDBY_WAKE_MIN_WORD_CONF,
+  transcribePcm16kWithVosk,
   transcribeStandbyWakeGateWithVosk,
 } from '../voskVoiceEngine';
 import {
@@ -3434,9 +3439,9 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
     }
   });
 
-  test('v3.8.3: Standby false-wake elimination rejects distractors, low confidence, sub-160ms glitches, and noise floor while passing genuine Timer', () => {
+  test('v3.8.3: Standby false-wake elimination rejects distractors, low confidence, sub-120ms glitches, and noise floor while passing genuine Timer', () => {
     expect(STANDBY_WAKE_DISTRACTOR_TOKENS.length).toBeGreaterThanOrEqual(25);
-    expect(STANDBY_WAKE_MIN_WORD_CONF).toBe(0.68);
+    expect(STANDBY_WAKE_MIN_WORD_CONF).toBe(0.5);
 
     const bareWakePcm = new Float32Array(16000);
     for (let i = 1400; i < 7400; i++) {
@@ -3888,5 +3893,244 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
         wakeWord: 'timer',
       }),
     ).toEqual({ action: 'wake_only', wakeTranscript: 'timer' });
+  });
+
+  test('v3.8.7 fixes: Offline command grammar, PCM16k scaling/padding, dual-result draining, laptop-mic wake calibration, and Offline-only Understanding -> Heard flow', async () => {
+    // 1. Dedicated Lapwork Offline Command Grammar contains required phrases & excludes single-letter noise
+    const grammar = JSON.parse(
+      buildOfflineCommandGrammar('Timer', [
+        { code: 'OS', label: 'Operating Systems', colorToken: 'subject-os' },
+      ]),
+    ) as string[];
+    expect(grammar[grammar.length - 1]).toBe('[unk]');
+    for (const required of [
+      'timer',
+      'undo',
+      'start',
+      'start timer',
+      'timer start',
+      'resume',
+      'continue',
+      'pause',
+      'pause timer',
+      'timer pause',
+      'stop',
+      'hold',
+      'save',
+      'finish',
+      'complete',
+      'end',
+      'discard',
+      'reset',
+      'cancel',
+      'discard and quit',
+      'quit',
+      'close',
+      'open',
+      'show',
+      'expand',
+      'full',
+      'minimize',
+      'mini',
+      'hide',
+      'sleep',
+      'standby',
+      'break',
+      'take a break',
+      'micro break',
+      'shuru',
+      'shuru karo',
+      'roko',
+      'band karo',
+      'operating systems',
+      'start operating systems',
+    ]) {
+      expect(grammar).toContain(required);
+    }
+    for (const noise of ['a', 'b', 'c', 'd', 'e', 'f']) {
+      expect(grammar).not.toContain(noise);
+    }
+
+    // 2. Parser maps offline synonyms cleanly (complete, shuru karo, roko, expand, full, mini, reset, cancel, start timer)
+    expect(parseVoiceTranscript('start timer', 'timer', [], { allowWithoutWakeWord: true })).toEqual({
+      type: 'start',
+      lectureName: '',
+    });
+    expect(parseVoiceTranscript('shuru karo', 'timer', [], { allowWithoutWakeWord: true })).toEqual({
+      type: 'start',
+      lectureName: '',
+    });
+    expect(parseVoiceTranscript('roko', 'timer', [], { allowWithoutWakeWord: true })).toEqual({
+      type: 'pause',
+    });
+    expect(parseVoiceTranscript('complete', 'timer', [], { allowWithoutWakeWord: true })).toEqual({
+      type: 'save',
+    });
+    expect(parseVoiceTranscript('reset', 'timer', [], { allowWithoutWakeWord: true })).toEqual({
+      type: 'discard',
+    });
+    expect(parseVoiceTranscript('cancel', 'timer', [], { allowWithoutWakeWord: true })).toEqual({
+      type: 'discard',
+    });
+    expect(parseVoiceTranscript('expand', 'timer', [], { allowWithoutWakeWord: true })).toEqual({
+      type: 'open_window',
+    });
+    expect(parseVoiceTranscript('full', 'timer', [], { allowWithoutWakeWord: true })).toEqual({
+      type: 'open_window',
+    });
+    expect(parseVoiceTranscript('mini', 'timer', [], { allowWithoutWakeWord: true })).toEqual({
+      type: 'app_action',
+      action: 'open_mini_window',
+    });
+    expect(parseVoiceTranscript('Timer save and reset')).toEqual({ type: 'save' });
+
+    // 3. preparePcm16kForVosk keeps Float32 in [-1, 1] (no 32768 double-scaling), boosts soft mic input, and appends 250ms silence pad
+    const quietClip = new Float32Array(8000);
+    for (let i = 0; i < 8000; i++) quietClip[i] = Math.sin(i * 0.1) * 0.05;
+    const prepped = preparePcm16kForVosk(quietClip);
+    expect(prepped.length).toBe(8000 + 4000);
+    let maxVal = 0;
+    for (let i = 0; i < 8000; i++) {
+      maxVal = Math.max(maxVal, Math.abs(prepped[i]));
+    }
+    expect(maxVal).toBeGreaterThan(0.18);
+    expect(maxVal <= 1.0).toBe(true);
+    expect(prepped[11999]).toBe(0);
+
+    // 4. Standby wake accepts calibrated laptop-mic confidence (0.55) and duration (0.13s)
+    const wakePcm = new Float32Array(16000);
+    for (let i = 1000; i < 7000; i++) wakePcm[i] = Math.sin(i * 0.1) * 0.12;
+    expect(
+      classifyStandbyWakeUtterance({
+        rawText: 'timer',
+        words: [{ word: 'timer', start: 0.1, end: 0.23, conf: 0.55 }],
+        pcm16k: wakePcm,
+        speechDurationMs: 320,
+        speechRmsDb: -28,
+        wakeWord: 'timer',
+      }),
+    ).toEqual({ action: 'wake_only', wakeTranscript: 'timer' });
+
+    // 5. KaldiRecognizer dual-result draining: internal endpoint 'result' + trailing retrieveFinalResult() 'result' are BOTH captured
+    let offlineCreated = 0;
+    class DualEndpointMockRecognizer extends EventTarget {
+      setWords(_v: boolean) {}
+      acceptWaveformFloat(_pcm: Float32Array, _sr: number) {
+        queueMicrotask(() => {
+          // Simulate internal endpoint firing on leading breath before actual command arrives in FinalResult
+          this.dispatchEvent(
+            new CustomEvent('result', {
+              detail: { result: { text: 'timer' } },
+            }),
+          );
+        });
+      }
+      retrieveFinalResult() {
+        setTimeout(() => {
+          this.dispatchEvent(
+            new CustomEvent('result', {
+              detail: { result: { text: 'start' } },
+            }),
+          );
+        }, 5);
+      }
+      remove() {}
+    }
+
+    const dualModel = {
+      KaldiRecognizer: function () {
+        offlineCreated += 1;
+        return new DualEndpointMockRecognizer();
+      } as any,
+    } as any;
+
+    setStandbyWakeModelLoaderForTest(async () => dualModel);
+    try {
+      const cmdGrammar = buildOfflineCommandGrammar('timer');
+      const t1 = await transcribePcm16kWithVosk('http://127.0.0.1/mock.tar.gz', quietClip, cmdGrammar);
+      const t2 = await transcribePcm16kWithVosk('http://127.0.0.1/mock.tar.gz', quietClip, cmdGrammar);
+      expect(t1).toBe('timer start');
+      expect(t2).toBe('timer start');
+      expect(offlineCreated).toBe(1); // Persistent offline recognizer reused cleanly
+    } finally {
+      releaseOfflineCommandRecognizer();
+      releaseCachedVoskModel();
+      setStandbyWakeModelLoaderForTest(null);
+    }
+
+    // 6. Offline-only ElectronHybridVoiceController emits Understanding... -> transcript -> Last heard diagnostic
+    const ctrl = new ElectronHybridVoiceController();
+    (ctrl as any).sm.updateConfig({
+      mode: 'offline',
+      geminiConfigured: false,
+      sileroReady: true,
+      whisperReady: false,
+      voskReady: true,
+      isOnline: false,
+    });
+    const emitted: any[] = [];
+    const offlineCtx = {
+      wakeWord: 'timer',
+      tags: [],
+      transcribeOfflineVoskFn: async (_url: string, _pcm: Float32Array, g?: string) => {
+        expect(g).toBeDefined();
+        const list = JSON.parse(g!) as string[];
+        expect(list).toContain('timer start');
+        return 'timer start';
+      },
+      getCommandContext: () => ({
+        wakeStage: 'standby' as const,
+        activeTimer: {
+          status: 'idle' as const,
+          lectureName: '',
+          subject: 'General',
+          netMinutes: 0,
+        },
+        tags: [],
+        canUndoDiscard: false,
+      }),
+    };
+
+    await ctrl.handleSpeechSegment(
+      {
+        pcm16k: quietClip,
+        wavBytes: new Uint8Array([1, 2, 3]),
+        wavBase64: 'T1JJRw==',
+        durationMs: 500,
+        speechDurationMs: 420,
+        speechRmsDb: -24,
+      },
+      offlineCtx,
+      (ev) => emitted.push(ev),
+      0,
+      { localOfflineVoskUrl: 'http://127.0.0.1/mock.tar.gz', bypassActiveCheck: true },
+    );
+    expect(emitted.some((e) => e.type === 'partial' && e.text === 'Understanding...')).toBe(true);
+    expect(emitted.some((e) => e.type === 'transcript' && e.text === 'timer start')).toBe(true);
+    expect(ctrl.getSnapshot().lastVoiceDiagnostic).toBe('Last heard: "timer start" (offline-vosk)');
+
+    // Error propagation in Offline-only surfaces exact diagnostic instead of swallowing silently
+    emitted.length = 0;
+    await ctrl.handleSpeechSegment(
+      {
+        pcm16k: quietClip,
+        wavBytes: new Uint8Array([1, 2, 3]),
+        wavBase64: 'T1JJRw==',
+        durationMs: 500,
+        speechDurationMs: 420,
+        speechRmsDb: -24,
+      },
+      {
+        ...offlineCtx,
+        transcribeOfflineVoskFn: async () => {
+          throw new Error('Vosk worker failed to load speech model.');
+        },
+      },
+      (ev) => emitted.push(ev),
+      0,
+      { localOfflineVoskUrl: 'http://127.0.0.1/mock.tar.gz', bypassActiveCheck: true },
+    );
+    expect(ctrl.getSnapshot().lastVoiceDiagnostic).toContain('Vosk worker failed to load speech model.');
+    expect(emitted[emitted.length - 1]).toEqual({ type: 'partial', text: '' });
   });
 });
