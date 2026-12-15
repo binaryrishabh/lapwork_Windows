@@ -6,13 +6,22 @@ import initSqlJs from 'sql.js';
 import {
   buildSqlWasmCandidates,
   defaultDbFsOps,
+  formatIstDateKey,
   hasValidSqliteHeader,
+  isGoogleDriveAvailable,
   isNonEmptyDatabaseInstance,
+  listMirrorSnapshots,
   loadOrRecoverDatabase,
+  MIRROR_LATEST_FILENAME,
+  MirrorBackupScheduler,
   openAndValidateSqlDatabase,
+  pruneOldMirrorSnapshots,
   readFileWithRetry,
+  resolveDefaultMirrorBackupDir,
   resolveSqlWasmBinary,
   saveDatabaseSafe,
+  writeMirrorBackup,
+  writeMirrorBackupSync,
 } from '../../../electron/dbStorage';
 
 let cachedSql: any = null;
@@ -272,6 +281,205 @@ describe('dbStorage (v3.8.4 startup resilience & non-clobber guard)', () => {
 
       // Original file on disk must remain byte-for-byte untouched
       expect(fs.readFileSync(dbPath).equals(seededBuf)).toBe(true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('7. v3.8.5 Mirror directory resolution prefers G:\\My Drive\\Lapwork-Backups when available and falls back to Documents', () => {
+    const driveDir = resolveDefaultMirrorBackupDir({
+      googleDriveRoot: 'G:\\My Drive',
+      documentsDir: 'C:\\Users\\Test\\Documents',
+      existsSync: (p) => p === 'G:\\My Drive',
+    });
+    expect(driveDir).toBe(path.join('G:\\My Drive', 'Lapwork-Backups'));
+    expect(isGoogleDriveAvailable('G:\\My Drive', (p) => p === 'G:\\My Drive')).toBe(true);
+
+    const docsDir = resolveDefaultMirrorBackupDir({
+      googleDriveRoot: 'G:\\My Drive',
+      documentsDir: 'C:\\Users\\Test\\Documents',
+      existsSync: () => false,
+    });
+    expect(docsDir).toBe(path.join('C:\\Users\\Test\\Documents', 'Lapwork-Backups'));
+    expect(isGoogleDriveAvailable('G:\\My Drive', () => false)).toBe(false);
+  });
+
+  test('8. v3.8.5 writeMirrorBackup writes atomic lapwork-latest.db + IST daily snapshot, prunes >14d files, and survives unwritable target', async () => {
+    const tmpDir = makeTestTempDir();
+    try {
+      const mirrorDir = path.join(tmpDir, 'Lapwork-Backups');
+      const dbBuf = await createSeededDbBuffer('mirror-1', 'Mirror Snapshot');
+
+      // Pick a UTC time where IST is already next calendar date (2026-12-15T19:00:00Z == 2026-12-16 00:30 IST)
+      const nowMs = Date.parse('2026-12-15T19:00:00Z');
+      expect(formatIstDateKey(nowMs)).toBe('2026-12-16');
+
+      fs.mkdirSync(mirrorDir, { recursive: true });
+      fs.writeFileSync(path.join(mirrorDir, 'lapwork-2026-12-01.db'), dbBuf); // 15 days older than 2026-12-16 -> prune
+      fs.writeFileSync(path.join(mirrorDir, 'lapwork-2026-12-02.db'), dbBuf); // exactly 14 days old -> keep
+      fs.writeFileSync(path.join(mirrorDir, 'lapwork-2026-12-10.db'), dbBuf); // 6 days old -> keep
+
+      const writeRes = await writeMirrorBackup({
+        data: dbBuf,
+        mirrorDir,
+        nowMs,
+        retentionDays: 14,
+      });
+      expect(writeRes.ok).toBe(true);
+      expect(writeRes.latestPath).toBe(path.join(mirrorDir, MIRROR_LATEST_FILENAME));
+      expect(writeRes.dailyPath).toBe(path.join(mirrorDir, 'lapwork-2026-12-16.db'));
+      expect(fs.existsSync(writeRes.latestPath)).toBe(true);
+      expect(fs.existsSync(writeRes.dailyPath)).toBe(true);
+      expect(writeRes.prunedFiles).toEqual(['lapwork-2026-12-01.db']);
+      expect(fs.existsSync(path.join(mirrorDir, 'lapwork-2026-12-01.db'))).toBe(false);
+      expect(fs.existsSync(path.join(mirrorDir, 'lapwork-2026-12-02.db'))).toBe(true);
+
+      const snapshots = listMirrorSnapshots(mirrorDir);
+      expect(snapshots.map((s) => s.dateKey)).toEqual([
+        '2026-12-16',
+        '2026-12-10',
+        '2026-12-02',
+      ]);
+
+      // Sync variant + explicit prune helper work identically
+      const syncRes = writeMirrorBackupSync({
+        data: dbBuf,
+        mirrorDir,
+        nowMs: nowMs + 60_000,
+      });
+      expect(syncRes.ok).toBe(true);
+      expect(pruneOldMirrorSnapshots(mirrorDir, nowMs, 14)).toEqual([]);
+
+      // Unwritable target returns ok:false cleanly without throwing
+      const fileInsteadOfDir = path.join(tmpDir, 'not-a-directory');
+      fs.writeFileSync(fileInsteadOfDir, 'block');
+      const failRes = await writeMirrorBackup({
+        data: dbBuf,
+        mirrorDir: path.join(fileInsteadOfDir, 'child'),
+        nowMs,
+      });
+      expect(failRes.ok).toBe(false);
+      expect(typeof failRes.error).toBe('string');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('9. v3.8.5 MirrorBackupScheduler enforces 10s high-value / 15m routine throttling and synchronous flush on quit', async () => {
+    const tmpDir = makeTestTempDir();
+    let virtualNow = Date.parse('2026-12-15T10:00:00Z');
+    const mirrorDir = path.join(tmpDir, 'Lapwork-Backups');
+    const results: Array<{ ok: boolean }> = [];
+    const scheduler = new MirrorBackupScheduler(
+      () => ({ enabled: true, mirrorDir }),
+      (res) => results.push({ ok: res.ok }),
+      () => virtualNow,
+    );
+
+    try {
+      const dbBuf = await createSeededDbBuffer('sched-1', 'Scheduler Session');
+
+      // First high-value save flushes immediately
+      scheduler.notifySaved('high-value', dbBuf, true);
+      await scheduler.flushAsyncNow();
+      expect(results.length).toBe(1);
+      expect(fs.existsSync(path.join(mirrorDir, MIRROR_LATEST_FILENAME))).toBe(true);
+
+      // Burst 3s later is throttled/scheduled (not immediately executed synchronously)
+      virtualNow += 3_000;
+      scheduler.notifySaved('high-value', dbBuf, true);
+      expect(scheduler.hasPendingMirror()).toBe(true);
+      expect(results.length).toBe(1);
+
+      // Routine save 60s later (< 15m) remains throttled until 15m elapses
+      virtualNow += 60_000;
+      scheduler.notifySaved('routine', dbBuf, true);
+      expect(scheduler.hasPendingMirror()).toBe(true);
+      expect(results.length).toBe(1);
+
+      // Quit save forces immediate synchronous write even inside routine cooldown window
+      virtualNow += 2_000;
+      const quitBuf = await createSeededDbBuffer('sched-quit', 'Quit Flush');
+      scheduler.notifySaved('quit', quitBuf, true);
+      expect(results.length).toBe(2);
+      expect(scheduler.hasPendingMirror()).toBe(false);
+
+      const SQL = await getSqlJs();
+      const restored = openAndValidateSqlDatabase(
+        SQL,
+        fs.readFileSync(path.join(mirrorDir, MIRROR_LATEST_FILENAME)),
+      );
+      expect(restored.exec('SELECT id, name FROM sessions')[0].values).toEqual([
+        ['sched-quit', 'Quit Flush'],
+      ]);
+      restored.close();
+    } finally {
+      scheduler.dispose();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('10. v3.8.5 3-tier loadOrRecoverDatabase automatically restores from mirror lapwork-latest.db and newest daily snapshot when primary & .bak are missing or zero-filled', async () => {
+    const tmpDir = makeTestTempDir();
+    try {
+      const SQL = await getSqlJs();
+      const dbPath = path.join(tmpDir, 'lapwork.db');
+      const bakPath = `${dbPath}.bak`;
+      const mirrorDir = path.join(tmpDir, 'Lapwork-Backups');
+
+      const latestBuf = await createSeededDbBuffer('mirror-latest-99', 'Algorithms DP');
+      const res = await writeMirrorBackup({
+        data: latestBuf,
+        mirrorDir,
+        nowMs: Date.parse('2026-12-15T12:00:00Z'),
+      });
+      expect(res.ok).toBe(true);
+
+      // Tier 3A: Corrupt both main DB and .bak -> auto-recovers from mirror lapwork-latest.db and heals main + .bak
+      const zeroCorrupt = Buffer.alloc(86016, 0);
+      fs.writeFileSync(dbPath, zeroCorrupt);
+      fs.writeFileSync(bakPath, zeroCorrupt);
+
+      const recA = await loadOrRecoverDatabase({
+        SQL,
+        dbPath,
+        mirrorDir,
+        retryDelaysMs: [1, 1],
+        sleep: async () => {},
+        now: () => 1700000001000,
+      });
+      expect(recA.source).toBe('mirror');
+      expect(recA.readOnlyFallback).toBe(false);
+      expect(recA.recoveredFromPath).toBe(path.join(mirrorDir, MIRROR_LATEST_FILENAME));
+      expect(recA.db.exec('SELECT id, name FROM sessions')[0].values).toEqual([
+        ['mirror-latest-99', 'Algorithms DP'],
+      ]);
+      recA.db.close();
+      expect(hasValidSqliteHeader(fs.readFileSync(dbPath))).toBe(true);
+      expect(hasValidSqliteHeader(fs.readFileSync(bakPath))).toBe(true);
+
+      // Tier 3B: Corrupt lapwork-latest.db + delete main & .bak -> falls back cleanly to newest dated snapshot
+      const dailyOnlyBuf = await createSeededDbBuffer('mirror-daily-77', 'Compiler Design');
+      fs.writeFileSync(path.join(mirrorDir, 'lapwork-2026-12-14.db'), await createSeededDbBuffer('older', 'Old'));
+      fs.writeFileSync(path.join(mirrorDir, 'lapwork-2026-12-15.db'), dailyOnlyBuf);
+      fs.writeFileSync(path.join(mirrorDir, MIRROR_LATEST_FILENAME), zeroCorrupt);
+      fs.unlinkSync(dbPath);
+      fs.unlinkSync(bakPath);
+
+      const recB = await loadOrRecoverDatabase({
+        SQL,
+        dbPath,
+        mirrorDir,
+        retryDelaysMs: [1, 1],
+        sleep: async () => {},
+        now: () => 1700000002000,
+      });
+      expect(recB.source).toBe('mirror');
+      expect(recB.recoveredFromPath).toBe(path.join(mirrorDir, 'lapwork-2026-12-15.db'));
+      expect(recB.db.exec('SELECT id, name FROM sessions')[0].values).toEqual([
+        ['mirror-daily-77', 'Compiler Design'],
+      ]);
+      recB.db.close();
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

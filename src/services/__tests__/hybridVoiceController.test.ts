@@ -44,6 +44,7 @@ import {
   isWakeGateCircuitTripped,
   releaseStandbyWakeRecognizer,
   resetWakeGateCircuitBreaker,
+  resolveStandbyWakeMinSpeechRmsDb,
   setStandbyWakeModelLoaderForTest,
   STANDBY_WAKE_DISTRACTOR_TOKENS,
   STANDBY_WAKE_GATE_TIMEOUT_MS,
@@ -833,10 +834,13 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
     expect(retryRes.ok).toBe(true);
     expect(attemptCount).toBe(2);
 
-    // 3. Dead-silence-only speech gate (never drops soft/short commands like "Pause" at -44 dB / 260ms)
+    // 3. Dead-silence-only speech gate (never drops brisk 160ms+ wake words or soft speech)
+    expect(
+      shouldDiscardStandbySpeech({ speechDurationMs: 140, speechRmsDb: -20 }),
+    ).toBe(true);
     expect(
       shouldDiscardStandbySpeech({ speechDurationMs: 180, speechRmsDb: -20 }),
-    ).toBe(true);
+    ).toBe(false);
     expect(
       shouldDiscardStandbySpeech({ speechDurationMs: 450, speechRmsDb: -56 }),
     ).toBe(true);
@@ -2796,9 +2800,14 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
     const defaultGrammar = JSON.parse(buildStandbyWakeGrammar('timer')) as string[];
     expect(defaultGrammar.slice(0, 3)).toEqual(['timer', 'undo', '[unk]']);
     expect(defaultGrammar.length).toBeGreaterThanOrEqual(28);
-    expect(defaultGrammar).toContain('time');
+    expect(defaultGrammar).toContain('morning');
+    expect(defaultGrammar).toContain('laptop');
     expect(defaultGrammar).toContain('dinner');
     expect(defaultGrammar).toContain('water');
+    // Hyper-confusable "time"/"tired"/"tight" distractors must stay excluded so "Timer start" is never swallowed
+    expect(defaultGrammar).not.toContain('time');
+    expect(defaultGrammar).not.toContain('tired');
+    expect(defaultGrammar).not.toContain('tight');
     const customGrammarJson = buildStandbyWakeGrammar('  Jarvis ');
     const customGrammar = JSON.parse(customGrammarJson) as string[];
     expect(customGrammar.slice(0, 3)).toEqual(['jarvis', 'undo', '[unk]']);
@@ -3585,5 +3594,299 @@ describe('Gemini Bridge Key Validation & Auto Endpoint Routing (AQ. + AIza)', ()
     useStudyStore.setState({ settings: {}, isHydrated: false });
     await useStudyStore.getState().hydrate();
     expect(useStudyStore.getState().settings.voice_mic_sensitivity).toBe('max');
+  });
+
+  test('v3.8.5 fixes: Online-only bypasses Vosk completely, hot-reloads key/mode changes live, and recovers gracefully from Gemini errors', async () => {
+    resetIsolatedTestStoreState();
+    const ctrl = new ElectronHybridVoiceController();
+    (ctrl as any).sm.updateConfig({
+      mode: 'online',
+      geminiConfigured: true,
+      sileroReady: true,
+      voskReady: true,
+      isOnline: true,
+    });
+
+    let voskCalls = 0;
+    let geminiCalls = 0;
+    const notifications: Array<{ msg: string; level: string }> = [];
+    const emitted: any[] = [];
+    const prevWin = (globalThis as any).window;
+    let nextGeminiResp: any = {
+      ok: true,
+      rawText: JSON.stringify({
+        transcript: 'timer start OS lecture 1',
+        actions: [
+          { intent: 'wake' },
+          { intent: 'start', title: 'OS Lecture 1', tag: 'OS' },
+        ],
+      }),
+      latencyMs: 95,
+    };
+    let statusGeminiConfigured = true;
+    let statusGeminiModel = 'gemini-3.5-flash-lite';
+
+    ctrl.setNotificationCallback((msg, level) => {
+      notifications.push({ msg, level });
+    });
+
+    try {
+      (globalThis as any).window = {
+        electronAPI: {
+          voiceGeminiInterpret: async () => {
+            geminiCalls += 1;
+            return nextGeminiResp;
+          },
+          voiceGetGeminiStatus: async () => ({
+            configured: statusGeminiConfigured,
+            model: statusGeminiModel,
+          }),
+        },
+      };
+
+      const startCtx = {
+        wakeWord: 'timer',
+        localWakeGateEnabled: true,
+        micSensitivity: 'normal' as const,
+        tags: [{ code: 'OS', label: 'Operating Systems', colorToken: 'subject-os' }],
+        transcribeWakeGateFn: async () => {
+          voskCalls += 1;
+          return { rawText: 'timer', text: 'timer', words: [] };
+        },
+        getCommandContext: () => ({
+          wakeStage: ctrl.getSnapshot().wakeStage,
+          activeTimer: {
+            status: 'idle' as const,
+            lectureName: '',
+            subject: 'General',
+            netMinutes: 0,
+          },
+          tags: [{ code: 'OS', label: 'Operating Systems', colorToken: 'subject-os' }],
+          canUndoDiscard: false,
+        }),
+      };
+
+      // 1. Online-only Standby speech bypasses Vosk 100%, emits Understanding..., and transitions to Awake + Command
+      ctrl.setStage('standby');
+      await ctrl.handleSpeechSegment(
+        {
+          pcm16k: new Float32Array(16000),
+          wavBytes: new Uint8Array([1, 2, 3]),
+          wavBase64: 'T1JJR19XQVZfUExBWQ==',
+          durationMs: 1000,
+          speechDurationMs: 700,
+          speechRmsDb: -22,
+        },
+        startCtx,
+        (ev) => emitted.push(ev),
+        0,
+        { localWakeModelUrl: 'http://127.0.0.1:47831/vosk.zip', bypassActiveCheck: true },
+      );
+      expect(voskCalls).toBe(0);
+      expect(geminiCalls).toBe(1);
+      expect(emitted.some((e) => e.type === 'partial' && e.text === 'Understanding...')).toBe(true);
+      expect(
+        emitted.some(
+          (e) =>
+            e.type === 'command' &&
+            e.commands?.some((c: any) => c.type === 'start' && c.lectureName === 'OS Lecture 1'),
+        ),
+      ).toBe(true);
+      expect(ctrl.getSnapshot().lastVoiceDiagnostic).toContain('Gemini');
+      expect(ctrl.getSnapshot().localWakeGateState).toBe('off');
+
+      // 2. Online-only Gemini AUTH error notifies clearly and clears Listening... WITHOUT emitting terminal error
+      emitted.length = 0;
+      notifications.length = 0;
+      ctrl.setStage('standby');
+      nextGeminiResp = {
+        ok: false,
+        errorCode: 'AUTH',
+        error: 'API key not valid',
+        latencyMs: 50,
+      };
+      await ctrl.handleSpeechSegment(
+        {
+          pcm16k: new Float32Array(16000),
+          wavBytes: new Uint8Array([1, 2, 3]),
+          wavBase64: 'T1JJR19XQVZfUExBWQ==',
+          durationMs: 900,
+          speechDurationMs: 600,
+          speechRmsDb: -24,
+        },
+        startCtx,
+        (ev) => emitted.push(ev),
+        0,
+        { localWakeModelUrl: 'http://127.0.0.1:47831/vosk.zip', bypassActiveCheck: true },
+      );
+      expect(voskCalls).toBe(0);
+      expect(geminiCalls).toBe(2);
+      expect(notifications.length).toBe(1);
+      expect(notifications[0].level).toBe('warning');
+      expect(emitted.some((e) => e.type === 'error')).toBe(false);
+      expect(emitted[emitted.length - 1]).toEqual({ type: 'partial', text: '' });
+
+      // 3. Auto mode Vosk timedOut falls back to Gemini cleanly rather than dropping Listening...
+      ctrl.setEngineMode('auto');
+      ctrl.setStage('standby');
+      emitted.length = 0;
+      nextGeminiResp = {
+        ok: true,
+        rawText: JSON.stringify({
+          transcript: 'timer',
+          actions: [{ intent: 'wake' }],
+        }),
+        latencyMs: 80,
+      };
+      const timedOutCtx = {
+        ...startCtx,
+        transcribeWakeGateFn: async () => ({
+          rawText: '',
+          text: '',
+          words: [],
+          timedOut: true,
+        }),
+      };
+      await ctrl.handleSpeechSegment(
+        {
+          pcm16k: new Float32Array(16000),
+          wavBytes: new Uint8Array([1, 2, 3]),
+          wavBase64: 'T1JJR19XQVZfUExBWQ==',
+          durationMs: 700,
+          speechDurationMs: 420,
+          speechRmsDb: -23,
+        },
+        timedOutCtx,
+        (ev) => emitted.push(ev),
+        0,
+        { localWakeModelUrl: 'http://127.0.0.1:47831/vosk.zip', bypassActiveCheck: true },
+      );
+      expect(geminiCalls).toBe(3);
+      expect(emitted.some((e) => e.type === 'command' && e.command?.type === 'wake')).toBe(true);
+
+      // 4. notifyGeminiKeysChanged() resets 2-strike failover back to online-gemini without restart
+      (ctrl as any).sm.onGeminiFailure('NETWORK', 'Drop 1');
+      (ctrl as any).sm.onGeminiFailure('NETWORK', 'Drop 2');
+      expect(ctrl.getSnapshot().inFailover).toBe(true);
+      expect(ctrl.getSnapshot().activeBackend).not.toBe('online-gemini');
+      statusGeminiConfigured = true;
+      const reloaded = await ctrl.notifyGeminiKeysChanged();
+      expect(reloaded.inFailover).toBe(false);
+      expect(reloaded.activeBackend).toBe('online-gemini');
+
+      // 5. Store setSetting live-updates hybridVoiceState for engine mode & wake gate without restart
+      await useStudyStore.getState().setSetting('voice_engine_mode', 'online');
+      expect(useStudyStore.getState().hybridVoiceState.mode).toBe('online');
+      await useStudyStore.getState().setSetting('voice_local_wake_gate', 'false');
+      expect(useStudyStore.getState().hybridVoiceState.localWakeGateState).toBe('off');
+      await useStudyStore.getState().setSetting('voice_engine_mode', 'auto');
+      await useStudyStore.getState().setSetting('voice_local_wake_gate', 'true');
+      expect(useStudyStore.getState().hybridVoiceState.mode).toBe('auto');
+    } finally {
+      getHybridVoiceController().setEngineMode('auto');
+      getHybridVoiceController().setLocalWakeGateEnabled(true);
+      resetIsolatedTestStoreState();
+      await ctrl.stop();
+      if (prevWin === undefined) {
+        delete (globalThis as any).window;
+      } else {
+        (globalThis as any).window = prevWin;
+      }
+    }
+  });
+
+  test('v3.8.5 fixes: Silero active-speech RMS excludes pre-roll silence, fires onSegmentDropped, and normalizes cumulative Vosk clipTimeOffsetSec', async () => {
+    // 1. SileroVadEngine active-speech RMS ignores pre-roll silence & emits captured / dropped segments accurately
+    const captured: any[] = [];
+    const dropped: any[] = [];
+    const vad = new SileroVadEngine();
+    vad.setStage('standby');
+    (vad as any).running = true;
+    (vad as any).callbacks = {
+      onSpeechSegment: (seg: any) => captured.push(seg),
+      onSegmentDropped: (info: any) => dropped.push(info),
+    };
+
+    let probs: number[] = [];
+    let probIdx = 0;
+    (vad as any).session = {
+      run: async () => {
+        const p = probs[probIdx] ?? 0.05;
+        probIdx += 1;
+        return {
+          output: { data: new Float32Array([p]) },
+          stateN: { dispose: () => {} },
+        };
+      },
+    };
+    (vad as any).vadState = { dispose: () => {} };
+    (vad as any).srTensor = { dispose: () => {} };
+
+    const silentFrame = new Float32Array(512).fill(1e-5);
+    const quietSpeechFrame = new Float32Array(512);
+    for (let i = 0; i < 512; i++) {
+      quietSpeechFrame[i] = Math.sin(i * 0.15) * 0.0055; // ~-48.2 dB: passes Normal (-50 dB), would have failed if diluted by 10 silent pre-roll frames!
+    }
+    const ultraQuietFrame = new Float32Array(512).fill(0.0005); // ~-66 dB
+
+    // Run A: 10 silent pre-roll frames + 6 quiet speech frames (192ms) + 20 silent tail frames
+    probs = [
+      ...new Array(10).fill(0.05),
+      ...new Array(6).fill(0.92),
+      ...new Array(20).fill(0.05),
+    ];
+    probIdx = 0;
+    for (let i = 0; i < 10; i++) await (vad as any).processFrame(silentFrame);
+    for (let i = 0; i < 6; i++) await (vad as any).processFrame(quietSpeechFrame);
+    for (let i = 0; i < 20; i++) await (vad as any).processFrame(silentFrame);
+    expect(captured.length).toBe(1);
+    expect(captured[0].speechDurationMs).toBe(192);
+    expect(captured[0].speechRmsDb).toBeGreaterThan(-50);
+    expect(dropped.length).toBe(0);
+
+    // Run B: ultra-quiet segment (-66 dB) fires onSegmentDropped('too-quiet')
+    probs = [...new Array(6).fill(0.92), ...new Array(20).fill(0.05)];
+    probIdx = 0;
+    for (let i = 0; i < 6; i++) await (vad as any).processFrame(ultraQuietFrame);
+    for (let i = 0; i < 20; i++) await (vad as any).processFrame(silentFrame);
+    expect(captured.length).toBe(1);
+    expect(dropped.length).toBe(1);
+    expect(dropped[0].reason).toBe('too-quiet');
+
+    // 2. Sensitivity-adaptive standby Vosk floor (-51 / -54 / -58) + cumulative clipTimeOffsetSec normalization
+    expect(resolveStandbyWakeMinSpeechRmsDb('normal')).toBe(-51);
+    expect(resolveStandbyWakeMinSpeechRmsDb('high')).toBe(-54);
+    expect(resolveStandbyWakeMinSpeechRmsDb('max')).toBe(-58);
+
+    // Build 1.5s clip: "timer" ends at 0.55s in clip, trailing command "start" sits at 0.70s..1.25s.
+    // Cumulative Vosk recognizer offset is 12.0s -> Vosk reports word end at 12.55s!
+    const offsetPcm = new Float32Array(24000);
+    for (let i = 1600; i < 8800; i++) offsetPcm[i] = Math.sin(i * 0.1) * 0.14;
+    for (let i = 11200; i < 20000; i++) offsetPcm[i] = Math.sin(i * 0.12) * 0.14;
+
+    expect(
+      classifyStandbyWakeUtterance({
+        rawText: 'timer',
+        words: [{ word: 'timer', start: 12.1, end: 12.55, conf: 0.96 }],
+        clipTimeOffsetSec: 12.0,
+        pcm16k: offsetPcm,
+        speechDurationMs: 1100,
+        speechRmsDb: -22,
+        micSensitivity: 'normal',
+        wakeWord: 'timer',
+      }),
+    ).toEqual({ action: 'wake_and_forward', wakeTranscript: 'timer' });
+
+    // Soft -49.6 dB "timer" passes normal (-51 dB) floor cleanly
+    expect(
+      classifyStandbyWakeUtterance({
+        rawText: 'timer',
+        words: [{ word: 'timer', start: 0.1, end: 0.5, conf: 0.94 }],
+        speechDurationMs: 416,
+        speechRmsDb: -49.62,
+        micSensitivity: 'normal',
+        wakeWord: 'timer',
+      }),
+    ).toEqual({ action: 'wake_only', wakeTranscript: 'timer' });
   });
 });

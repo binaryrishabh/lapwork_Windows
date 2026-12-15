@@ -232,4 +232,16 @@ contextBridge.exposeInMainWorld("electronAPI", {
   stagingHasSecret: () => ipcRenderer.invoke("staging:has-secret"),
   onStagingStatusUpdated: (callback) =>
     subscribeChannel("staging:status-updated", callback),
+
+  dbGetMirrorBackupStatus: () =>
+    ipcRenderer.invoke("db:get-mirror-backup-status"),
+  dbMirrorBackupNow: () => ipcRenderer.invoke("db:mirror-backup-now"),
+  dbOpenMirrorBackupFolder: () =>
+    ipcRenderer.invoke("db:open-mirror-backup-folder"),
+  dbChooseMirrorBackupDir: () =>
+    ipcRenderer.invoke("db:choose-mirror-backup-dir"),
+  dbRestoreFromMirrorDialog: () =>
+    ipcRenderer.invoke("db:restore-from-mirror-dialog"),
+  onMirrorBackupStatusUpdated: (callback) =>
+    subscribeChannel("db:mirror-backup-status-updated", callback),
 });

@@ -13,7 +13,7 @@ export const AWAKE_MAX_SPEECH_MS = 18000;
 const MAX_STANDBY_FRAMES = Math.ceil(6000 / 32); // 6.0s chatter cap
 const MAX_AWAKE_FRAMES = Math.ceil(AWAKE_MAX_SPEECH_MS / 32); // 18s full sentence cap
 
-export const STANDBY_MIN_DURATION_MS = 200;
+export const STANDBY_MIN_DURATION_MS = 160;
 export const STANDBY_MIN_RMS_DB = -50;
 export const AWAKE_MIN_DURATION_MS = 160;
 export const AWAKE_MIN_RMS_DB = -52;
@@ -142,6 +142,11 @@ export interface SileroVadCallbacks {
   getWakeStage: () => 'off' | 'standby' | 'awake';
   shouldSuppressInput?: () => boolean;
   onSpeechSegment: (segment: CapturedSpeechSegment) => void;
+  onSegmentDropped?: (info: {
+    reason: 'too-short' | 'too-quiet';
+    speechDurationMs: number;
+    speechRmsDb: number;
+  }) => void;
   onLevel?: (level: number) => void;
   onSpeechStateChange?: (isSpeaking: boolean) => void;
   onStatus?: (message: string) => void;
@@ -930,10 +935,8 @@ export class SileroVadEngine {
         this.activeSpeechFramesCount = 0;
         this.activeSpeechSumSq = 0;
         this.activeSpeechSampleCount = 0;
-        const onsetPreRoll = this.preRoll.slice(-3);
-        for (const pre of onsetPreRoll) {
-          accumulateSpeechEnergy(pre);
-        }
+        // Accumulate RMS strictly over active VAD speech frames (not pre-roll silence)
+        // while keeping full pre-roll frames in activeFrames so leading consonants aren't clipped.
         accumulateSpeechEnergy(frame);
         this.activeFrames = [...this.preRoll, new Float32Array(frame)];
         this.preRoll = [];
@@ -987,13 +990,6 @@ export class SileroVadEngine {
     this.isSpeaking = false;
     this.callbacks?.onSpeechStateChange?.(false);
 
-    // Count actual speech frames (excluding trailing silence margin, keeping small tail)
-    const speechFrameCount = frames.length - Math.max(0, silentTail - 4);
-    if (speechFrameCount < MIN_SPEECH_FRAMES) {
-      return;
-    }
-
-    const rawPcm = concatFrames(frames);
     const stage = this.resolveCurrentStage();
     const speechDurationMs = Math.round(
       ((activeFramesCount * FRAME_SAMPLES) / TARGET_SAMPLE_RATE) * 1000,
@@ -1001,6 +997,22 @@ export class SileroVadEngine {
     const speechRms =
       activeSampleCount > 0 ? Math.sqrt(activeSumSq / activeSampleCount) : 0;
     const speechRmsDb = 20 * Math.log10(Math.max(speechRms, 1e-6));
+
+    // Count actual speech frames (excluding trailing silence margin, keeping small tail)
+    const speechFrameCount = frames.length - Math.max(0, silentTail - 4);
+    if (speechFrameCount < MIN_SPEECH_FRAMES) {
+      this.callbacks?.onSegmentDropped?.({
+        reason: 'too-short',
+        speechDurationMs,
+        speechRmsDb,
+      });
+      return;
+    }
+
+    const rawPcm = concatFrames(frames);
+    const profile = getSileroSensitivityProfile(this.micSensitivity);
+    const minDurationMs =
+      stage === 'awake' ? AWAKE_MIN_DURATION_MS : STANDBY_MIN_DURATION_MS;
     if (
       shouldDiscardSpeechSegment(
         stage,
@@ -1008,6 +1020,21 @@ export class SileroVadEngine {
         this.micSensitivity,
       )
     ) {
+      const reason =
+        !Number.isFinite(speechDurationMs) || speechDurationMs < minDurationMs
+          ? 'too-short'
+          : !Number.isFinite(speechRmsDb) ||
+              speechRmsDb <
+                (stage === 'awake'
+                  ? profile.awakeMinRmsDb
+                  : profile.standbyMinRmsDb)
+            ? 'too-quiet'
+            : 'too-short';
+      this.callbacks?.onSegmentDropped?.({
+        reason,
+        speechDurationMs,
+        speechRmsDb,
+      });
       return;
     }
 

@@ -517,6 +517,7 @@ let cachedStandbyWakeRecognizer: {
   grammarJson: string;
   recognizer: KaldiRecognizer;
   consecutiveTimeouts: number;
+  totalAudioSec: number;
 } | null = null;
 let wakeGateInFlight = false;
 let wakeGateFailureTimestamps: number[] = [];
@@ -1076,17 +1077,18 @@ export interface VoskWakeGateTranscript {
   rawText: string;
   text: string;
   words: VoskWakeWordTiming[];
+  clipTimeOffsetSec?: number;
   skippedBusy?: boolean;
   timedOut?: boolean;
 }
 
 export const STANDBY_WAKE_DISTRACTOR_TOKENS: readonly string[] = [
-  'time',
-  'type',
-  'try',
-  'tired',
-  'tight',
-  'tire',
+  'morning',
+  'coffee',
+  'window',
+  'bottle',
+  'laptop',
+  'pencil',
   'dinner',
   'number',
   'paper',
@@ -1115,10 +1117,18 @@ export const STANDBY_WAKE_DISTRACTOR_TOKENS: readonly string[] = [
 
 export const STANDBY_WAKE_MIN_WORD_CONF = 0.68;
 export const STANDBY_WAKE_MIN_WORD_DURATION_SEC = 0.16;
-export const STANDBY_WAKE_MIN_CLIP_DURATION_MS = 180;
-export const STANDBY_WAKE_MIN_SPEECH_RMS_DB = -48;
+export const STANDBY_WAKE_MIN_CLIP_DURATION_MS = 150;
+export const STANDBY_WAKE_MIN_SPEECH_RMS_DB = -51;
 export const STANDBY_WAKE_MIN_PCM_RMS = 0.004;
 export const STANDBY_WAKE_MIN_PCM_PEAK = 0.015;
+
+export function resolveStandbyWakeMinSpeechRmsDb(
+  sensitivity?: VoiceMicSensitivity,
+): number {
+  if (sensitivity === 'max') return -58;
+  if (sensitivity === 'high') return -54;
+  return STANDBY_WAKE_MIN_SPEECH_RMS_DB;
+}
 
 /**
  * Balanced ~32-token Standby wake grammar: configured wakeWord + "undo" + "[unk]"
@@ -1194,8 +1204,10 @@ export function classifyStandbyWakeUtterance(params: {
   rawText: string;
   words?: VoskWakeWordTiming[];
   pcm16k?: Float32Array;
+  clipTimeOffsetSec?: number;
   speechDurationMs?: number;
   speechRmsDb?: number;
+  micSensitivity?: VoiceMicSensitivity;
   wakeWord?: string;
   canUndoDiscard?: boolean;
 }): StandbyWakeClassification {
@@ -1229,9 +1241,10 @@ export function classifyStandbyWakeUtterance(params: {
   ) {
     return { action: 'ignore' };
   }
+  const minSpeechRmsDb = resolveStandbyWakeMinSpeechRmsDb(params.micSensitivity);
   if (
     typeof params.speechRmsDb === 'number' &&
-    params.speechRmsDb < STANDBY_WAKE_MIN_SPEECH_RMS_DB
+    params.speechRmsDb < minSpeechRmsDb
   ) {
     return { action: 'ignore' };
   }
@@ -1327,14 +1340,29 @@ export function classifyStandbyWakeUtterance(params: {
     };
   }
 
+  // Normalize persistent KaldiRecognizer cumulative timestamps into clip-relative seconds
+  const clipDurationSec =
+    params.pcm16k && params.pcm16k.length > 0 ? params.pcm16k.length / 16000 : 0;
+  let wakeEndInClipSec: number | undefined;
+  if (wakeEndSec !== undefined) {
+    if (
+      typeof params.clipTimeOffsetSec === 'number' &&
+      Number.isFinite(params.clipTimeOffsetSec)
+    ) {
+      wakeEndInClipSec = Math.max(0, wakeEndSec - params.clipTimeOffsetSec);
+    } else if (clipDurationSec <= 0 || wakeEndSec <= clipDurationSec + 0.05) {
+      wakeEndInClipSec = wakeEndSec;
+    }
+  }
+
   if (
-    wakeEndSec !== undefined &&
+    wakeEndInClipSec !== undefined &&
     params.pcm16k &&
     params.pcm16k.length > 0
   ) {
     const activeEndSec = estimatePcmActiveSpeechEndSec(params.pcm16k, 16000);
-    const trailingSpeechMs = Math.max(0, (activeEndSec - wakeEndSec) * 1000);
-    if (trailingSpeechMs >= 350) {
+    const trailingSpeechMs = Math.max(0, (activeEndSec - wakeEndInClipSec) * 1000);
+    if (trailingSpeechMs >= 240) {
       return {
         action: 'wake_and_forward',
         wakeTranscript: stripped || wakeWord,
@@ -1423,6 +1451,7 @@ async function getOrCreateStandbyWakeRecognizer(
     grammarJson,
     recognizer,
     consecutiveTimeouts: 0,
+    totalAudioSec: 0,
   };
 
   return { recognizer, cacheEntry: cachedStandbyWakeRecognizer };
@@ -1462,6 +1491,20 @@ export async function transcribeStandbyWakeGateWithVosk(
     );
     recognizerRef = recognizer;
     modelRef = cacheEntry.model;
+
+    // Trim excess trailing silence (> 160ms) before feeding Vosk so acceptWaveformFloat
+    // does not fire a premature endpoint 'result' before retrieveFinalResult() completes.
+    // Leading samples stay intact so cumulative word timestamps align with segment.pcm16k.
+    const activeEndSec = estimatePcmActiveSpeechEndSec(pcm16k, 16000);
+    const maxFedSamples =
+      activeEndSec > 0
+        ? Math.min(pcm16k.length, Math.ceil((activeEndSec + 0.16) * 16000))
+        : pcm16k.length;
+    const fedPcm =
+      maxFedSamples > 0 && maxFedSamples < pcm16k.length
+        ? pcm16k.subarray(0, maxFedSamples)
+        : pcm16k;
+    const clipTimeOffsetSec = cacheEntry.totalAudioSec;
 
     return await new Promise<VoskWakeGateTranscript>((resolve, reject) => {
       let settled = false;
@@ -1540,6 +1583,7 @@ export async function transcribeStandbyWakeGateWithVosk(
           rawText,
           text: stripVoskUnknownTokens(rawText),
           words,
+          clipTimeOffsetSec,
         });
       };
 
@@ -1562,7 +1606,8 @@ export async function transcribeStandbyWakeGateWithVosk(
       recognizer.addEventListener('result', onResultListener);
       recognizer.addEventListener('error', onErrorListener);
 
-      recognizer.acceptWaveformFloat(pcm16k, 16000);
+      cacheEntry.totalAudioSec += fedPcm.length / 16000;
+      recognizer.acceptWaveformFloat(fedPcm, 16000);
       recognizer.retrieveFinalResult();
     });
   } finally {

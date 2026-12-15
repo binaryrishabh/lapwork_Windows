@@ -50,6 +50,7 @@ export interface HybridEngineStatus {
   offlineRamState: OfflineRamState;
   localWakeGateState: 'off' | 'active' | 'preparing' | 'fallback';
   localWakeGateNote: string | null;
+  lastVoiceDiagnostic: string | null;
   inFailover: boolean;
   failoverReason: string | null;
   lastFailoverDetail: { reason: string; timestamp: number } | null;
@@ -114,6 +115,7 @@ export class HybridVoiceStateMachine {
       offlineRamState: 'unloaded',
       localWakeGateState: 'off',
       localWakeGateNote: null,
+      lastVoiceDiagnostic: null,
       inFailover: false,
       failoverReason: null,
       lastFailoverDetail: null,
@@ -299,6 +301,21 @@ export class HybridVoiceStateMachine {
   public setOfflineRamState(ramState: OfflineRamState): void {
     if (this.status.offlineRamState !== ramState) {
       this.status.offlineRamState = ramState;
+      this.emit();
+    }
+  }
+
+  public resetFailureState(): void {
+    this.consecutiveFailureCount = 0;
+    this.firstFailureAtMs = 0;
+    this.quotaCooldownUntilMs = 0;
+    this.cancelStabilityTimer();
+    const changed =
+      this.status.inFailover || this.status.failoverReason !== null;
+    this.status.inFailover = false;
+    this.status.failoverReason = null;
+    this.recomputeBackend();
+    if (changed) {
       this.emit();
     }
   }
@@ -562,6 +579,7 @@ export class ElectronHybridVoiceController {
   private localWakeGateEnabled = true;
   private localWakeGateState: 'off' | 'active' | 'preparing' | 'fallback' = 'off';
   private localWakeGateNote: string | null = null;
+  private lastVoiceDiagnostic: string | null = null;
   private voskWakeGateFailed = false;
   private voskBackgroundPrepInFlight = false;
   private standbyWakeCheckInFlight = false;
@@ -578,6 +596,7 @@ export class ElectronHybridVoiceController {
           ...status,
           localWakeGateState: this.localWakeGateState,
           localWakeGateNote: this.localWakeGateNote,
+          lastVoiceDiagnostic: this.lastVoiceDiagnostic,
         };
         for (const listener of this.statusListeners) {
           listener(merged);
@@ -594,25 +613,47 @@ export class ElectronHybridVoiceController {
       ...this.sm.getStatus(),
       localWakeGateState: this.localWakeGateState,
       localWakeGateNote: this.localWakeGateNote,
+      lastVoiceDiagnostic: this.lastVoiceDiagnostic,
     };
+  }
+
+  private setLastVoiceDiagnostic(diagnostic: string | null): void {
+    if (this.lastVoiceDiagnostic === diagnostic) return;
+    this.lastVoiceDiagnostic = diagnostic;
+    this.emitCurrentSnapshot();
+  }
+
+  private syncLocalWakeGateStatus(): void {
+    const st = this.sm.getStatus();
+    if (!this.localWakeGateEnabled || st.mode !== 'auto') {
+      this.setLocalWakeGateDiagnostics('off', null);
+      return;
+    }
+    if (this.voskWakeGateFailed || isWakeGateCircuitTripped()) {
+      this.setLocalWakeGateDiagnostics(
+        'fallback',
+        this.localWakeGateNote || 'Local wake unavailable — using Gemini Standby gate',
+      );
+      return;
+    }
+    if (this.voskUrl) {
+      this.setLocalWakeGateDiagnostics('active', '0 Gemini calls in Standby');
+    } else {
+      this.setLocalWakeGateDiagnostics('preparing', 'Preparing local wake model');
+    }
   }
 
   public setLocalWakeGateEnabled(enabled: boolean): void {
     this.localWakeGateEnabled = enabled;
     if (!enabled) {
-      this.localWakeGateState = 'off';
-      this.localWakeGateNote = null;
       if (!this.sm.getStatus().inFailover && this.sm.getStatus().mode !== 'offline') {
         releaseCachedVoskModel();
       }
     } else {
       this.voskWakeGateFailed = false;
       resetWakeGateCircuitBreaker();
-      this.localWakeGateState = this.voskUrl ? 'active' : 'preparing';
-      this.localWakeGateNote = this.voskUrl
-        ? '0 Gemini calls in Standby'
-        : 'Preparing local wake model';
     }
+    this.syncLocalWakeGateStatus();
     this.emitCurrentSnapshot();
   }
 
@@ -656,6 +697,17 @@ export class ElectronHybridVoiceController {
 
   public setEngineMode(mode: VoiceEngineMode): void {
     this.sm.updateConfig({ mode });
+    if (mode === 'online') {
+      this.voskWakeGateFailed = false;
+      this.standbyWakeCheckInFlight = false;
+    }
+    this.syncLocalWakeGateStatus();
+    this.emitCurrentSnapshot();
+  }
+
+  public async notifyGeminiKeysChanged(): Promise<HybridEngineStatus> {
+    this.sm.resetFailureState();
+    return this.refreshElectronState();
   }
 
   public setMicSensitivity(sensitivity?: VoiceMicSensitivity): void {
@@ -751,7 +803,7 @@ export class ElectronHybridVoiceController {
 
   public async refreshElectronState(): Promise<HybridEngineStatus> {
     const api = typeof window !== 'undefined' ? window.electronAPI : undefined;
-    if (!api) return this.sm.getStatus();
+    if (!api) return this.getSnapshot();
 
     const [statuses, gemini] = await Promise.all([
       api.voiceGetAllModelStatuses?.().catch(() => null),
@@ -786,6 +838,7 @@ export class ElectronHybridVoiceController {
       patch.geminiModel = gemini.model || 'gemini-3.5-flash-lite';
     }
     this.sm.updateConfig(patch);
+    this.syncLocalWakeGateStatus();
   }
 
   public async start(
@@ -834,7 +887,7 @@ export class ElectronHybridVoiceController {
         context.localWakeGateEnabled ??
         true;
 
-      if (this.localWakeGateEnabled && context.voiceEngineMode !== 'offline') {
+      if (this.localWakeGateEnabled && this.sm.getStatus().mode === 'auto') {
         if (this.voskUrl) {
           this.setLocalWakeGateDiagnostics('active', '0 Gemini calls in Standby');
         } else {
@@ -919,6 +972,15 @@ export class ElectronHybridVoiceController {
           onSpeechSegment: (segment) => {
             if (seq !== this.startSequence || !this.active) return;
             this.enqueueSpeechSegment(segment, context, onEvent, seq);
+          },
+          onSegmentDropped: (info) => {
+            if (seq !== this.startSequence || !this.active) return;
+            onEvent({ type: 'partial', text: '' });
+            this.setLastVoiceDiagnostic(
+              info.reason === 'too-quiet'
+                ? `Last clip: dropped (too quiet ${Math.round(info.speechRmsDb)} dB)`
+                : `Last clip: dropped (too short ${info.speechDurationMs} ms)`,
+            );
           },
           onError: (_code, message) => {
             if (seq !== this.startSequence) return;
@@ -1123,8 +1185,14 @@ export class ElectronHybridVoiceController {
     if (this.sm.shouldUseGemini()) {
       let localGateConfirmedWake = false;
       const effectiveVoskUrl = options?.localWakeModelUrl ?? this.voskUrl;
+      const currentMode = this.sm.getStatus().mode;
+      const resolvedSensitivity =
+        context.getMicSensitivity?.() ?? context.micSensitivity;
 
+      // Local Wake Gate runs ONLY in Auto mode during Standby.
+      // Online-only mode ALWAYS bypasses Vosk completely and sends straight to Gemini.
       if (
+        currentMode === 'auto' &&
         wakeGateEnabled &&
         cmdCtx.wakeStage !== 'awake' &&
         effectiveVoskUrl &&
@@ -1136,6 +1204,7 @@ export class ElectronHybridVoiceController {
           return;
         }
         this.standbyWakeCheckInFlight = true;
+        let fallbackToGeminiReason: string | null = null;
         try {
           const grammarJson = buildStandbyWakeGrammar(activeWakeWord);
           const wakeTransFn =
@@ -1152,59 +1221,85 @@ export class ElectronHybridVoiceController {
             return;
           }
 
-          if (localRes.skippedBusy || localRes.timedOut) {
+          if (localRes.skippedBusy) {
             onEvent({ type: 'partial', text: '' });
+            this.setLastVoiceDiagnostic('Last clip: skipped (wake gate busy)');
             return;
           }
 
-          this.setLocalWakeGateDiagnostics('active', '0 Gemini calls in Standby');
+          if (localRes.timedOut) {
+            fallbackToGeminiReason =
+              'Local wake timed out — falling back to Gemini Standby gate';
+            this.setLocalWakeGateDiagnostics('fallback', fallbackToGeminiReason);
+          } else {
+            this.setLocalWakeGateDiagnostics('active', '0 Gemini calls in Standby');
 
-          const classification = classifyStandbyWakeUtterance({
-            rawText: localRes.rawText || localRes.text,
-            words: localRes.words,
-            pcm16k: segment.pcm16k,
-            speechDurationMs: segment.speechDurationMs,
-            speechRmsDb: segment.speechRmsDb,
-            wakeWord: activeWakeWord,
-            canUndoDiscard: cmdCtx.canUndoDiscard,
-          });
-
-          if (classification.action === 'ignore') {
-            onEvent({ type: 'partial', text: '' });
-            return;
-          }
-
-          if (classification.action === 'undo_local') {
-            onEvent({
-              type: 'command',
-              command: { type: 'undo_discard' },
-              commands: [{ type: 'undo_discard' }],
-              text: localRes.text || 'undo',
+            const classification = classifyStandbyWakeUtterance({
+              rawText: localRes.rawText || localRes.text,
+              words: localRes.words,
+              pcm16k: segment.pcm16k,
+              clipTimeOffsetSec: localRes.clipTimeOffsetSec,
+              speechDurationMs: segment.speechDurationMs,
+              speechRmsDb: segment.speechRmsDb,
+              micSensitivity: resolvedSensitivity,
+              wakeWord: activeWakeWord,
+              canUndoDiscard: cmdCtx.canUndoDiscard,
             });
-            return;
-          }
 
-          if (classification.action === 'wake_only') {
-            const nextStage = this.sm.applyRecognizedCommandStage([
-              { type: 'wake' },
-            ]);
-            if (nextStage) {
-              this.vad?.setStage(nextStage);
+            if (classification.action === 'ignore') {
+              const heardPreview = (localRes.rawText || localRes.text || '').trim();
+              this.setLastVoiceDiagnostic(
+                heardPreview
+                  ? `Last clip: "${heardPreview}" (local, ignored)`
+                  : 'Last clip: [non-wake speech] (local, ignored)',
+              );
+              onEvent({ type: 'partial', text: '' });
+              return;
             }
-            onEvent({
-              type: 'command',
-              command: { type: 'wake' },
-              commands: [{ type: 'wake' }],
-              text: classification.wakeTranscript,
-              ...(nextStage ? { stage: nextStage } : {}),
-            });
-            return;
-          }
 
-          // 'wake_and_forward': transition locally to Awake and forward EXACT original WAV clip to Gemini
-          localGateConfirmedWake = true;
-          this.sm.setWakeStage('awake');
-          this.vad?.setStage('awake');
+            if (classification.action === 'undo_local') {
+              this.setLastVoiceDiagnostic('Last heard: "undo" (local) -> Undo');
+              onEvent({
+                type: 'command',
+                command: { type: 'undo_discard' },
+                commands: [{ type: 'undo_discard' }],
+                text: localRes.text || 'undo',
+              });
+              return;
+            }
+
+            if (classification.action === 'wake_only') {
+              const wakeWordObj = (localRes.words || []).find((w) =>
+                (w.word || '').toLowerCase().includes(activeWakeWord.toLowerCase()),
+              );
+              const confPart =
+                typeof wakeWordObj?.conf === 'number'
+                  ? `, conf ${wakeWordObj.conf.toFixed(2)}`
+                  : '';
+              this.setLastVoiceDiagnostic(
+                `Last heard: "${classification.wakeTranscript}" (local${confPart}) -> Awake`,
+              );
+              const nextStage = this.sm.applyRecognizedCommandStage([
+                { type: 'wake' },
+              ]);
+              if (nextStage) {
+                this.vad?.setStage(nextStage);
+              }
+              onEvent({
+                type: 'command',
+                command: { type: 'wake' },
+                commands: [{ type: 'wake' }],
+                text: classification.wakeTranscript,
+                ...(nextStage ? { stage: nextStage } : {}),
+              });
+              return;
+            }
+
+            // 'wake_and_forward': transition locally to Awake and forward EXACT original WAV clip to Gemini
+            localGateConfirmedWake = true;
+            this.sm.setWakeStage('awake');
+            this.vad?.setStage('awake');
+          }
         } catch (err: any) {
           this.voskWakeGateFailed = true;
           releaseCachedVoskModel();
@@ -1212,12 +1307,14 @@ export class ElectronHybridVoiceController {
             '[lapwork-voice] Local Vosk wake gate failed; falling back to Gemini Standby gate:',
             err,
           );
-          this.setLocalWakeGateDiagnostics(
-            'fallback',
-            err?.message || 'Local Vosk wake gate failed — using Gemini Standby gate',
-          );
+          fallbackToGeminiReason =
+            err?.message || 'Local Vosk wake gate failed — using Gemini Standby gate';
+          this.setLocalWakeGateDiagnostics('fallback', fallbackToGeminiReason);
         } finally {
           this.standbyWakeCheckInFlight = false;
+        }
+        if (fallbackToGeminiReason) {
+          this.setLastVoiceDiagnostic(fallbackToGeminiReason);
         }
       }
 
@@ -1255,6 +1352,11 @@ export class ElectronHybridVoiceController {
             Boolean(cmdCtx.canUndoDiscard),
           );
           if (!gate.allowed) {
+            this.setLastVoiceDiagnostic(
+              transcript
+                ? `Last clip: "${transcript}" (Gemini, Standby ignored)`
+                : 'Last clip: [no wake word] (Gemini, ignored)',
+            );
             onEvent({ type: 'partial', text: '' });
             return;
           }
@@ -1262,6 +1364,10 @@ export class ElectronHybridVoiceController {
           if (nextStage) {
             this.vad?.setStage(nextStage);
           }
+          const summary = gate.commands.map((c) => c.type).join(', ');
+          this.setLastVoiceDiagnostic(
+            `Last heard: "${transcript || activeWakeWord}" (Gemini) -> ${summary}`,
+          );
           onEvent({
             type: 'command',
             command: gate.commands[0],
@@ -1283,6 +1389,12 @@ export class ElectronHybridVoiceController {
         if (nextStage) {
           this.vad?.setStage(nextStage);
         }
+        const summary = effectiveCommands.map((c) => c.type).join(', ');
+        this.setLastVoiceDiagnostic(
+          transcript
+            ? `Last heard: "${transcript}" (Gemini) -> ${summary}`
+            : `Last clip: Gemini -> ${summary}`,
+        );
         onEvent({
           type: 'command',
           command: effectiveCommands[0],
@@ -1297,19 +1409,35 @@ export class ElectronHybridVoiceController {
         res.errorCode || 'API_ERROR',
         res.error || 'Gemini failed',
       );
+      this.setLastVoiceDiagnostic(
+        `Last clip: Gemini error (${res.errorCode || 'API_ERROR'}${res.error ? `: ${res.error}` : ''})`,
+      );
       if (!fail.switchedToOffline) {
         const stNow = this.sm.getStatus();
         if (stNow.mode === 'online') {
-          const msg =
-            res.errorCode === 'AUTH'
-              ? 'Gemini API key rejected (AUTH). Update key in Settings -> Voice.'
-              : res.error || 'Gemini online voice request failed.';
-          onEvent({ type: 'error', message: msg });
+          if (res.errorCode === 'NO_KEY') {
+            onEvent({
+              type: 'error',
+              message: 'Online mode selected, but no Gemini API key is configured.',
+            });
+          } else {
+            const msg =
+              res.errorCode === 'AUTH'
+                ? 'Gemini API key rejected (AUTH). Check key in Settings -> Voice.'
+                : res.error || 'Gemini online voice request failed.';
+            this.onNotify?.(msg, 'warning');
+            onEvent({ type: 'partial', text: '' });
+          }
         } else {
           // Stay on online-gemini cleanly on transient API/JSON/AUTH issues
           if (res.errorCode === 'AUTH') {
             this.onNotify?.(
               'Gemini API key rejected — check key in Settings -> Voice',
+              'warning',
+            );
+          } else if (res.errorCode === 'QUOTA') {
+            this.onNotify?.(
+              'Gemini rate limit reached — retrying automatically',
               'warning',
             );
           }
@@ -1337,8 +1465,10 @@ export class ElectronHybridVoiceController {
     if (seq !== this.startSequence || !this.active) return;
 
     if (text) {
+      this.setLastVoiceDiagnostic(`Last heard: "${text}" (offline)`);
       onEvent({ type: 'transcript', text });
     } else {
+      this.setLastVoiceDiagnostic('Last clip: [silence/unrecognized] (offline)');
       onEvent({ type: 'partial', text: '' });
     }
   }

@@ -12,17 +12,30 @@ import {
   powerMonitor,
   powerSaveBlocker,
   safeStorage,
+  shell,
 } from "electron";
 import path from "path";
 import fs from "fs";
 import os from "os";
 import { autoUpdater } from "electron-updater";
 import {
+  DEFAULT_GOOGLE_DRIVE_ROOT,
   hasNonEmptyFileOnDisk,
+  isGoogleDriveAvailable,
+  isNonEmptyDatabaseInstance,
   isTransientFsError,
+  listMirrorSnapshots,
   loadOrRecoverDatabase,
+  MIRROR_BACKUP_DIR_SETTING,
+  MIRROR_BACKUP_ENABLED_SETTING,
+  MIRROR_LATEST_FILENAME,
+  MirrorBackupScheduler,
+  type MirrorSavePriority,
+  openAndValidateSqlDatabase,
+  resolveDefaultMirrorBackupDir,
   resolveSqlWasmBinary,
   saveDatabaseSafe,
+  writeFileAtomicWithFsyncSync,
 } from "./dbStorage";
 import { VoiceEngineManager } from "./voiceEngine";
 import {
@@ -104,6 +117,167 @@ import {
 import { WindowModeStateMachine } from "./windowModeState";
 
 let stagingSyncScheduler: StagingSyncScheduler | null = null;
+let lastMirrorFailureLogAtMs = 0;
+
+function getMirrorSidecarPath(): string {
+  try {
+    return path.join(app.getPath("userData"), "mirror-backup-config.json");
+  } catch {
+    return path.join(os.tmpdir(), "lapwork-mirror-backup-config.json");
+  }
+}
+
+function readMirrorSidecar(): { enabled?: boolean; dir?: string } {
+  try {
+    const p = getMirrorSidecarPath();
+    if (!fs.existsSync(p)) return {};
+    const parsed = JSON.parse(fs.readFileSync(p, "utf-8"));
+    return {
+      enabled: typeof parsed?.enabled === "boolean" ? parsed.enabled : undefined,
+      dir: typeof parsed?.dir === "string" ? parsed.dir.trim() : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
+function writeMirrorSidecar(cfg: { enabled: boolean; dir: string }): void {
+  try {
+    const p = getMirrorSidecarPath();
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify(cfg), "utf-8");
+  } catch {
+    // non-fatal
+  }
+}
+
+function resolveDefaultMirrorDirForRuntime(): string {
+  if (!app.isPackaged) {
+    // Keep dev runs strictly isolated from Rishabh's live G:\My Drive\Lapwork-Backups
+    try {
+      return path.join(app.getPath("userData"), "Lapwork-Backups");
+    } catch {
+      return path.join(os.tmpdir(), "Lapwork-Backups-Dev");
+    }
+  }
+  let docsDir = "";
+  try {
+    docsDir = app.getPath("documents");
+  } catch {
+    docsDir = "";
+  }
+  return resolveDefaultMirrorBackupDir({ documentsDir: docsDir });
+}
+
+function getDbSettingRaw(key: string): string | null {
+  if (!db) return null;
+  let stmt: any = null;
+  try {
+    stmt = db.prepare("SELECT value FROM app_settings WHERE key = ?");
+    stmt.bind([key]);
+    if (stmt.step()) {
+      const row = stmt.getAsObject();
+      return typeof row.value === "string" ? row.value : String(row.value ?? "");
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (stmt) stmt.free();
+  }
+}
+
+function resolveActiveMirrorBackupConfig(): {
+  enabled: boolean;
+  mirrorDir: string;
+  defaultDir: string;
+  customDir: string;
+  isGoogleDriveDetected: boolean;
+} {
+  const defaultDir = resolveDefaultMirrorDirForRuntime();
+  const sidecar = readMirrorSidecar();
+  const dbEnabled = getDbSettingRaw(MIRROR_BACKUP_ENABLED_SETTING);
+  const dbDir = getDbSettingRaw(MIRROR_BACKUP_DIR_SETTING);
+
+  const enabled =
+    dbEnabled !== null
+      ? dbEnabled !== "false"
+      : sidecar.enabled !== undefined
+        ? sidecar.enabled
+        : true;
+  const customDir =
+    dbDir !== null
+      ? dbDir.trim()
+      : sidecar.dir
+        ? sidecar.dir.trim()
+        : "";
+  const mirrorDir = customDir || defaultDir;
+
+  return {
+    enabled,
+    mirrorDir,
+    defaultDir,
+    customDir,
+    isGoogleDriveDetected: isGoogleDriveAvailable(DEFAULT_GOOGLE_DRIVE_ROOT),
+  };
+}
+
+function buildMirrorStatusSnapshot() {
+  const cfg = resolveActiveMirrorBackupConfig();
+  const latestPath = path.join(cfg.mirrorDir, MIRROR_LATEST_FILENAME);
+  const snapshots = listMirrorSnapshots(cfg.mirrorDir);
+  let latestExists = false;
+  let latestSizeBytes = 0;
+  let latestMtimeIso: string | null = null;
+  try {
+    if (fs.existsSync(latestPath)) {
+      const st = fs.statSync(latestPath);
+      if (st.isFile() && st.size > 0) {
+        latestExists = true;
+        latestSizeBytes = st.size;
+        latestMtimeIso = st.mtime.toISOString();
+      }
+    }
+  } catch {
+    // ignore
+  }
+  const lastRes = mirrorBackupScheduler.getLastResult();
+  const lastSuccessMs = mirrorBackupScheduler.getLastSuccessAtMs();
+  const lastBackupAt =
+    lastSuccessMs > 0
+      ? new Date(lastSuccessMs).toISOString()
+      : latestMtimeIso;
+
+  return {
+    enabled: cfg.enabled,
+    dir: cfg.mirrorDir,
+    defaultDir: cfg.defaultDir,
+    customDir: cfg.customDir,
+    isGoogleDriveDetected: cfg.isGoogleDriveDetected,
+    lastBackupAt,
+    lastBackupError: lastRes && !lastRes.ok ? lastRes.error || "Backup failed" : null,
+    snapshotCount: snapshots.length,
+    latestExists,
+    latestSizeBytes,
+  };
+}
+
+const mirrorBackupScheduler = new MirrorBackupScheduler(
+  () => {
+    const cfg = resolveActiveMirrorBackupConfig();
+    return { enabled: cfg.enabled, mirrorDir: cfg.mirrorDir };
+  },
+  (res) => {
+    if (!res.ok) {
+      const now = Date.now();
+      if (now - lastMirrorFailureLogAtMs > 15 * 60 * 1000) {
+        lastMirrorFailureLogAtMs = now;
+        writeCrashLog(`[DB-MIRROR] Mirror backup skipped/failed (${res.mirrorDir}): ${res.error || "Unknown error"}`);
+      }
+    }
+    safeSend(mainWindow, "db:mirror-backup-status-updated", buildMirrorStatusSnapshot());
+  },
+);
 
 const isHiddenVoiceLaunch =
   app.commandLine.hasSwitch("hidden") ||
@@ -899,6 +1073,148 @@ function loadAppIcon(kind: "window" | "tray" = "window") {
   return undefined;
 }
 
+function applySchemaAndMigrations(targetDb: any): void {
+  targetDb.run("PRAGMA foreign_keys = ON");
+
+  targetDb.run(`CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, date TEXT NOT NULL, total_ms INTEGER NOT NULL DEFAULT 0,
+    note TEXT DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  )`);
+
+  targetDb.run(`CREATE TABLE IF NOT EXISTS laps (
+    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, number INTEGER NOT NULL, lap_time_ms INTEGER NOT NULL,
+    split_ms INTEGER NOT NULL, note TEXT DEFAULT '', flagged INTEGER DEFAULT 0, timestamp TEXT NOT NULL
+  )`);
+
+  targetDb.run(`CREATE TABLE IF NOT EXISTS distractions (
+    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, name TEXT DEFAULT '', start_ms INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL DEFAULT 0, note TEXT DEFAULT '', timestamp TEXT NOT NULL
+  )`);
+
+  // Non-destructive v3 column migrations on sessions
+  const existingColumns = new Set<string>();
+  const colStmt = targetDb.prepare("PRAGMA table_info(sessions)");
+  try {
+    while (colStmt.step()) {
+      const row = colStmt.getAsObject();
+      if (typeof row.name === "string") {
+        existingColumns.add(row.name);
+      }
+    }
+  } finally {
+    colStmt.free();
+  }
+
+  const sessionMigrations: Array<[string, string]> = [
+    ["subject", "TEXT NOT NULL DEFAULT 'General'"],
+    ["started_at", "TEXT NOT NULL DEFAULT ''"],
+    ["ended_at", "TEXT NOT NULL DEFAULT ''"],
+    ["raw_ms", "INTEGER NOT NULL DEFAULT 0"],
+    ["subtracted_ms", "INTEGER NOT NULL DEFAULT 0"],
+    ["deleted_at", "TEXT DEFAULT NULL"],
+    ["sync_status", "TEXT NOT NULL DEFAULT 'pending'"],
+    ["device_id", "TEXT NOT NULL DEFAULT ''"],
+    ["video_duration_seconds", "INTEGER DEFAULT NULL"],
+    ["chapter", "TEXT DEFAULT NULL"],
+    ["subtracted_seconds", "INTEGER NOT NULL DEFAULT 0"],
+    ["item_type", "TEXT DEFAULT NULL"],
+    ["notes_done", "INTEGER DEFAULT NULL"],
+  ];
+
+  for (const [col, def] of sessionMigrations) {
+    if (!existingColumns.has(col)) {
+      targetDb.run(`ALTER TABLE sessions ADD COLUMN ${col} ${def}`);
+    }
+  }
+
+  targetDb.run(
+    "UPDATE sessions SET raw_ms = total_ms WHERE raw_ms = 0 AND total_ms > 0",
+  );
+
+  targetDb.run(`CREATE TABLE IF NOT EXISTS staging_push_log (
+    date TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    pushed_at TEXT,
+    sessions_pushed INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    pushed_session_ids TEXT
+  )`);
+
+  targetDb.run(`CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`);
+
+  targetDb.run(`CREATE TABLE IF NOT EXISTS active_timer_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    payload TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`);
+
+  targetDb.run(`CREATE TABLE IF NOT EXISTS chapters (
+    id TEXT PRIMARY KEY,
+    subject TEXT NOT NULL,
+    name TEXT NOT NULL,
+    is_done INTEGER NOT NULL DEFAULT 0,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`);
+
+  try {
+    targetDb.run(
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_chapters_subject_name_ci ON chapters (LOWER(subject), LOWER(name))`,
+    );
+  } catch {
+    // ignore if pre-existing duplicates prevent index creation
+  }
+}
+
+function syncMainPrefsFromDb(targetDb: any): void {
+  try {
+    const nudgeStmt = targetDb.prepare(
+      "SELECT key, value FROM app_settings WHERE key IN ('close_to_tray', 'idle_nudge_enabled', 'idle_nudge_first_minutes', 'idle_nudge_repeat_minutes', 'app_theme', 'mini_dock_mode', 'mini_dock_edge', 'mini_dock_y', 'mini_float_bounds')",
+    );
+    const cfgPatch: Record<string, any> = {};
+    let storedTheme: string | null = null;
+    while (nudgeStmt.step()) {
+      const row = nudgeStmt.getAsObject();
+      const k = String(row.key ?? "");
+      const v = String(row.value ?? "");
+      if (k === "close_to_tray") {
+        closeToTrayEnabled = v !== "false";
+      } else if (k === "idle_nudge_enabled") {
+        cfgPatch.enabled = v !== "false";
+      } else if (k === "idle_nudge_first_minutes") {
+        cfgPatch.firstMinutes = Number(v);
+      } else if (k === "idle_nudge_repeat_minutes") {
+        cfgPatch.repeatMinutes = Number(v);
+      } else if (k === "app_theme") {
+        storedTheme = v;
+      } else if (k === "mini_dock_mode") {
+        miniDockPrefs.mode = parseMiniDockMode(v);
+      } else if (k === "mini_dock_edge") {
+        miniDockPrefs.edge = parseMiniDockEdge(v);
+      } else if (k === "mini_dock_y") {
+        miniDockPrefs.dockedY = parseMiniDockedY(v);
+      } else if (k === "mini_float_bounds") {
+        miniDockPrefs.floatBounds = parseMiniFloatBounds(v);
+      }
+    }
+    nudgeStmt.free();
+    idleNudgeManager.configure(cfgPatch);
+    if (storedTheme === "light" || storedTheme === "dark") {
+      activeWindowTheme = storedTheme;
+    } else {
+      activeWindowTheme = nativeTheme.shouldUseDarkColors ? "dark" : "light";
+    }
+  } catch {
+    closeToTrayEnabled = true;
+    activeWindowTheme = nativeTheme.shouldUseDarkColors ? "dark" : "light";
+  }
+}
+
 // ===== DATABASE FUNCTIONS =====
 async function initDatabase() {
   dbInitFailed = false;
@@ -948,160 +1264,42 @@ async function initDatabase() {
     dbPath = getDbPath();
     lastDbDiagnostics.dbPath = dbPath;
 
+    const sidecar = readMirrorSidecar();
+    const defaultMirrorDir = resolveDefaultMirrorDirForRuntime();
+    const recoveryMirrorDirs = [
+      sidecar.dir || "",
+      defaultMirrorDir,
+      app.isPackaged ? path.join(DEFAULT_GOOGLE_DRIVE_ROOT, "Lapwork-Backups") : "",
+    ].filter(Boolean);
+
     const loaded = await loadOrRecoverDatabase({
       SQL,
       dbPath,
+      mirrorDirs: recoveryMirrorDirs,
       onLog: (msg) => writeCrashLog(`[DB] ${msg}`),
     });
 
     db = loaded.db;
     dbReadOnlyFallback = loaded.readOnlyFallback;
 
-    if (loaded.source === "backup") {
-      console.warn(`[DB] Recovered local storage from backup for ${dbPath}`);
+    if (loaded.source === "backup" || loaded.source === "mirror") {
+      console.warn(
+        `[DB] Recovered local storage from ${loaded.source} (${loaded.recoveredFromPath || ""}) for ${dbPath}`,
+      );
     } else if (loaded.source === "fresh-after-corrupt") {
       console.warn(
         `[DB] Initialized fresh storage after preserving corrupt file at ${loaded.corruptBackupPath}`,
       );
     }
 
-    db.run("PRAGMA foreign_keys = ON");
+    applySchemaAndMigrations(db);
+    syncMainPrefsFromDb(db);
 
-    db.run(`CREATE TABLE IF NOT EXISTS sessions (
-      id TEXT PRIMARY KEY, name TEXT NOT NULL, date TEXT NOT NULL, total_ms INTEGER NOT NULL DEFAULT 0,
-      note TEXT DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-    )`);
-
-    db.run(`CREATE TABLE IF NOT EXISTS laps (
-      id TEXT PRIMARY KEY, session_id TEXT NOT NULL, number INTEGER NOT NULL, lap_time_ms INTEGER NOT NULL,
-      split_ms INTEGER NOT NULL, note TEXT DEFAULT '', flagged INTEGER DEFAULT 0, timestamp TEXT NOT NULL
-    )`);
-
-    db.run(`CREATE TABLE IF NOT EXISTS distractions (
-      id TEXT PRIMARY KEY, session_id TEXT NOT NULL, name TEXT DEFAULT '', start_ms INTEGER NOT NULL,
-      duration_ms INTEGER NOT NULL DEFAULT 0, note TEXT DEFAULT '', timestamp TEXT NOT NULL
-    )`);
-
-    // Non-destructive v3 column migrations on sessions
-    const existingColumns = new Set<string>();
-    const colStmt = db.prepare("PRAGMA table_info(sessions)");
-    try {
-      while (colStmt.step()) {
-        const row = colStmt.getAsObject();
-        if (typeof row.name === "string") {
-          existingColumns.add(row.name);
-        }
-      }
-    } finally {
-      colStmt.free();
-    }
-
-    const sessionMigrations: Array<[string, string]> = [
-      ["subject", "TEXT NOT NULL DEFAULT 'General'"],
-      ["started_at", "TEXT NOT NULL DEFAULT ''"],
-      ["ended_at", "TEXT NOT NULL DEFAULT ''"],
-      ["raw_ms", "INTEGER NOT NULL DEFAULT 0"],
-      ["subtracted_ms", "INTEGER NOT NULL DEFAULT 0"],
-      ["deleted_at", "TEXT DEFAULT NULL"],
-      ["sync_status", "TEXT NOT NULL DEFAULT 'pending'"],
-      ["device_id", "TEXT NOT NULL DEFAULT ''"],
-      ["video_duration_seconds", "INTEGER DEFAULT NULL"],
-      ["chapter", "TEXT DEFAULT NULL"],
-      ["subtracted_seconds", "INTEGER NOT NULL DEFAULT 0"],
-      ["item_type", "TEXT DEFAULT NULL"],
-      ["notes_done", "INTEGER DEFAULT NULL"],
-    ];
-
-    for (const [col, def] of sessionMigrations) {
-      if (!existingColumns.has(col)) {
-        db.run(`ALTER TABLE sessions ADD COLUMN ${col} ${def}`);
-      }
-    }
-
-    db.run(
-      "UPDATE sessions SET raw_ms = total_ms WHERE raw_ms = 0 AND total_ms > 0",
-    );
-
-    db.run(`CREATE TABLE IF NOT EXISTS staging_push_log (
-      date TEXT PRIMARY KEY,
-      status TEXT NOT NULL,
-      pushed_at TEXT,
-      sessions_pushed INTEGER NOT NULL DEFAULT 0,
-      last_error TEXT,
-      pushed_session_ids TEXT
-    )`);
-
-    db.run(`CREATE TABLE IF NOT EXISTS app_settings (
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    )`);
-
-    db.run(`CREATE TABLE IF NOT EXISTS active_timer_state (
-      id INTEGER PRIMARY KEY CHECK (id = 1),
-      payload TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    )`);
-
-    db.run(`CREATE TABLE IF NOT EXISTS chapters (
-      id TEXT PRIMARY KEY,
-      subject TEXT NOT NULL,
-      name TEXT NOT NULL,
-      is_done INTEGER NOT NULL DEFAULT 0,
-      sort_order INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    )`);
-
-    try {
-      db.run(
-        `CREATE UNIQUE INDEX IF NOT EXISTS idx_chapters_subject_name_ci ON chapters (LOWER(subject), LOWER(name))`,
-      );
-    } catch {
-      // ignore if pre-existing duplicates prevent index creation
-    }
-
-    try {
-      const nudgeStmt = db.prepare(
-        "SELECT key, value FROM app_settings WHERE key IN ('close_to_tray', 'idle_nudge_enabled', 'idle_nudge_first_minutes', 'idle_nudge_repeat_minutes', 'app_theme', 'mini_dock_mode', 'mini_dock_edge', 'mini_dock_y', 'mini_float_bounds')",
-      );
-      const cfgPatch: Record<string, any> = {};
-      let storedTheme: string | null = null;
-      while (nudgeStmt.step()) {
-        const row = nudgeStmt.getAsObject();
-        const k = String(row.key ?? "");
-        const v = String(row.value ?? "");
-        if (k === "close_to_tray") {
-          closeToTrayEnabled = v !== "false";
-        } else if (k === "idle_nudge_enabled") {
-          cfgPatch.enabled = v !== "false";
-        } else if (k === "idle_nudge_first_minutes") {
-          cfgPatch.firstMinutes = Number(v);
-        } else if (k === "idle_nudge_repeat_minutes") {
-          cfgPatch.repeatMinutes = Number(v);
-        } else if (k === "app_theme") {
-          storedTheme = v;
-        } else if (k === "mini_dock_mode") {
-          miniDockPrefs.mode = parseMiniDockMode(v);
-        } else if (k === "mini_dock_edge") {
-          miniDockPrefs.edge = parseMiniDockEdge(v);
-        } else if (k === "mini_dock_y") {
-          miniDockPrefs.dockedY = parseMiniDockedY(v);
-        } else if (k === "mini_float_bounds") {
-          miniDockPrefs.floatBounds = parseMiniFloatBounds(v);
-        }
-      }
-      nudgeStmt.free();
-      idleNudgeManager.configure(cfgPatch);
-      if (storedTheme === "light" || storedTheme === "dark") {
-        activeWindowTheme = storedTheme;
-      } else {
-        activeWindowTheme = nativeTheme.shouldUseDarkColors ? "dark" : "light";
-      }
-    } catch {
-      closeToTrayEnabled = true;
-      activeWindowTheme = nativeTheme.shouldUseDarkColors ? "dark" : "light";
-    }
+    const activeMirrorCfg = resolveActiveMirrorBackupConfig();
+    writeMirrorSidecar({
+      enabled: activeMirrorCfg.enabled,
+      dir: activeMirrorCfg.customDir,
+    });
 
     let sessionCount = 0;
     try {
@@ -1111,7 +1309,7 @@ async function initDatabase() {
       sessionCount = 0;
     }
 
-    saveDatabase();
+    saveDatabase("boot");
     console.log(
       `[DB] Ready (source=${loaded.source}, sessions=${sessionCount}, readOnlyFallback=${dbReadOnlyFallback}, dbPath=${dbPath})`,
     );
@@ -1146,7 +1344,7 @@ function getDbPath(): string {
     : path.join(userData, "lapwork-dev.db");
 }
 
-function saveDatabase() {
+function saveDatabase(priority: MirrorSavePriority = "routine") {
   if (!db || dbInitFailed || dbReadOnlyFallback) return;
   const dbPath = getDbPath();
   const res = saveDatabaseSafe({
@@ -1157,6 +1355,14 @@ function saveDatabase() {
   });
   if (res.blocked) {
     console.warn(`[DB] saveDatabase blocked (${res.reason}) to protect ${dbPath}`);
+    return;
+  }
+  if (res.saved && res.exportedData) {
+    mirrorBackupScheduler.notifySaved(
+      priority,
+      res.exportedData,
+      Boolean(res.isNonEmpty),
+    );
   }
 }
 
@@ -1724,7 +1930,7 @@ function upsertSessionRecord(session: any) {
       );
     }
     db.run("COMMIT");
-    saveDatabase();
+    saveDatabase("high-value");
     return { success: true };
   } catch (error: any) {
     try {
@@ -1874,7 +2080,7 @@ function setupIpcHandlers() {
           `UPDATE sessions SET ${updates.join(", ")} WHERE id = ?`,
           params,
         );
-        saveDatabase();
+        saveDatabase("high-value");
         return { success: true };
       } catch (error: any) {
         return { success: false, error: error.message };
@@ -1890,7 +2096,7 @@ function setupIpcHandlers() {
         "UPDATE sessions SET deleted_at = ?, updated_at = ?, sync_status = 'pending' WHERE id = ?",
         [nowIso, nowIso, id],
       );
-      saveDatabase();
+      saveDatabase("high-value");
       return { success: true };
     } catch (error: any) {
       return { success: false, error: error.message };
@@ -1906,7 +2112,7 @@ function setupIpcHandlers() {
         db.run("UPDATE sessions SET sync_status = 'synced' WHERE id = ?", [id]);
       }
       db.run("COMMIT");
-      saveDatabase();
+      saveDatabase("high-value");
       return { success: true };
     } catch (error: any) {
       try {
@@ -1961,7 +2167,32 @@ function setupIpcHandlers() {
         "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)",
         [k, v, nowIso],
       );
-      saveDatabase();
+      const isHighValueSetting =
+        k === "custom_tags_json" ||
+        k.startsWith("staging_") ||
+        k.startsWith("sheets_") ||
+        k.startsWith("firebase_") ||
+        k.startsWith("voice_") ||
+        k.startsWith("tts_") ||
+        k.startsWith("mirror_backup_") ||
+        k.startsWith("weekday_goal") ||
+        k.startsWith("weekend_goal");
+      if (k === MIRROR_BACKUP_ENABLED_SETTING || k === MIRROR_BACKUP_DIR_SETTING) {
+        const cfg = resolveActiveMirrorBackupConfig();
+        writeMirrorSidecar({ enabled: cfg.enabled, dir: cfg.customDir });
+      }
+      saveDatabase(isHighValueSetting ? "high-value" : "routine");
+      if (
+        (k === MIRROR_BACKUP_ENABLED_SETTING && v !== "false") ||
+        k === MIRROR_BACKUP_DIR_SETTING
+      ) {
+        try {
+          const data = Buffer.from(db.export());
+          void mirrorBackupScheduler.flushAsyncNow(data);
+        } catch {
+          // non-fatal
+        }
+      }
       if (
         k === STAGING_ENABLED_SETTING ||
         k === STAGING_WEBHOOK_URL_SETTING ||
@@ -2039,7 +2270,7 @@ function setupIpcHandlers() {
           String(chapter.updatedAt || nowIso),
         ],
       );
-      saveDatabase();
+      saveDatabase("high-value");
       return { success: true };
     } catch (error: any) {
       return { success: false, error: error.message };
@@ -2071,7 +2302,7 @@ function setupIpcHandlers() {
         );
       }
       db.run("COMMIT");
-      saveDatabase();
+      saveDatabase("high-value");
       return { success: true };
     } catch (error: any) {
       try {
@@ -2085,7 +2316,7 @@ function setupIpcHandlers() {
     if (!db) return { success: false, error: "Database not initialized" };
     try {
       db.run("DELETE FROM chapters WHERE id = ?", [String(id)]);
-      saveDatabase();
+      saveDatabase("high-value");
       return { success: true };
     } catch (error: any) {
       return { success: false, error: error.message };
@@ -2129,6 +2360,172 @@ function setupIpcHandlers() {
     }
   });
 
+  ipcMain.handle("db:get-mirror-backup-status", () => {
+    return buildMirrorStatusSnapshot();
+  });
+
+  ipcMain.handle("db:mirror-backup-now", async () => {
+    if (!db || dbInitFailed || dbReadOnlyFallback) {
+      return {
+        ok: false,
+        error: "Database unavailable or read-only.",
+        status: buildMirrorStatusSnapshot(),
+      };
+    }
+    try {
+      const data = Buffer.from(db.export());
+      const res = await mirrorBackupScheduler.flushAsyncNow(data);
+      const status = buildMirrorStatusSnapshot();
+      return {
+        ok: Boolean(res?.ok),
+        error: res?.ok ? undefined : res?.error || "Mirror backup failed.",
+        status,
+      };
+    } catch (err: any) {
+      return {
+        ok: false,
+        error: err?.message || String(err),
+        status: buildMirrorStatusSnapshot(),
+      };
+    }
+  });
+
+  ipcMain.handle("db:open-mirror-backup-folder", async () => {
+    try {
+      const cfg = resolveActiveMirrorBackupConfig();
+      fs.mkdirSync(cfg.mirrorDir, { recursive: true });
+      const errMsg = await shell.openPath(cfg.mirrorDir);
+      if (errMsg) {
+        return { ok: false, error: errMsg, dir: cfg.mirrorDir };
+      }
+      return { ok: true, dir: cfg.mirrorDir };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || String(err) };
+    }
+  });
+
+  ipcMain.handle("db:choose-mirror-backup-dir", async () => {
+    if (!db) return { ok: false, error: "Database not initialized" };
+    try {
+      const cfg = resolveActiveMirrorBackupConfig();
+      const parentWin = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+      const defaultPath = fs.existsSync(cfg.mirrorDir)
+        ? cfg.mirrorDir
+        : cfg.defaultDir;
+      const opts: Electron.OpenDialogOptions = {
+        title: "Choose local mirror backup folder",
+        defaultPath,
+        properties: ["openDirectory", "createDirectory"],
+      };
+      const picked = parentWin
+        ? await dialog.showOpenDialog(parentWin, opts)
+        : await dialog.showOpenDialog(opts);
+      if (picked.canceled || !picked.filePaths || picked.filePaths.length === 0) {
+        return { ok: false, canceled: true, status: buildMirrorStatusSnapshot() };
+      }
+      const nextDir = picked.filePaths[0].trim();
+      const nowIso = new Date().toISOString();
+      db.run(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)",
+        [MIRROR_BACKUP_DIR_SETTING, nextDir, nowIso],
+      );
+      writeMirrorSidecar({ enabled: cfg.enabled, dir: nextDir });
+      saveDatabase("high-value");
+      const exported = Buffer.from(db.export());
+      await mirrorBackupScheduler.flushAsyncNow(exported);
+      return { ok: true, dir: nextDir, status: buildMirrorStatusSnapshot() };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || String(err), status: buildMirrorStatusSnapshot() };
+    }
+  });
+
+  ipcMain.handle("db:restore-from-mirror-dialog", async () => {
+    if (!SQL) {
+      return { ok: false, error: "SQLite engine unavailable." };
+    }
+    try {
+      const cfg = resolveActiveMirrorBackupConfig();
+      const parentWin = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+      const defaultPath = fs.existsSync(cfg.mirrorDir)
+        ? cfg.mirrorDir
+        : path.dirname(getDbPath());
+      const dialogOpts: Electron.OpenDialogOptions = {
+        title: "Restore Lapwork backup (.db)",
+        defaultPath,
+        filters: [{ name: "SQLite Database", extensions: ["db"] }],
+        properties: ["openFile"],
+      };
+      const picked = parentWin
+        ? await dialog.showOpenDialog(parentWin, dialogOpts)
+        : await dialog.showOpenDialog(dialogOpts);
+      if (picked.canceled || !picked.filePaths || picked.filePaths.length === 0) {
+        return { ok: false, canceled: true };
+      }
+
+      const chosenPath = picked.filePaths[0];
+      const buf = fs.readFileSync(chosenPath);
+      const restoredDb = openAndValidateSqlDatabase(SQL, buf);
+      applySchemaAndMigrations(restoredDb);
+
+      const dbPath = getDbPath();
+      if (fs.existsSync(dbPath)) {
+        try {
+          fs.copyFileSync(dbPath, `${dbPath}.pre-restore-${Date.now()}`);
+        } catch {
+          // non-fatal
+        }
+      }
+
+      const oldDb = db;
+      db = restoredDb;
+      dbInitFailed = false;
+      dbReadOnlyFallback = false;
+      if (oldDb) {
+        try {
+          oldDb.close?.();
+        } catch {
+          // ignore
+        }
+      }
+
+      const exported = Buffer.from(db.export());
+      writeFileAtomicWithFsyncSync(dbPath, exported);
+      try {
+        writeFileAtomicWithFsyncSync(`${dbPath}.bak`, exported);
+      } catch {
+        // non-fatal
+      }
+
+      syncMainPrefsFromDb(db);
+      const nextMirrorCfg = resolveActiveMirrorBackupConfig();
+      writeMirrorSidecar({
+        enabled: nextMirrorCfg.enabled,
+        dir: nextMirrorCfg.customDir,
+      });
+
+      let sessionCount = 0;
+      try {
+        const cntRes = db.exec("SELECT COUNT(*) FROM sessions WHERE deleted_at IS NULL");
+        sessionCount = Number(cntRes?.[0]?.values?.[0]?.[0] ?? 0);
+      } catch {
+        sessionCount = 0;
+      }
+
+      writeCrashLog(`[DB] Manually restored database from ${chosenPath} (sessions=${sessionCount})`);
+      return {
+        ok: true,
+        filePath: chosenPath,
+        sessionCount,
+        status: buildMirrorStatusSnapshot(),
+      };
+    } catch (err: any) {
+      return {
+        ok: false,
+        error: err?.message || "Invalid or unreadable SQLite backup file.",
+      };
+    }
+  });
+
   ipcMain.handle("get-is-running", () => isRunning);
 
   ipcMain.handle("db:delete-session", (_event, id: string) => {
@@ -2139,7 +2536,7 @@ function setupIpcHandlers() {
       db.run("DELETE FROM distractions WHERE session_id = ?", [id]);
       db.run("DELETE FROM sessions WHERE id = ?", [id]);
       db.run("COMMIT");
-      saveDatabase();
+      saveDatabase("high-value");
       return { success: true };
     } catch (e: any) {
       try {
@@ -2641,12 +3038,12 @@ function setupIpcHandlers() {
         "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)",
         [key, value, nowIso],
       );
-      saveDatabase();
+      saveDatabase("high-value");
     },
     deleteSetting: (key: string) => {
       if (!db) return;
       db.run("DELETE FROM app_settings WHERE key = ?", [key]);
-      saveDatabase();
+      saveDatabase("high-value");
     },
   };
   const getGeminiDbHooks = (): GeminiBridgeDbHooks => geminiDbHooks;
@@ -3348,10 +3745,11 @@ function setupIpcHandlers() {
     app.isQuitting = true;
 
     try {
-      saveDatabase();
+      saveDatabase("quit");
     } catch (err) {
       writeCrashLog(`Pre-update DB save failed: ${err}`);
     }
+    mirrorBackupScheduler.dispose();
 
     voiceEngine.forceStopSync();
 
@@ -4164,17 +4562,20 @@ app.on("before-quit", () => {
   }
   if (db) {
     try {
-      saveDatabase();
+      saveDatabase("quit");
     } catch (err) {
       writeCrashLog(
         `Final save on quit failed: ${err instanceof Error ? err.stack : String(err)}`,
       );
     }
+    mirrorBackupScheduler.dispose();
 
     try {
       db.close();
     } catch {}
     db = null;
+  } else {
+    mirrorBackupScheduler.dispose();
   }
 });
 

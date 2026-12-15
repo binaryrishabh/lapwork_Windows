@@ -5,6 +5,15 @@ export const SQLITE_HEADER_MAGIC = Buffer.from("SQLite format 3\0", "ascii");
 export const MIN_SQLITE_FILE_BYTES = 100;
 export const DEFAULT_STARTUP_RETRY_DELAYS_MS = [150, 300, 500, 750, 1000];
 export const DEFAULT_WRITE_RETRY_DELAYS_MS = [50, 150, 300];
+export const MIRROR_BACKUP_ENABLED_SETTING = "mirror_backup_enabled";
+export const MIRROR_BACKUP_DIR_SETTING = "mirror_backup_dir";
+export const MIRROR_LATEST_FILENAME = "lapwork-latest.db";
+export const MIRROR_RETENTION_DAYS = 14;
+export const MIRROR_HIGH_VALUE_MIN_INTERVAL_MS = 10_000;
+export const MIRROR_ROUTINE_MIN_INTERVAL_MS = 15 * 60 * 1000;
+export const DEFAULT_GOOGLE_DRIVE_ROOT = "G:\\My Drive";
+const IST_OFFSET_MS = 330 * 60 * 1000;
+const MIRROR_SNAPSHOT_FILE_RE = /^lapwork-(\d{4}-\d{2}-\d{2})\.db$/;
 
 const TRANSIENT_FS_CODES = new Set(["EBUSY", "EPERM", "EACCES"]);
 
@@ -239,6 +248,15 @@ export function openAndValidateSqlDatabase(
   const candidate = new SQL.Database(buffer);
   try {
     candidate.exec("PRAGMA schema_version;");
+    const integrityRes = candidate.exec("PRAGMA integrity_check(1);");
+    const integrityVal = String(
+      integrityRes?.[0]?.values?.[0]?.[0] ?? "",
+    ).trim().toLowerCase();
+    if (integrityVal !== "ok") {
+      throw new Error(
+        `SQLite integrity_check failed: ${integrityVal || "empty"}`,
+      );
+    }
     candidate.run("PRAGMA foreign_keys = ON");
     return candidate;
   } catch (err) {
@@ -415,6 +433,7 @@ function preserveCorruptDbFile(
 export type DbLoadSource =
   | "main"
   | "backup"
+  | "mirror"
   | "fresh"
   | "fresh-after-corrupt";
 
@@ -423,62 +442,380 @@ export interface LoadOrRecoverResult {
   source: DbLoadSource;
   readOnlyFallback: boolean;
   corruptBackupPath: string | null;
+  recoveredFromPath?: string | null;
+}
+
+export function formatIstDateKey(nowMs: number = Date.now()): string {
+  const d = new Date(nowMs + IST_OFFSET_MS);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(d.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function parseDateKeyUtcMs(dateKey: string): number {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateKey);
+  if (!m) return NaN;
+  return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+}
+
+export function isGoogleDriveAvailable(
+  googleDriveRoot: string = DEFAULT_GOOGLE_DRIVE_ROOT,
+  existsSync: (p: string) => boolean = fs.existsSync,
+): boolean {
+  try {
+    return Boolean(googleDriveRoot && existsSync(googleDriveRoot));
+  } catch {
+    return false;
+  }
+}
+
+export function resolveDefaultMirrorBackupDir(opts?: {
+  googleDriveRoot?: string;
+  documentsDir?: string;
+  existsSync?: (p: string) => boolean;
+}): string {
+  const driveRoot = opts?.googleDriveRoot ?? DEFAULT_GOOGLE_DRIVE_ROOT;
+  const existsSync = opts?.existsSync ?? fs.existsSync;
+  if (isGoogleDriveAvailable(driveRoot, existsSync)) {
+    return path.join(driveRoot, "Lapwork-Backups");
+  }
+  const docs = opts?.documentsDir?.trim() || process.env.USERPROFILE || ".";
+  return path.join(docs, "Lapwork-Backups");
+}
+
+export interface MirrorSnapshotEntry {
+  dateKey: string;
+  fileName: string;
+  fullPath: string;
+}
+
+export function listMirrorSnapshots(
+  mirrorDir: string,
+  readdirSync: (p: string) => string[] = fs.readdirSync,
+): MirrorSnapshotEntry[] {
+  if (!mirrorDir) return [];
+  try {
+    const entries = readdirSync(mirrorDir);
+    const matches: MirrorSnapshotEntry[] = [];
+    for (const fileName of entries) {
+      const m = MIRROR_SNAPSHOT_FILE_RE.exec(fileName);
+      if (!m) continue;
+      matches.push({
+        dateKey: m[1],
+        fileName,
+        fullPath: path.join(mirrorDir, fileName),
+      });
+    }
+    matches.sort((a, b) => b.dateKey.localeCompare(a.dateKey));
+    return matches;
+  } catch {
+    return [];
+  }
+}
+
+export function pruneOldMirrorSnapshots(
+  mirrorDir: string,
+  nowMs: number = Date.now(),
+  retentionDays: number = MIRROR_RETENTION_DAYS,
+  opts?: {
+    readdirSync?: (p: string) => string[];
+    unlinkSync?: (p: string) => void;
+  },
+): string[] {
+  const readdirSync = opts?.readdirSync ?? fs.readdirSync;
+  const unlinkSync = opts?.unlinkSync ?? fs.unlinkSync;
+  const todayIst = formatIstDateKey(nowMs);
+  const todayUtcMs = parseDateKeyUtcMs(todayIst);
+  const snapshots = listMirrorSnapshots(mirrorDir, readdirSync);
+  const pruned: string[] = [];
+
+  for (const snap of snapshots) {
+    const snapUtcMs = parseDateKeyUtcMs(snap.dateKey);
+    if (!Number.isFinite(snapUtcMs)) continue;
+    const ageDays = Math.floor((todayUtcMs - snapUtcMs) / 86_400_000);
+    if (ageDays > retentionDays) {
+      try {
+        unlinkSync(snap.fullPath);
+        pruned.push(snap.fileName);
+      } catch {
+        // ignore locked/synced file prune errors cleanly
+      }
+    }
+  }
+  return pruned;
+}
+
+export interface MirrorWriteResult {
+  ok: boolean;
+  mirrorDir: string;
+  latestPath: string;
+  dailyPath: string;
+  snapshotCount: number;
+  lastBackupAt: string | null;
+  prunedFiles: string[];
+  error?: string;
+}
+
+function buildMirrorPaths(mirrorDir: string, nowMs: number) {
+  const todayIst = formatIstDateKey(nowMs);
+  return {
+    latestPath: path.join(mirrorDir, MIRROR_LATEST_FILENAME),
+    dailyPath: path.join(mirrorDir, `lapwork-${todayIst}.db`),
+  };
+}
+
+export async function writeMirrorBackup(opts: {
+  data: Uint8Array;
+  mirrorDir: string;
+  nowMs?: number;
+  retentionDays?: number;
+  fsOps?: DbFsOps;
+  mkdirSync?: (p: string, options: { recursive: boolean }) => void;
+  readdirSync?: (p: string) => string[];
+}): Promise<MirrorWriteResult> {
+  const nowMs = opts.nowMs ?? Date.now();
+  const fsOps = opts.fsOps ?? defaultDbFsOps;
+  const mkdirSync = opts.mkdirSync ?? fs.mkdirSync;
+  const readdirSync = opts.readdirSync ?? fs.readdirSync;
+  const { latestPath, dailyPath } = buildMirrorPaths(opts.mirrorDir, nowMs);
+
+  try {
+    if (!hasValidSqliteHeader(opts.data)) {
+      return {
+        ok: false,
+        mirrorDir: opts.mirrorDir,
+        latestPath,
+        dailyPath,
+        snapshotCount: listMirrorSnapshots(opts.mirrorDir, readdirSync).length,
+        lastBackupAt: null,
+        prunedFiles: [],
+        error: "Invalid SQLite buffer",
+      };
+    }
+    mkdirSync(opts.mirrorDir, { recursive: true });
+    await writeFileAtomicWithFsync(latestPath, opts.data, { fsOps });
+    await writeFileAtomicWithFsync(dailyPath, opts.data, { fsOps });
+    const prunedFiles = pruneOldMirrorSnapshots(
+      opts.mirrorDir,
+      nowMs,
+      opts.retentionDays ?? MIRROR_RETENTION_DAYS,
+      { readdirSync, unlinkSync: fsOps.unlinkSync },
+    );
+    const snapshotCount = listMirrorSnapshots(opts.mirrorDir, readdirSync).length;
+    return {
+      ok: true,
+      mirrorDir: opts.mirrorDir,
+      latestPath,
+      dailyPath,
+      snapshotCount,
+      lastBackupAt: new Date(nowMs).toISOString(),
+      prunedFiles,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      mirrorDir: opts.mirrorDir,
+      latestPath,
+      dailyPath,
+      snapshotCount: listMirrorSnapshots(opts.mirrorDir, readdirSync).length,
+      lastBackupAt: null,
+      prunedFiles: [],
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export function writeMirrorBackupSync(opts: {
+  data: Uint8Array;
+  mirrorDir: string;
+  nowMs?: number;
+  retentionDays?: number;
+  fsOps?: DbFsOps;
+  mkdirSync?: (p: string, options: { recursive: boolean }) => void;
+  readdirSync?: (p: string) => string[];
+}): MirrorWriteResult {
+  const nowMs = opts.nowMs ?? Date.now();
+  const fsOps = opts.fsOps ?? defaultDbFsOps;
+  const mkdirSync = opts.mkdirSync ?? fs.mkdirSync;
+  const readdirSync = opts.readdirSync ?? fs.readdirSync;
+  const { latestPath, dailyPath } = buildMirrorPaths(opts.mirrorDir, nowMs);
+
+  try {
+    if (!hasValidSqliteHeader(opts.data)) {
+      return {
+        ok: false,
+        mirrorDir: opts.mirrorDir,
+        latestPath,
+        dailyPath,
+        snapshotCount: listMirrorSnapshots(opts.mirrorDir, readdirSync).length,
+        lastBackupAt: null,
+        prunedFiles: [],
+        error: "Invalid SQLite buffer",
+      };
+    }
+    mkdirSync(opts.mirrorDir, { recursive: true });
+    writeFileAtomicWithFsyncSync(latestPath, opts.data, fsOps);
+    writeFileAtomicWithFsyncSync(dailyPath, opts.data, fsOps);
+    const prunedFiles = pruneOldMirrorSnapshots(
+      opts.mirrorDir,
+      nowMs,
+      opts.retentionDays ?? MIRROR_RETENTION_DAYS,
+      { readdirSync, unlinkSync: fsOps.unlinkSync },
+    );
+    const snapshotCount = listMirrorSnapshots(opts.mirrorDir, readdirSync).length;
+    return {
+      ok: true,
+      mirrorDir: opts.mirrorDir,
+      latestPath,
+      dailyPath,
+      snapshotCount,
+      lastBackupAt: new Date(nowMs).toISOString(),
+      prunedFiles,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      mirrorDir: opts.mirrorDir,
+      latestPath,
+      dailyPath,
+      snapshotCount: listMirrorSnapshots(opts.mirrorDir, readdirSync).length,
+      lastBackupAt: null,
+      prunedFiles: [],
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 export async function loadOrRecoverDatabase(opts: {
   SQL: any;
   dbPath: string;
+  mirrorDir?: string | null;
+  mirrorDirs?: string[];
   retryDelaysMs?: number[];
   fsOps?: DbFsOps;
+  readdirSync?: (p: string) => string[];
   sleep?: (ms: number) => Promise<void>;
   onLog?: (msg: string) => void;
   now?: () => number;
 }): Promise<LoadOrRecoverResult> {
   const { SQL, dbPath } = opts;
   const fsOps = opts.fsOps ?? defaultDbFsOps;
+  const readdirSync = opts.readdirSync ?? fs.readdirSync;
   const retryDelaysMs = opts.retryDelaysMs ?? DEFAULT_STARTUP_RETRY_DELAYS_MS;
   const sleep = opts.sleep ?? defaultSleep;
   const now = opts.now ?? Date.now;
   const bakPath = `${dbPath}.bak`;
 
-  const tryLoadBackup = async (): Promise<{
-    db: any;
-    buffer: Buffer;
-  } | null> => {
-    if (!fsOps.existsSync(bakPath)) return null;
+  const candidateMirrorDirs: string[] = [];
+  for (const rawDir of [opts.mirrorDir, ...(opts.mirrorDirs || [])]) {
+    const clean = typeof rawDir === "string" ? rawDir.trim() : "";
+    if (clean && !candidateMirrorDirs.includes(clean)) {
+      candidateMirrorDirs.push(clean);
+    }
+  }
+
+  const tryValidatePath = async (
+    filePath: string,
+    label: string,
+  ): Promise<{ db: any; buffer: Buffer; sourcePath: string } | null> => {
+    if (!fsOps.existsSync(filePath)) return null;
     try {
-      const bakBuf = await readFileWithRetry(bakPath, {
+      const buf = await readFileWithRetry(filePath, {
         retryDelaysMs,
         readFileSync: fsOps.readFileSync,
         sleep,
       });
-      const bakDb = openAndValidateSqlDatabase(SQL, bakBuf);
-      return { db: bakDb, buffer: bakBuf };
-    } catch (bakErr) {
+      const validDb = openAndValidateSqlDatabase(SQL, buf);
+      return { db: validDb, buffer: buf, sourcePath: filePath };
+    } catch (err) {
       opts.onLog?.(
-        `Backup DB (${bakPath}) unreadable/invalid: ${bakErr instanceof Error ? bakErr.stack || bakErr.message : String(bakErr)}`,
+        `${label} (${filePath}) unreadable/invalid: ${err instanceof Error ? err.stack || err.message : String(err)}`,
       );
       return null;
     }
   };
 
-  const mainExists = fsOps.existsSync(dbPath);
-  if (!mainExists) {
-    const recovered = await tryLoadBackup();
-    if (recovered) {
-      opts.onLog?.(
-        `Main DB missing at ${dbPath}; recovered cleanly from ${bakPath}`,
-      );
-      await writeFileAtomicWithFsync(dbPath, recovered.buffer, {
+  const tryLoadTier2OrTier3 = async (): Promise<{
+    db: any;
+    buffer: Buffer;
+    tierSource: "backup" | "mirror";
+    recoveredFromPath: string;
+  } | null> => {
+    // Tier 2: Local .bak
+    const bak = await tryValidatePath(bakPath, "Backup DB");
+    if (bak) {
+      return {
+        db: bak.db,
+        buffer: bak.buffer,
+        tierSource: "backup",
+        recoveredFromPath: bak.sourcePath,
+      };
+    }
+
+    // Tier 3: Mirror dir (<mirrorDir>\lapwork-latest.db then newest lapwork-YYYY-MM-DD.db)
+    for (const dir of candidateMirrorDirs) {
+      const latestPath = path.join(dir, MIRROR_LATEST_FILENAME);
+      const latest = await tryValidatePath(latestPath, "Mirror latest DB");
+      if (latest) {
+        return {
+          db: latest.db,
+          buffer: latest.buffer,
+          tierSource: "mirror",
+          recoveredFromPath: latest.sourcePath,
+        };
+      }
+      const snapshots = listMirrorSnapshots(dir, readdirSync);
+      for (const snap of snapshots) {
+        const snapValid = await tryValidatePath(
+          snap.fullPath,
+          `Mirror snapshot (${snap.dateKey})`,
+        );
+        if (snapValid) {
+          return {
+            db: snapValid.db,
+            buffer: snapValid.buffer,
+            tierSource: "mirror",
+            recoveredFromPath: snapValid.sourcePath,
+          };
+        }
+      }
+    }
+
+    return null;
+  };
+
+  const healPrimaryAndBak = async (buffer: Buffer) => {
+    await writeFileAtomicWithFsync(dbPath, buffer, {
+      fsOps,
+      retryDelaysMs,
+      sleep,
+    });
+    try {
+      await writeFileAtomicWithFsync(bakPath, buffer, {
         fsOps,
         retryDelaysMs,
         sleep,
       });
+    } catch {
+      // Primary is already safely healed
+    }
+  };
+
+  const mainExists = fsOps.existsSync(dbPath);
+  if (!mainExists) {
+    const recovered = await tryLoadTier2OrTier3();
+    if (recovered) {
+      opts.onLog?.(
+        `Main DB missing at ${dbPath}; recovered cleanly from ${recovered.tierSource} (${recovered.recoveredFromPath})`,
+      );
+      await healPrimaryAndBak(recovered.buffer);
       return {
         db: recovered.db,
-        source: "backup",
+        source: recovered.tierSource,
         readOnlyFallback: false,
         corruptBackupPath: null,
+        recoveredFromPath: recovered.recoveredFromPath,
       };
     }
     return {
@@ -486,6 +823,7 @@ export async function loadOrRecoverDatabase(opts: {
       source: "fresh",
       readOnlyFallback: false,
       corruptBackupPath: null,
+      recoveredFromPath: null,
     };
   }
 
@@ -505,6 +843,7 @@ export async function loadOrRecoverDatabase(opts: {
       source: "main",
       readOnlyFallback: false,
       corruptBackupPath: null,
+      recoveredFromPath: dbPath,
     };
   } catch (corruptErr) {
     opts.onLog?.(
@@ -522,21 +861,18 @@ export async function loadOrRecoverDatabase(opts: {
       throw preserveErr;
     }
 
-    const recovered = await tryLoadBackup();
+    const recovered = await tryLoadTier2OrTier3();
     if (recovered) {
       opts.onLog?.(
-        `Recovered DB from ${bakPath} after preserving corrupt DB at ${corruptBackupPath}`,
+        `Recovered DB from ${recovered.tierSource} (${recovered.recoveredFromPath}) after preserving corrupt DB at ${corruptBackupPath}`,
       );
-      await writeFileAtomicWithFsync(dbPath, recovered.buffer, {
-        fsOps,
-        retryDelaysMs,
-        sleep,
-      });
+      await healPrimaryAndBak(recovered.buffer);
       return {
         db: recovered.db,
-        source: "backup",
+        source: recovered.tierSource,
         readOnlyFallback: false,
         corruptBackupPath,
+        recoveredFromPath: recovered.recoveredFromPath,
       };
     }
 
@@ -549,7 +885,157 @@ export async function loadOrRecoverDatabase(opts: {
       source: "fresh-after-corrupt",
       readOnlyFallback: originalStillAtDbPath,
       corruptBackupPath,
+      recoveredFromPath: null,
     };
+  }
+}
+
+export type MirrorSavePriority = "high-value" | "routine" | "boot" | "quit";
+
+export class MirrorBackupScheduler {
+  private lastSuccessAtMs = 0;
+  private hasPending = false;
+  private latestData: Uint8Array | null = null;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private timerDueAtMs = 0;
+  private inFlight: Promise<MirrorWriteResult | null> | null = null;
+  private lastResult: MirrorWriteResult | null = null;
+
+  constructor(
+    private readonly getConfig: () => { enabled: boolean; mirrorDir: string },
+    private readonly onResult?: (res: MirrorWriteResult) => void,
+    private readonly nowFn: () => number = () => Date.now(),
+  ) {}
+
+  public getLastResult(): MirrorWriteResult | null {
+    return this.lastResult;
+  }
+
+  public getLastSuccessAtMs(): number {
+    return this.lastSuccessAtMs;
+  }
+
+  public hasPendingMirror(): boolean {
+    return this.hasPending;
+  }
+
+  public clearTimer(): void {
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+      this.timerDueAtMs = 0;
+    }
+  }
+
+  public notifySaved(
+    priority: MirrorSavePriority,
+    data: Uint8Array,
+    isNonEmpty: boolean,
+  ): void {
+    const cfg = this.getConfig();
+    if (!cfg.enabled || !cfg.mirrorDir || !isNonEmpty) return;
+
+    this.latestData = data;
+    this.hasPending = true;
+    const now = this.nowFn();
+
+    if (priority === "quit") {
+      this.clearTimer();
+      const res = writeMirrorBackupSync({
+        data,
+        mirrorDir: cfg.mirrorDir,
+        nowMs: now,
+      });
+      this.recordResult(res, now);
+      return;
+    }
+
+    if (priority === "boot") {
+      if (this.lastSuccessAtMs === 0) {
+        this.clearTimer();
+        void this.flushAsyncNow();
+      }
+      return;
+    }
+
+    const minIntervalMs =
+      priority === "high-value"
+        ? MIRROR_HIGH_VALUE_MIN_INTERVAL_MS
+        : MIRROR_ROUTINE_MIN_INTERVAL_MS;
+    const elapsed = this.lastSuccessAtMs > 0 ? now - this.lastSuccessAtMs : minIntervalMs;
+
+    if (elapsed >= minIntervalMs && !this.inFlight) {
+      this.clearTimer();
+      void this.flushAsyncNow();
+      return;
+    }
+
+    const waitMs = Math.max(50, minIntervalMs - Math.max(0, elapsed));
+    const desiredDueAt = now + waitMs;
+    if (this.timer === null || desiredDueAt < this.timerDueAtMs) {
+      this.clearTimer();
+      this.timerDueAtMs = desiredDueAt;
+      this.timer = setTimeout(() => {
+        this.timer = null;
+        this.timerDueAtMs = 0;
+        void this.flushAsyncNow();
+      }, waitMs);
+    }
+  }
+
+  public async flushAsyncNow(overrideData?: Uint8Array): Promise<MirrorWriteResult | null> {
+    if (overrideData) {
+      this.latestData = overrideData;
+      this.hasPending = true;
+    }
+    if (this.inFlight) {
+      return this.inFlight;
+    }
+    const cfg = this.getConfig();
+    const payload = this.latestData;
+    if (!cfg.mirrorDir || !payload) {
+      return null;
+    }
+    const now = this.nowFn();
+    const run = writeMirrorBackup({
+      data: payload,
+      mirrorDir: cfg.mirrorDir,
+      nowMs: now,
+    }).then((res) => {
+      this.recordResult(res, this.nowFn(), this.latestData === payload);
+      return res;
+    });
+    this.inFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (this.inFlight === run) {
+        this.inFlight = null;
+      }
+    }
+  }
+
+  private recordResult(
+    res: MirrorWriteResult,
+    completedAtMs: number,
+    clearPending = true,
+  ): void {
+    this.lastResult = res;
+    if (res.ok) {
+      this.lastSuccessAtMs = completedAtMs;
+      if (clearPending) {
+        this.hasPending = false;
+      }
+    }
+    try {
+      this.onResult?.(res);
+    } catch {
+      // ignore notification errors
+    }
+  }
+
+  public dispose(): void {
+    this.clearTimer();
   }
 }
 
@@ -574,6 +1060,8 @@ export interface SaveDatabaseResult {
   blocked: boolean;
   backupUpdated: boolean;
   reason?: string;
+  exportedData?: Uint8Array;
+  isNonEmpty?: boolean;
 }
 
 export function saveDatabaseSafe(opts: {
@@ -611,7 +1099,8 @@ export function saveDatabaseSafe(opts: {
   writeFileAtomicWithFsyncSync(dbPath, data, fsOps);
 
   let backupUpdated = false;
-  if (isNonEmptyDatabaseInstance(db)) {
+  const nonEmpty = isNonEmptyDatabaseInstance(db);
+  if (nonEmpty) {
     try {
       writeFileAtomicWithFsyncSync(`${dbPath}.bak`, data, fsOps);
       backupUpdated = true;
@@ -624,6 +1113,8 @@ export function saveDatabaseSafe(opts: {
     saved: true,
     blocked: false,
     backupUpdated,
+    exportedData: data,
+    isNonEmpty: nonEmpty,
   };
 }
 

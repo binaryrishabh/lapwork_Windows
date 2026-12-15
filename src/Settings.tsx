@@ -35,6 +35,7 @@ import type {
   GeminiApiKeyPoolEntryPayload,
   GeminiConfigPayload,
   IdleNudgeLiveStatusPayload,
+  MirrorBackupStatusPayload,
   StagingStatusSnapshot,
 } from './types/global';
 import { formatDateIST } from './utils/gateStagingPayload';
@@ -215,6 +216,7 @@ function Settings() {
   const applyTagPreset = useStudyStore((s) => s.applyTagPreset);
   const importSessions = useStudyStore((s) => s.importSessions);
   const importChapters = useStudyStore((s) => s.importChapters);
+  const hydrate = useStudyStore((s) => s.hydrate);
   const testSheetsConnection = useStudyStore((s) => s.testSheetsConnection);
   const syncDateToSheetsNow = useStudyStore((s) => s.syncDateToSheetsNow);
   const syncRecentDaysToSheets = useStudyStore((s) => s.syncRecentDaysToSheets);
@@ -440,6 +442,8 @@ function Settings() {
   >(null);
   const [setupPasteInput, setSetupPasteInput] = useState('');
   const [importingBundle, setImportingBundle] = useState(false);
+  const [mirrorStatus, setMirrorStatus] = useState<MirrorBackupStatusPayload | null>(null);
+  const [mirrorBusy, setMirrorBusy] = useState<'backup' | 'restore' | 'folder' | null>(null);
   const jsonImportRef = useRef<HTMLInputElement>(null);
 
   // Updates
@@ -663,9 +667,25 @@ function Settings() {
       }
     }
 
+    let unsubMirror: (() => void) | undefined;
+    if (window.electronAPI?.dbGetMirrorBackupStatus) {
+      void window.electronAPI
+        .dbGetMirrorBackupStatus()
+        .then((snap) => {
+          if (active && snap) setMirrorStatus(snap);
+        })
+        .catch(() => {});
+      if (window.electronAPI.onMirrorBackupStatusUpdated) {
+        unsubMirror = window.electronAPI.onMirrorBackupStatusUpdated((snap) => {
+          if (active && snap) setMirrorStatus(snap);
+        });
+      }
+    }
+
     return () => {
       active = false;
       unsubStaging?.();
+      unsubMirror?.();
       navigator.mediaDevices?.removeEventListener?.(
         'devicechange',
         loadMediaDevices,
@@ -923,6 +943,10 @@ function Settings() {
         setNewPoolKeyInput('');
         setNewPoolKeyLabel('');
         await refreshHybridVoiceState();
+        const latestVoiceStatus = useStudyStore.getState().voiceStatus;
+        if (alwaysListen && latestVoiceStatus === 'error') {
+          void startVoiceListening();
+        }
         showToast('API key added to pool', 'success');
       } else {
         showToast(res.error || 'Could not add API key', 'error');
@@ -1797,6 +1821,19 @@ function Settings() {
                         ? voiceError || 'Microphone stopped.'
                         : 'Say your wake word followed by a command.'}
                   </span>
+                  {hasDesktopHybrid && (
+                    <span
+                      className="settings-row-help"
+                      style={{
+                        color: 'var(--ink-3)',
+                        fontSize: 'var(--t-meta)',
+                        marginTop: 2,
+                      }}
+                    >
+                      {hybridVoiceState?.lastVoiceDiagnostic ||
+                        'Last clip: waiting for speech'}
+                    </span>
+                  )}
                 </div>
                 <button
                   type="button"
@@ -1901,30 +1938,37 @@ function Settings() {
                             width: 6,
                             height: 6,
                             borderRadius: '50%',
-                            background: !localWakeGate
-                              ? 'var(--ink-3)'
-                              : hybridVoiceState?.localWakeGateState === 'fallback'
-                                ? 'var(--overtime)'
-                                : hybridVoiceState?.localWakeGateState === 'active' ||
-                                    hybridVoiceState?.voskReady ||
-                                    voiceModelStatus?.ready
-                                  ? 'var(--focus)'
-                                  : 'var(--ink-3)',
+                            background:
+                              voiceEngineMode === 'online' ||
+                              voiceEngineMode === 'offline' ||
+                              !localWakeGate
+                                ? 'var(--ink-3)'
+                                : hybridVoiceState?.localWakeGateState === 'fallback'
+                                  ? 'var(--overtime)'
+                                  : hybridVoiceState?.localWakeGateState === 'active' ||
+                                      hybridVoiceState?.voskReady ||
+                                      voiceModelStatus?.ready
+                                    ? 'var(--focus)'
+                                    : 'var(--ink-3)',
                             flexShrink: 0,
                           }}
                         />
                         <span>
-                          {!localWakeGate
-                            ? 'Standby wake: AI fallback (Local Wake Gate disabled)'
-                            : hybridVoiceState?.localWakeGateState === 'active'
-                              ? 'Standby wake: Local Vosk (0 AI calls)'
-                              : hybridVoiceState?.localWakeGateState === 'preparing'
-                                ? 'Standby wake: Preparing local Vosk model'
-                                : hybridVoiceState?.localWakeGateState === 'fallback'
-                                  ? `Standby wake: AI fallback (${hybridVoiceState.localWakeGateNote || 'local wake gate unavailable'})`
-                                  : hybridVoiceState?.voskReady || voiceModelStatus?.ready
-                                    ? 'Standby wake: Local Vosk (0 AI calls)'
-                                    : 'Standby wake: AI fallback (Vosk model not ready)'}
+                          {voiceEngineMode === 'online'
+                            ? 'Standby wake: Direct to Gemini AI (bypassed in Online-only mode)'
+                            : voiceEngineMode === 'offline'
+                              ? 'Standby wake: Offline decoder only'
+                              : !localWakeGate
+                                ? 'Standby wake: AI fallback (Local Wake Gate disabled)'
+                                : hybridVoiceState?.localWakeGateState === 'active'
+                                  ? 'Standby wake: Local Vosk (0 AI calls)'
+                                  : hybridVoiceState?.localWakeGateState === 'preparing'
+                                    ? 'Standby wake: Preparing local Vosk model'
+                                    : hybridVoiceState?.localWakeGateState === 'fallback'
+                                      ? `Standby wake: AI fallback (${hybridVoiceState.localWakeGateNote || 'local wake gate unavailable'})`
+                                      : hybridVoiceState?.voskReady || voiceModelStatus?.ready
+                                        ? 'Standby wake: Local Vosk (0 AI calls)'
+                                        : 'Standby wake: AI fallback (Vosk model not ready)'}
                         </span>
                       </span>
                     </div>
@@ -2463,8 +2507,19 @@ function Settings() {
                               className={`chart-range-btn ${voiceEngineMode === m ? 'active' : ''}`}
                               onClick={() => {
                                 setVoiceEngineMode(m);
-                                void setSetting('voice_engine_mode', m);
-                                void refreshHybridVoiceState();
+                                void setSetting('voice_engine_mode', m).then(
+                                  async () => {
+                                    await refreshHybridVoiceState();
+                                    const latestVoiceStatus =
+                                      useStudyStore.getState().voiceStatus;
+                                    if (
+                                      alwaysListen &&
+                                      latestVoiceStatus === 'error'
+                                    ) {
+                                      void startVoiceListening();
+                                    }
+                                  },
+                                );
                               }}
                             >
                               {m === 'auto'
@@ -3450,6 +3505,166 @@ function Settings() {
               <h2 className="settings-group-heading">
                 Device Transfer &amp; Backups
               </h2>
+
+              {isElectron && window.electronAPI?.dbGetMirrorBackupStatus && (
+                <>
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <span className="settings-row-label">
+                        Local mirror backup
+                      </span>
+                      <span className="settings-row-help">
+                        {mirrorStatus?.dir
+                          ? `Folder: ${mirrorStatus.dir}`
+                          : 'Automatically mirrors history, settings, subjects & encrypted keys.'}
+                      </span>
+                      <span
+                        className="settings-row-help"
+                        style={{
+                          color: mirrorStatus?.lastBackupError
+                            ? 'var(--overtime)'
+                            : 'var(--ink-3)',
+                          marginTop: 2,
+                        }}
+                      >
+                        {mirrorStatus?.lastBackupError
+                          ? `Mirror note: ${mirrorStatus.lastBackupError}`
+                          : mirrorStatus?.lastBackupAt
+                            ? `Last backup: ${new Date(mirrorStatus.lastBackupAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} · ${mirrorStatus.snapshotCount} daily snapshot${mirrorStatus.snapshotCount === 1 ? '' : 's'}`
+                            : 'Waiting for first verified snapshot'}
+                      </span>
+                    </div>
+                    <label className="ink-switch">
+                      <input
+                        type="checkbox"
+                        checked={
+                          settings.mirror_backup_enabled !== 'false' &&
+                          (mirrorStatus ? mirrorStatus.enabled : true)
+                        }
+                        onChange={(e) => {
+                          const next = e.target.checked;
+                          void setSetting('mirror_backup_enabled', String(next)).then(
+                            async () => {
+                              const fresh =
+                                await window.electronAPI?.dbGetMirrorBackupStatus?.();
+                              if (fresh) setMirrorStatus(fresh);
+                            },
+                          );
+                        }}
+                      />
+                      <span className="ink-switch-track">
+                        <span className="ink-switch-thumb" />
+                      </span>
+                    </label>
+                  </div>
+
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <span className="settings-row-label">
+                        Mirror actions
+                      </span>
+                      <span className="settings-row-help">
+                        Atomic rolling snapshots kept for 14 days with automatic startup recovery.
+                      </span>
+                    </div>
+                    <div className="settings-row-control">
+                      <button
+                        type="button"
+                        className="btn-outline-sm"
+                        disabled={mirrorBusy !== null}
+                        onClick={async () => {
+                          if (!window.electronAPI?.dbMirrorBackupNow) return;
+                          setMirrorBusy('backup');
+                          try {
+                            const res = await window.electronAPI.dbMirrorBackupNow();
+                            if (res?.status) setMirrorStatus(res.status);
+                            showToast(
+                              res?.ok
+                                ? 'Mirror backup verified'
+                                : res?.error || 'Mirror backup failed',
+                              res?.ok ? 'success' : 'error',
+                            );
+                          } finally {
+                            setMirrorBusy(null);
+                          }
+                        }}
+                      >
+                        {mirrorBusy === 'backup' ? 'Backing up…' : 'Back up now'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-quiet btn-quiet-sm"
+                        disabled={mirrorBusy !== null}
+                        onClick={async () => {
+                          const res =
+                            await window.electronAPI?.dbOpenMirrorBackupFolder?.();
+                          if (res && !res.ok && res.error) {
+                            showToast(res.error, 'error');
+                          }
+                        }}
+                      >
+                        Open folder
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-quiet btn-quiet-sm"
+                        disabled={mirrorBusy !== null}
+                        onClick={async () => {
+                          const res =
+                            await window.electronAPI?.dbChooseMirrorBackupDir?.();
+                          if (res?.status) setMirrorStatus(res.status);
+                          if (res?.ok) {
+                            showToast('Mirror folder updated', 'success');
+                          } else if (res && !res.canceled && res.error) {
+                            showToast(res.error, 'error');
+                          }
+                        }}
+                      >
+                        Change folder
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-outline-sm"
+                        disabled={mirrorBusy !== null}
+                        onClick={async () => {
+                          if (!window.electronAPI?.dbRestoreFromMirrorDialog) return;
+                          setMirrorBusy('restore');
+                          try {
+                            const res =
+                              await window.electronAPI.dbRestoreFromMirrorDialog();
+                            if (res?.status) setMirrorStatus(res.status);
+                            if (res?.ok) {
+                              await hydrate();
+                              await refreshHybridVoiceState();
+                              const [pool, cfg, stg] = await Promise.all([
+                                window.electronAPI.voiceGetApiKeyPool?.().catch(() => null),
+                                window.electronAPI.voiceGetGeminiConfig?.().catch(() => null),
+                                window.electronAPI.stagingGetStatus?.().catch(() => null),
+                              ]);
+                              if (Array.isArray(pool)) setGeminiKeyPool(pool);
+                              if (cfg) setGeminiConfig(cfg);
+                              if (stg) {
+                                setStagingStatus(stg);
+                                setStagingHasSecret(Boolean(stg.hasSecret));
+                              }
+                              showToast(
+                                `Restored ${res.sessionCount ?? 0} sessions & settings from backup`,
+                                'success',
+                              );
+                            } else if (res && !res.canceled && res.error) {
+                              showToast(res.error, 'error');
+                            }
+                          } finally {
+                            setMirrorBusy(null);
+                          }
+                        }}
+                      >
+                        {mirrorBusy === 'restore' ? 'Restoring…' : 'Restore from backup…'}
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
 
               <form onSubmit={handleImportSetupBundle}>
                 <div className="settings-row stacked">

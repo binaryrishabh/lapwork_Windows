@@ -1522,6 +1522,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
     // Auto mode never briefly boots into Offline state.
     await hybrid.refreshElectronState();
     hybrid.setEngineMode(engineMode);
+    hybrid.setLocalWakeGateEnabled(settings.voice_local_wake_gate !== 'false');
 
     const hydratedTimer: ActiveTimerState = remoteTimer
       ? {
@@ -3298,10 +3299,15 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
 
   async setSetting(key: string, value: string) {
     await getPlatformAdapter().setSetting(key, value);
+    let updatedHybridState: HybridEngineStatus | null = null;
     if (key === 'voice_engine_mode') {
       const mode: VoiceEngineMode =
         value === 'offline' || value === 'online' ? value : 'auto';
       getHybridVoiceController().setEngineMode(mode);
+      updatedHybridState = getHybridVoiceController().getSnapshot();
+    } else if (key === 'voice_local_wake_gate') {
+      getHybridVoiceController().setLocalWakeGateEnabled(value !== 'false');
+      updatedHybridState = getHybridVoiceController().getSnapshot();
     } else if (key === 'voice_mic_sensitivity') {
       const sens: VoiceMicSensitivity =
         value === 'high' || value === 'max' ? value : 'normal';
@@ -3350,6 +3356,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
             }
           : {}),
         ...(resolvedMicro ? { microBreakConfig: resolvedMicro } : {}),
+        ...(updatedHybridState ? { hybridVoiceState: updatedHybridState } : {}),
       };
     });
   },
@@ -3885,7 +3892,7 @@ export const useStudyStore = create<StudyStoreState>((set, get) => ({
   },
 
   async refreshHybridVoiceState() {
-    const snapshot = await getHybridVoiceController().refreshElectronState();
+    const snapshot = await getHybridVoiceController().notifyGeminiKeysChanged();
     set({ hybridVoiceState: snapshot });
     return snapshot;
   },

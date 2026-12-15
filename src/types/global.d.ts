@@ -503,6 +503,49 @@ export interface ElectronAPI {
   onStagingStatusUpdated?: (
     callback: (event: StagingStatusUpdatedEvent) => void,
   ) => () => void;
+
+  dbGetMirrorBackupStatus?: () => Promise<MirrorBackupStatusPayload>;
+  dbMirrorBackupNow?: () => Promise<{
+    ok: boolean;
+    error?: string;
+    status: MirrorBackupStatusPayload;
+  }>;
+  dbOpenMirrorBackupFolder?: () => Promise<{
+    ok: boolean;
+    dir?: string;
+    error?: string;
+  }>;
+  dbChooseMirrorBackupDir?: () => Promise<{
+    ok: boolean;
+    canceled?: boolean;
+    dir?: string;
+    error?: string;
+    status: MirrorBackupStatusPayload;
+  }>;
+  dbRestoreFromMirrorDialog?: () => Promise<{
+    ok: boolean;
+    canceled?: boolean;
+    filePath?: string;
+    sessionCount?: number;
+    error?: string;
+    status?: MirrorBackupStatusPayload;
+  }>;
+  onMirrorBackupStatusUpdated?: (
+    callback: (status: MirrorBackupStatusPayload) => void,
+  ) => () => void;
+}
+
+export interface MirrorBackupStatusPayload {
+  enabled: boolean;
+  dir: string;
+  defaultDir: string;
+  customDir: string;
+  isGoogleDriveDetected: boolean;
+  lastBackupAt: string | null;
+  lastBackupError: string | null;
+  snapshotCount: number;
+  latestExists: boolean;
+  latestSizeBytes: number;
 }
 
 export interface StagingPushLogRow {
